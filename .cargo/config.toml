@@ -14,7 +14,3 @@ rustflags = [
   "-C", "link-arg=-T",
   "-C", "link-arg=userspace.ld",
 ]
-
-[unstable]
-build-std = ["core"]
-build-std-features = ["compiler-builtins-mem"]

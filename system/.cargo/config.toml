@@ -1,0 +1,5 @@
+# Hybrid userspace build configuration
+# Override parent legacy no_std target so host tests and musl builds use standard std.
+
+[build]
+target = "x86_64-unknown-linux-gnu"
