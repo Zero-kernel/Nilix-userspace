@@ -1,0 +1,5 @@
+NAME="Nilix"
+ID=nilix
+VERSION_ID="0.1"
+PRETTY_NAME="Nilix Hybrid Userspace 0.1 (Rust + musl)"
+HOME_URL="https://github.com/Zero-kernel/Nilix"
