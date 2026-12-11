@@ -1,0 +1,644 @@
+//! `nilix-run` — Lightweight OCI Runtime Spec v1.0 container runtime for Nilix.
+//!
+//! Exercises Nilix's Linux-compatible container primitives:
+//! - OCI `config.json` bundle specification & `state.json` lifecycle persistence
+//! - OverlayFS rootfs layering (`lowerdir`/`upperdir`/`workdir` -> `merged`)
+//! - Linux namespaces (`unshare`: UTS, IPC, CGROUP, MNT, NET)
+//! - cgroup v2 hierarchy placement (`/sys/fs/cgroup/<cgroupsPath>/cgroup.procs`)
+//! - `sethostname`, `chroot` rootfs isolation, `cwd`, and `env` injection.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use nilix_ipc::json::{parse_json, JsonValue};
+use nilix_ipc::sys::{
+    self, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWUTS, MNT_DETACH,
+    SIGKILL, SIGTERM,
+};
+
+pub const DEFAULT_STATE_ROOT: &str = "/run/nilix/containers";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OciSpec {
+    pub oci_version: String,
+    pub hostname: Option<String>,
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+    pub cwd: String,
+    pub root_path: PathBuf,
+    pub root_readonly: bool,
+    pub namespaces: Vec<String>,
+    pub cgroups_path: Option<String>,
+}
+
+impl OciSpec {
+    pub fn parse(json_str: &str) -> Result<Self, String> {
+        let root = parse_json(json_str)?;
+        let oci_version = root
+            .get("ociVersion")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("1.0.2")
+            .to_string();
+        let hostname = root
+            .get("hostname")
+            .and_then(JsonValue::as_str)
+            .map(ToString::to_string);
+
+        let proc_obj = root
+            .get("process")
+            .ok_or_else(|| "config.json missing 'process' object".to_string())?;
+        let args_arr = proc_obj
+            .get("args")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| "config.json missing 'process.args' array".to_string())?;
+        let mut args = Vec::with_capacity(args_arr.len());
+        for a in args_arr {
+            let s = a
+                .as_str()
+                .ok_or_else(|| "process.args entries must be strings".to_string())?;
+            args.push(s.to_string());
+        }
+        if args.is_empty() {
+            return Err("process.args must not be empty".to_string());
+        }
+
+        let mut env_list = Vec::new();
+        if let Some(env_arr) = proc_obj.get("env").and_then(JsonValue::as_array) {
+            for e in env_arr {
+                if let Some(s) = e.as_str() {
+                    env_list.push(s.to_string());
+                }
+            }
+        }
+        if env_list.is_empty() {
+            env_list
+                .push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+            env_list.push("TERM=vt100".into());
+        }
+
+        let cwd = proc_obj
+            .get("cwd")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("/")
+            .to_string();
+
+        let root_obj = root.get("root");
+        let root_path = PathBuf::from(
+            root_obj
+                .and_then(|r| r.get("path"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("rootfs"),
+        );
+        let root_readonly = root_obj
+            .and_then(|r| r.get("readonly"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+
+        let mut namespaces = Vec::new();
+        let mut cgroups_path = None;
+        if let Some(linux) = root.get("linux") {
+            if let Some(ns_arr) = linux.get("namespaces").and_then(JsonValue::as_array) {
+                for ns in ns_arr {
+                    if let Some(ty) = ns.get("type").and_then(JsonValue::as_str) {
+                        namespaces.push(ty.to_string());
+                    }
+                }
+            }
+            cgroups_path = linux
+                .get("cgroupsPath")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+        }
+
+        Ok(OciSpec {
+            oci_version,
+            hostname,
+            args,
+            env: env_list,
+            cwd,
+            root_path,
+            root_readonly,
+            namespaces,
+            cgroups_path,
+        })
+    }
+
+    pub fn unshare_flags(&self) -> i32 {
+        let mut flags = 0;
+        for ns in &self.namespaces {
+            match ns.as_str() {
+                "uts" => flags |= CLONE_NEWUTS,
+                "ipc" => flags |= CLONE_NEWIPC,
+                "cgroup" => flags |= CLONE_NEWCGROUP,
+                "mount" => flags |= CLONE_NEWNS,
+                "network" => flags |= CLONE_NEWNET,
+                _ => {}
+            }
+        }
+        flags
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ContainerState {
+    oci_version: String,
+    id: String,
+    status: String,
+    pid: i32,
+    bundle: String,
+    hostname: String,
+}
+
+impl ContainerState {
+    fn to_json(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "ociVersion".into(),
+            JsonValue::String(self.oci_version.clone()),
+        );
+        map.insert("id".into(), JsonValue::String(self.id.clone()));
+        map.insert("status".into(), JsonValue::String(self.status.clone()));
+        map.insert("pid".into(), JsonValue::Number(self.pid as f64));
+        map.insert("bundle".into(), JsonValue::String(self.bundle.clone()));
+        map.insert("hostname".into(), JsonValue::String(self.hostname.clone()));
+        JsonValue::Object(map).to_json_string()
+    }
+}
+
+fn validate_container_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || id.starts_with('.')
+    {
+        return Err(format!("invalid container id '{}'", id));
+    }
+    Ok(())
+}
+
+fn write_state(state_dir: &Path, state: &ContainerState) -> Result<(), String> {
+    fs::create_dir_all(state_dir).map_err(|e| format!("mkdir {}: {}", state_dir.display(), e))?;
+    let path = state_dir.join("state.json");
+    fs::write(&path, format!("{}\n", state.to_json()))
+        .map_err(|e| format!("write {}: {}", path.display(), e))
+}
+
+fn setup_cgroup(cgroups_path: &str, pid: i32) {
+    let rel = cgroups_path.trim_start_matches('/');
+    let cg_dir = Path::new("/sys/fs/cgroup").join(rel);
+    if fs::create_dir_all(&cg_dir).is_ok() {
+        let _ = fs::write(cg_dir.join("cgroup.procs"), format!("{}\n", pid));
+    }
+}
+
+fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 {
+    if let Err(e) = validate_container_id(id) {
+        eprintln!("nilix-run: {}", e);
+        return 2;
+    }
+
+    let bundle_abs = fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
+    let config_path = bundle_abs.join("config.json");
+    let config_str = match fs::read_to_string(&config_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("nilix-run: cannot read {}: {}", config_path.display(), e);
+            return 1;
+        }
+    };
+    let spec = match OciSpec::parse(&config_str) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("nilix-run: invalid config.json: {}", e);
+            return 1;
+        }
+    };
+
+    let state_dir = state_root.join(id);
+    if let Err(e) = fs::create_dir_all(&state_dir) {
+        eprintln!("nilix-run: mkdir {}: {}", state_dir.display(), e);
+        return 1;
+    }
+
+    // Determine effective rootfs: if `<bundle>/lower` exists, mount overlayfs
+    // onto `<state_dir>/merged` with dedicated upper/work directories so writes
+    // inside the container never mutate the shared lower image.
+    let lower_dir = bundle_abs.join("lower");
+    let mut overlay_merged: Option<PathBuf> = None;
+    let effective_rootfs = if lower_dir.is_dir() {
+        let upper = state_dir.join("upper");
+        let work = state_dir.join("work");
+        let merged = state_dir.join("merged");
+        for d in [&upper, &work, &merged] {
+            if let Err(e) = fs::create_dir_all(d) {
+                eprintln!("nilix-run: mkdir {}: {}", d.display(), e);
+                return 1;
+            }
+        }
+        let opts = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            lower_dir.display(),
+            upper.display(),
+            work.display()
+        );
+        if let Err(e) = sys::mount_fs("overlay", &merged, "overlay", 0, Some(&opts)) {
+            eprintln!("nilix-run: overlayfs mount failed: {}", e);
+            return 1;
+        }
+        overlay_merged = Some(merged.clone());
+        merged
+    } else if spec.root_path.is_absolute() {
+        spec.root_path.clone()
+    } else {
+        bundle_abs.join(&spec.root_path)
+    };
+
+    if !effective_rootfs.is_dir() {
+        eprintln!(
+            "nilix-run: rootfs directory '{}' does not exist",
+            effective_rootfs.display()
+        );
+        if let Some(ref m) = overlay_merged {
+            let _ = sys::umount_fs(m, MNT_DETACH);
+        }
+        return 1;
+    }
+
+    let hostname = spec.hostname.clone().unwrap_or_else(|| id.to_string());
+
+    let mut state = ContainerState {
+        oci_version: spec.oci_version.clone(),
+        id: id.to_string(),
+        status: "creating".to_string(),
+        pid: 0,
+        bundle: bundle_abs.display().to_string(),
+        hostname: hostname.clone(),
+    };
+    let _ = write_state(&state_dir, &state);
+
+    let ns_flags = spec.unshare_flags();
+    let fork_res = unsafe { sys::fork_process() };
+    let child_pid = match fork_res {
+        Ok(0) => {
+            // Child container process.
+            if ns_flags != 0 {
+                if let Err(e) = sys::unshare_namespaces(ns_flags) {
+                    eprintln!("nilix-run: unshare({:#x}) failed: {}", ns_flags, e);
+                    sys::exit_now(125);
+                }
+            }
+            if (ns_flags & CLONE_NEWUTS) != 0 {
+                let _ = sys::set_hostname(&hostname);
+            }
+            if let Some(ref cg) = spec.cgroups_path {
+                setup_cgroup(cg, sys::pid());
+            }
+            if let Err(e) = sys::chroot_dir(&effective_rootfs) {
+                eprintln!(
+                    "nilix-run: chroot({}) failed: {}",
+                    effective_rootfs.display(),
+                    e
+                );
+                sys::exit_now(125);
+            }
+            if let Err(e) = env::set_current_dir(&spec.cwd) {
+                eprintln!("nilix-run: chdir({}) failed: {}", spec.cwd, e);
+                sys::exit_now(125);
+            }
+            let prog = Path::new(&spec.args[0]);
+            let err = sys::exec_program(prog, &spec.args, &spec.env);
+            eprintln!("nilix-run: execve({}) failed: {}", prog.display(), err);
+            sys::exit_now(127);
+        }
+        Ok(pid) => pid,
+        Err(e) => {
+            eprintln!("nilix-run: fork failed: {}", e);
+            if let Some(ref m) = overlay_merged {
+                let _ = sys::umount_fs(m, MNT_DETACH);
+            }
+            return 1;
+        }
+    };
+
+    state.status = "running".to_string();
+    state.pid = child_pid;
+    let _ = write_state(&state_dir, &state);
+
+    let exit_code = match sys::waitpid_blocking(child_pid) {
+        Ok((_, outcome)) => outcome.exit_code(),
+        Err(e) => {
+            eprintln!("nilix-run: waitpid({}) failed: {}", child_pid, e);
+            1
+        }
+    };
+
+    state.status = "stopped".to_string();
+    state.pid = 0;
+    let _ = write_state(&state_dir, &state);
+
+    if let Some(ref m) = overlay_merged {
+        let _ = sys::umount_fs(m, MNT_DETACH);
+    }
+    if !keep_state {
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    exit_code
+}
+
+fn cmd_state(state_root: &Path, id: &str) -> i32 {
+    if let Err(e) = validate_container_id(id) {
+        eprintln!("nilix-run: {}", e);
+        return 2;
+    }
+    let path = state_root.join(id).join("state.json");
+    match fs::read_to_string(&path) {
+        Ok(s) => {
+            print!("{}", s);
+            0
+        }
+        Err(e) => {
+            eprintln!("nilix-run: {}: {}", path.display(), e);
+            1
+        }
+    }
+}
+
+fn cmd_list(state_root: &Path) -> i32 {
+    println!("{:<16} {:<10} {:<8} BUNDLE", "ID", "STATUS", "PID");
+    let entries = match fs::read_dir(state_root) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let mut ids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    ids.sort();
+    for dir in ids {
+        let st_path = dir.join("state.json");
+        if let Ok(raw) = fs::read_to_string(&st_path) {
+            if let Ok(v) = parse_json(&raw) {
+                let id = v.get("id").and_then(JsonValue::as_str).unwrap_or("-");
+                let status = v.get("status").and_then(JsonValue::as_str).unwrap_or("-");
+                let pid = v.get("pid").and_then(JsonValue::as_i64).unwrap_or(0);
+                let bundle = v.get("bundle").and_then(JsonValue::as_str).unwrap_or("-");
+                println!("{:<16} {:<10} {:<8} {}", id, status, pid, bundle);
+            }
+        }
+    }
+    0
+}
+
+fn cmd_kill(state_root: &Path, id: &str, sig_str: Option<&str>) -> i32 {
+    if let Err(e) = validate_container_id(id) {
+        eprintln!("nilix-run: {}", e);
+        return 2;
+    }
+    let sig = match sig_str.unwrap_or("TERM") {
+        "KILL" | "SIGKILL" | "9" => SIGKILL,
+        "TERM" | "SIGTERM" | "15" => SIGTERM,
+        other => other.parse::<i32>().unwrap_or(SIGTERM),
+    };
+    let path = state_root.join(id).join("state.json");
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("nilix-run: {}: {}", path.display(), e);
+            return 1;
+        }
+    };
+    let v = match parse_json(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("nilix-run: bad state.json: {}", e);
+            return 1;
+        }
+    };
+    let pid = v.get("pid").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
+    if pid <= 0 {
+        eprintln!("nilix-run: container '{}' is not running", id);
+        return 1;
+    }
+    match sys::send_signal(pid, sig) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("nilix-run: kill({}, {}): {}", pid, sig, e);
+            1
+        }
+    }
+}
+
+fn cmd_delete(state_root: &Path, id: &str) -> i32 {
+    if let Err(e) = validate_container_id(id) {
+        eprintln!("nilix-run: {}", e);
+        return 2;
+    }
+    let dir = state_root.join(id);
+    let merged = dir.join("merged");
+    if merged.exists() {
+        let _ = sys::umount_fs(&merged, MNT_DETACH);
+    }
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("nilix-run: delete {}: {}", id, e);
+            1
+        }
+    }
+}
+
+fn cmd_spec(out_path: &Path) -> i32 {
+    let template = r#"{
+  "ociVersion": "1.0.2",
+  "hostname": "nilix-container",
+  "process": {
+    "args": ["/bin/sh"],
+    "env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "TERM=vt100"
+    ],
+    "cwd": "/"
+  },
+  "root": {
+    "path": "rootfs",
+    "readonly": false
+  },
+  "linux": {
+    "namespaces": [
+      { "type": "uts" },
+      { "type": "ipc" },
+      { "type": "cgroup" }
+    ],
+    "cgroupsPath": "/nilix-containers"
+  }
+}
+"#;
+    match fs::write(out_path, template) {
+        Ok(()) => {
+            println!("wrote OCI spec to {}", out_path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("nilix-run: write {}: {}", out_path.display(), e);
+            1
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "Usage: nilix-run [--root STATE_DIR] <command> [args]\n\
+         \n\
+         Commands:\n\
+           run --bundle DIR [--keep] <id>   Run an OCI bundle container\n\
+           state <id>                       Print OCI state.json for a container\n\
+           list                             List tracked containers\n\
+           kill <id> [SIGNAL]               Send a signal to a running container\n\
+           delete <id>                      Remove a stopped container's state\n\
+           spec [PATH]                      Generate a default OCI config.json"
+    );
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mut state_root = PathBuf::from(DEFAULT_STATE_ROOT);
+    let mut idx = 1;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--root" => {
+                idx += 1;
+                if let Some(p) = args.get(idx) {
+                    state_root = PathBuf::from(p);
+                } else {
+                    eprintln!("nilix-run: --root requires a path");
+                    std::process::exit(2);
+                }
+                idx += 1;
+            }
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            _ => break,
+        }
+    }
+
+    let Some(cmd) = args.get(idx).map(|s| s.as_str()) else {
+        print_usage();
+        std::process::exit(2);
+    };
+
+    let code = match cmd {
+        "run" => {
+            let mut bundle = PathBuf::from(".");
+            let mut keep = false;
+            let mut id: Option<String> = None;
+            let mut i = idx + 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--bundle" | "-b" => {
+                        i += 1;
+                        if let Some(b) = args.get(i) {
+                            bundle = PathBuf::from(b);
+                        } else {
+                            eprintln!("nilix-run: --bundle requires a path");
+                            std::process::exit(2);
+                        }
+                    }
+                    "--keep" => keep = true,
+                    other => id = Some(other.to_string()),
+                }
+                i += 1;
+            }
+            match id {
+                Some(cid) => cmd_run(&state_root, &bundle, &cid, keep),
+                None => {
+                    eprintln!("nilix-run: run requires <id>");
+                    2
+                }
+            }
+        }
+        "state" => match args.get(idx + 1) {
+            Some(cid) => cmd_state(&state_root, cid),
+            None => {
+                eprintln!("nilix-run: state requires <id>");
+                2
+            }
+        },
+        "list" => cmd_list(&state_root),
+        "kill" => match args.get(idx + 1) {
+            Some(cid) => cmd_kill(&state_root, cid, args.get(idx + 2).map(|s| s.as_str())),
+            None => {
+                eprintln!("nilix-run: kill requires <id>");
+                2
+            }
+        },
+        "delete" => match args.get(idx + 1) {
+            Some(cid) => cmd_delete(&state_root, cid),
+            None => {
+                eprintln!("nilix-run: delete requires <id>");
+                2
+            }
+        },
+        "spec" => {
+            let path = args
+                .get(idx + 1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("config.json"));
+            cmd_spec(&path)
+        }
+        other => {
+            eprintln!("nilix-run: unknown command '{}'", other);
+            print_usage();
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_oci_spec_and_flags() {
+        let json = r#"{
+            "ociVersion": "1.0.2",
+            "hostname": "demo-ctr",
+            "process": {
+                "args": ["/bin/busybox", "sh", "-c", "uname -n"],
+                "env": ["PATH=/bin"],
+                "cwd": "/tmp"
+            },
+            "root": { "path": "rootfs", "readonly": true },
+            "linux": {
+                "namespaces": [
+                    { "type": "uts" },
+                    { "type": "ipc" },
+                    { "type": "cgroup" }
+                ],
+                "cgroupsPath": "/ctr/demo"
+            }
+        }"#;
+        let spec = OciSpec::parse(json).unwrap();
+        assert_eq!(spec.hostname.as_deref(), Some("demo-ctr"));
+        assert_eq!(spec.cwd, "/tmp");
+        assert!(spec.root_readonly);
+        assert_eq!(
+            spec.unshare_flags(),
+            CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWCGROUP
+        );
+        assert_eq!(spec.cgroups_path.as_deref(), Some("/ctr/demo"));
+    }
+
+    #[test]
+    fn test_validate_container_id() {
+        assert!(validate_container_id("ctr-01_test.a").is_ok());
+        assert!(validate_container_id("").is_err());
+        assert!(validate_container_id("../escape").is_err());
+        assert!(validate_container_id("a/b").is_err());
+    }
+}

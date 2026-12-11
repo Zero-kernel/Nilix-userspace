@@ -1,0 +1,9 @@
+[package]
+name = "nilix-sh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interactive and scriptable POSIX-style Rust shell for Nilix"
+
+[dependencies]
+nilix-ipc = { path = "../nilix-ipc" }

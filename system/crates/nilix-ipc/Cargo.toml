@@ -1,0 +1,6 @@
+[package]
+name = "nilix-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Linux ABI syscall helpers, service unit parser, JSON parser, and AF_UNIX control protocol for Nilix userspace"

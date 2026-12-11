@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nilix-ipc",
+    "crates/nilix-init",
+    "crates/nilixctl",
+    "crates/nilix-net",
+    "crates/nilix-sh",
+    "crates/nilix-run",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

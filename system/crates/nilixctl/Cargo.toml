@@ -1,0 +1,9 @@
+[package]
+name = "nilixctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified service and system control CLI for Nilix"
+
+[dependencies]
+nilix-ipc = { path = "../nilix-ipc" }

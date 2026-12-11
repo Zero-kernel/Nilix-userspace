@@ -1,0 +1,9 @@
+[package]
+name = "nilix-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nilix Rust network interface, routing, and DNS configurator"
+
+[dependencies]
+nilix-ipc = { path = "../nilix-ipc" }

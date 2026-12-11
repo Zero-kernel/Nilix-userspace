@@ -1,0 +1,9 @@
+[package]
+name = "nilix-init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nilix PID 1 bootstrap, FHS setup, and declarative service supervisor"
+
+[dependencies]
+nilix-ipc = { path = "../nilix-ipc" }

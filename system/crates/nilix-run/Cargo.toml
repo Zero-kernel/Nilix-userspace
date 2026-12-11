@@ -1,0 +1,9 @@
+[package]
+name = "nilix-run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight OCI Runtime Spec v1.0 container runtime for Nilix"
+
+[dependencies]
+nilix-ipc = { path = "../nilix-ipc" }

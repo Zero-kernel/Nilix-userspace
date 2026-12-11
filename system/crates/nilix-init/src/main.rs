@@ -1,0 +1,821 @@
+//! `nilix-init` — Nilix PID 1 bootstrapper and declarative service supervisor.
+//!
+//! Responsibilities:
+//! 1. Establish standard Linux FHS symlinks when rootfs resides on `/mnt`.
+//! 2. Mount essential virtual filesystems (`/proc`, `/sys`, `/dev/pts`, `/tmp`, `/run`, `/sys/fs/cgroup`).
+//! 3. Configure hostname and standard system environment.
+//! 4. Load `/etc/nilix/services/*.conf` in topological dependency order.
+//! 5. Run `oneshot` units, supervise `simple` daemons with restart policies and log files.
+//! 6. Serve `/run/nilix/init.sock` (`AF_UNIX`) for `nilixctl` control commands.
+//! 7. Reap orphan zombies (`SIGCHLD`), run optional boot script or interactive shell,
+//!    and coordinate clean shutdown (`SIGTERM` -> `SIGKILL` -> `sync`).
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::symlink;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nilix_ipc::protocol::{ControlRequest, ControlResponse, DEFAULT_SOCKET_PATH};
+use nilix_ipc::sys::{
+    self, WaitOutcome, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART, MS_NODEV, MS_NOEXEC,
+    MS_NOSUID, SIGCHLD, SIGINT, SIGKILL, SIGTERM,
+};
+use nilix_ipc::unit::{load_units_from_dir, RestartPolicy, ServiceType, ServiceUnit};
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CHLD_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_sig(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_sigchld(_sig: i32) {
+    CHLD_RECEIVED.store(true, Ordering::SeqCst);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceState {
+    Stopped,
+    Running,
+    Exited,
+    Failed,
+}
+
+impl ServiceState {
+    fn as_str(self) -> &'static str {
+        match self {
+            ServiceState::Stopped => "stopped",
+            ServiceState::Running => "running",
+            ServiceState::Exited => "exited",
+            ServiceState::Failed => "failed",
+        }
+    }
+}
+
+struct ManagedService {
+    unit: ServiceUnit,
+    state: ServiceState,
+    pid: Option<i32>,
+    last_exit: Option<i32>,
+    restarts: u32,
+    next_restart_at: Option<Instant>,
+    manually_stopped: bool,
+    log_path: PathBuf,
+}
+
+impl ManagedService {
+    fn new(unit: ServiceUnit, log_dir: &Path) -> Self {
+        let log_path = log_dir.join(format!("{}.log", unit.name));
+        Self {
+            unit,
+            state: ServiceState::Stopped,
+            pid: None,
+            last_exit: None,
+            restarts: 0,
+            next_restart_at: None,
+            manually_stopped: false,
+            log_path,
+        }
+    }
+
+    fn summary_line(&self) -> String {
+        let pid_str = self
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let exit_str = self
+            .last_exit
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let ty = match self.unit.service_type {
+            ServiceType::Simple => "simple",
+            ServiceType::Oneshot => "oneshot",
+        };
+        format!(
+            "{}\t{}\t{}\tpid={}\texit={}\trestarts={}",
+            self.unit.name,
+            ty,
+            self.state.as_str(),
+            pid_str,
+            exit_str,
+            self.restarts
+        )
+    }
+
+    fn detail_lines(&self) -> Vec<String> {
+        vec![
+            format!("name: {}", self.unit.name),
+            format!("description: {}", self.unit.description),
+            format!(
+                "type: {}",
+                match self.unit.service_type {
+                    ServiceType::Simple => "simple",
+                    ServiceType::Oneshot => "oneshot",
+                }
+            ),
+            format!("state: {}", self.state.as_str()),
+            format!(
+                "pid: {}",
+                self.pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+            format!(
+                "last_exit: {}",
+                self.last_exit
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+            format!("restarts: {}", self.restarts),
+            format!("exec: {}", self.unit.exec.join(" ")),
+            format!("log: {}", self.log_path.display()),
+        ]
+    }
+}
+
+struct InitConfig {
+    services_dir: PathBuf,
+    log_dir: PathBuf,
+    socket_path: PathBuf,
+    boot_script: Option<PathBuf>,
+    shell_path: Option<PathBuf>,
+    do_mounts: bool,
+    do_fhs_links: bool,
+    do_reboot_syscall: bool,
+}
+
+impl InitConfig {
+    fn from_args(args: &[String]) -> Result<Self, String> {
+        let is_pid1 = sys::pid() == 1;
+        let mut cfg = Self {
+            services_dir: PathBuf::from("/etc/nilix/services"),
+            log_dir: PathBuf::from("/var/log/nilix"),
+            socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
+            boot_script: None,
+            shell_path: None,
+            do_mounts: is_pid1,
+            do_fhs_links: is_pid1,
+            do_reboot_syscall: is_pid1,
+        };
+
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--services" => {
+                    i += 1;
+                    cfg.services_dir =
+                        PathBuf::from(args.get(i).ok_or("--services requires a path")?);
+                }
+                "--log-dir" => {
+                    i += 1;
+                    cfg.log_dir = PathBuf::from(args.get(i).ok_or("--log-dir requires a path")?);
+                }
+                "--socket" => {
+                    i += 1;
+                    cfg.socket_path = PathBuf::from(args.get(i).ok_or("--socket requires a path")?);
+                }
+                "--script" => {
+                    i += 1;
+                    cfg.boot_script = Some(PathBuf::from(
+                        args.get(i).ok_or("--script requires a path")?,
+                    ));
+                }
+                "--shell" => {
+                    i += 1;
+                    cfg.shell_path =
+                        Some(PathBuf::from(args.get(i).ok_or("--shell requires a path")?));
+                }
+                "--no-mount" => {
+                    cfg.do_mounts = false;
+                    cfg.do_fhs_links = false;
+                }
+                "--no-reboot" => {
+                    cfg.do_reboot_syscall = false;
+                }
+                "--help" | "-h" => {
+                    println!("Usage: nilix-init [--services DIR] [--log-dir DIR] [--socket PATH] [--script FILE] [--shell BIN] [--no-mount] [--no-reboot]");
+                    std::process::exit(0);
+                }
+                other => return Err(format!("unknown argument: {}", other)),
+            }
+            i += 1;
+        }
+        Ok(cfg)
+    }
+}
+
+fn ensure_dir(path: &Path) {
+    let _ = fs::create_dir_all(path);
+}
+
+fn setup_fhs_from_mnt() {
+    let mnt = Path::new("/mnt");
+    if !mnt.exists() {
+        return;
+    }
+    let dirs = [
+        "lib", "lib64", "bin", "sbin", "usr", "etc", "var", "opt", "root", "home",
+    ];
+    for name in dirs {
+        let src = mnt.join(name);
+        let dst = Path::new("/").join(name);
+        if src.exists() && fs::symlink_metadata(&dst).is_err() {
+            if let Err(e) = symlink(&src, &dst) {
+                eprintln!(
+                    "[nilix-init] warn: symlink {} -> {}: {}",
+                    dst.display(),
+                    src.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
+fn try_mount(source: &str, target: &str, fstype: &str, flags: u64, data: Option<&str>) {
+    let path = Path::new(target);
+    ensure_dir(path);
+    if let Err(e) = sys::mount_fs(source, path, fstype, flags, data) {
+        // EBUSY (16) or EEXIST (17) is expected when kernel already mounted /proc, /sys, /dev.
+        let code = e.raw_os_error().unwrap_or(0);
+        if code != 16 && code != 17 {
+            eprintln!(
+                "[nilix-init] note: mount {} on {} ({}): {}",
+                source, target, fstype, e
+            );
+        }
+    }
+}
+
+fn mount_early_filesystems() {
+    try_mount(
+        "proc",
+        "/proc",
+        "proc",
+        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        None,
+    );
+    try_mount(
+        "sysfs",
+        "/sys",
+        "sysfs",
+        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        None,
+    );
+    try_mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, None);
+    try_mount("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, None);
+    try_mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, None);
+    try_mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, None);
+    try_mount(
+        "cgroup2",
+        "/sys/fs/cgroup",
+        "cgroup2",
+        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        None,
+    );
+    ensure_dir(Path::new("/run/nilix"));
+    ensure_dir(Path::new("/run/nilix/containers"));
+    ensure_dir(Path::new("/var/log/nilix"));
+}
+
+fn configure_hostname_and_env() {
+    let hostname = fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "nilix".to_string());
+    let _ = sys::set_hostname(&hostname);
+
+    env::set_var(
+        "PATH",
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    );
+    if env::var_os("HOME").is_none() {
+        env::set_var("HOME", "/root");
+    }
+    if env::var_os("TMPDIR").is_none() {
+        env::set_var("TMPDIR", "/tmp");
+    }
+    if env::var_os("TERM").is_none() {
+        env::set_var("TERM", "vt100");
+    }
+}
+
+fn spawn_service_process(svc: &ManagedService) -> Result<i32, String> {
+    if svc.unit.exec.is_empty() {
+        return Err("empty exec command".to_string());
+    }
+    if let Some(parent) = svc.log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&svc.log_path)
+        .map_err(|e| format!("open log {}: {}", svc.log_path.display(), e))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("clone log fd: {}", e))?;
+
+    let mut cmd = Command::new(&svc.unit.exec[0]);
+    if svc.unit.exec.len() > 1 {
+        cmd.args(&svc.unit.exec[1..]);
+    }
+    if svc.unit.workdir.exists() {
+        cmd.current_dir(&svc.unit.workdir);
+    }
+    for (k, v) in &svc.unit.env {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn '{}': {}", svc.unit.exec[0], e))?;
+    Ok(child.id() as i32)
+}
+
+fn start_service(svc: &mut ManagedService) -> Result<String, String> {
+    if svc.state == ServiceState::Running {
+        if let Some(pid) = svc.pid {
+            return Ok(format!("{} already running (pid {})", svc.unit.name, pid));
+        }
+    }
+    svc.manually_stopped = false;
+    svc.next_restart_at = None;
+    let pid = spawn_service_process(svc)?;
+    svc.pid = Some(pid);
+    svc.state = ServiceState::Running;
+    println!(
+        "[nilix-init] started service '{}' (pid={})",
+        svc.unit.name, pid
+    );
+
+    if svc.unit.service_type == ServiceType::Oneshot {
+        match sys::waitpid_blocking(pid) {
+            Ok((_, outcome)) => {
+                let code = outcome.exit_code();
+                svc.pid = None;
+                svc.last_exit = Some(code);
+                if code == 0 {
+                    svc.state = ServiceState::Exited;
+                    println!(
+                        "[nilix-init] oneshot '{}' completed (exit=0)",
+                        svc.unit.name
+                    );
+                    Ok(format!("{} exited 0", svc.unit.name))
+                } else {
+                    svc.state = ServiceState::Failed;
+                    eprintln!(
+                        "[nilix-init] oneshot '{}' failed (exit={})",
+                        svc.unit.name, code
+                    );
+                    Ok(format!("{} failed (exit {})", svc.unit.name, code))
+                }
+            }
+            Err(e) => {
+                svc.pid = None;
+                svc.state = ServiceState::Failed;
+                Err(format!("waitpid({}): {}", pid, e))
+            }
+        }
+    } else {
+        Ok(format!("{} started (pid {})", svc.unit.name, pid))
+    }
+}
+
+fn stop_service(svc: &mut ManagedService) -> Result<String, String> {
+    svc.manually_stopped = true;
+    svc.next_restart_at = None;
+    let Some(pid) = svc.pid else {
+        svc.state = ServiceState::Stopped;
+        return Ok(format!("{} already stopped", svc.unit.name));
+    };
+    let _ = sys::send_signal(pid, SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match sys::waitpid_nohang(pid) {
+            Ok(Some((_, outcome))) => {
+                svc.pid = None;
+                svc.last_exit = Some(outcome.exit_code());
+                svc.state = ServiceState::Stopped;
+                return Ok(format!("{} stopped", svc.unit.name));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let _ = sys::send_signal(pid, SIGKILL);
+    let _ = sys::waitpid_nohang(pid);
+    svc.pid = None;
+    svc.state = ServiceState::Stopped;
+    Ok(format!("{} killed", svc.unit.name))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownAction {
+    None,
+    PowerOff,
+    Reboot,
+}
+
+fn handle_client(
+    stream: UnixStream,
+    services: &mut BTreeMap<String, ManagedService>,
+    order: &[String],
+    shutdown_action: &mut ShutdownAction,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut writer = match stream.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() || line.is_empty() {
+        return;
+    }
+
+    let resp = match ControlRequest::parse_wire(&line) {
+        Err(e) => ControlResponse::err(e),
+        Ok(ControlRequest::Ping) => {
+            ControlResponse::ok("PONG", vec![format!("pid={}", sys::pid())])
+        }
+        Ok(ControlRequest::List) => {
+            let lines: Vec<String> = order
+                .iter()
+                .filter_map(|n| services.get(n))
+                .map(ManagedService::summary_line)
+                .collect();
+            ControlResponse::ok(format!("{} service(s)", lines.len()), lines)
+        }
+        Ok(ControlRequest::Status(name)) => match services.get(&name) {
+            Some(svc) => ControlResponse::ok(svc.state.as_str(), svc.detail_lines()),
+            None => ControlResponse::err(format!("service '{}' not found", name)),
+        },
+        Ok(ControlRequest::Start(name)) => match services.get_mut(&name) {
+            Some(svc) => match start_service(svc) {
+                Ok(msg) => ControlResponse::ok(msg, Vec::new()),
+                Err(e) => ControlResponse::err(e),
+            },
+            None => ControlResponse::err(format!("service '{}' not found", name)),
+        },
+        Ok(ControlRequest::Stop(name)) => match services.get_mut(&name) {
+            Some(svc) => match stop_service(svc) {
+                Ok(msg) => ControlResponse::ok(msg, Vec::new()),
+                Err(e) => ControlResponse::err(e),
+            },
+            None => ControlResponse::err(format!("service '{}' not found", name)),
+        },
+        Ok(ControlRequest::Restart(name)) => match services.get_mut(&name) {
+            Some(svc) => {
+                let _ = stop_service(svc);
+                match start_service(svc) {
+                    Ok(msg) => ControlResponse::ok(msg, Vec::new()),
+                    Err(e) => ControlResponse::err(e),
+                }
+            }
+            None => ControlResponse::err(format!("service '{}' not found", name)),
+        },
+        Ok(ControlRequest::Shutdown) => {
+            *shutdown_action = ShutdownAction::PowerOff;
+            SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+            ControlResponse::ok("shutdown initiated", Vec::new())
+        }
+        Ok(ControlRequest::Reboot) => {
+            *shutdown_action = ShutdownAction::Reboot;
+            SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+            ControlResponse::ok("reboot initiated", Vec::new())
+        }
+    };
+
+    let _ = resp.write_to(&mut writer);
+}
+
+fn find_shell(override_shell: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = override_shell {
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    for candidate in [
+        "/usr/bin/nilix-sh",
+        "/bin/nilix-sh",
+        "/bin/sh",
+        "/mnt/usr/bin/nilix-sh",
+        "/mnt/bin/busybox",
+    ] {
+        let p = Path::new(candidate);
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn spawn_session_child(
+    boot_script: Option<&Path>,
+    shell_override: Option<&Path>,
+) -> Option<(Child, bool)> {
+    if let Some(script) = boot_script {
+        if script.exists() {
+            let shell = find_shell(shell_override)?;
+            let mut cmd = Command::new(&shell);
+            if shell.file_name().and_then(|s| s.to_str()) == Some("busybox") {
+                cmd.arg("sh");
+            }
+            cmd.arg(script);
+            match cmd.spawn() {
+                Ok(child) => {
+                    println!(
+                        "[nilix-init] launched boot script {} via {} (pid={})",
+                        script.display(),
+                        shell.display(),
+                        child.id()
+                    );
+                    return Some((child, true));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[nilix-init] failed to launch boot script {}: {}",
+                        script.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
+
+    let shell = find_shell(shell_override)?;
+    let mut cmd = Command::new(&shell);
+    if shell.file_name().and_then(|s| s.to_str()) == Some("busybox") {
+        cmd.arg("sh").arg("-i");
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            println!(
+                "[nilix-init] launched interactive shell {} (pid={})",
+                shell.display(),
+                child.id()
+            );
+            Some((child, false))
+        }
+        Err(e) => {
+            eprintln!(
+                "[nilix-init] failed to launch shell {}: {}",
+                shell.display(),
+                e
+            );
+            None
+        }
+    }
+}
+
+fn on_child_reaped(
+    reaped_pid: i32,
+    outcome: WaitOutcome,
+    services: &mut BTreeMap<String, ManagedService>,
+) {
+    let code = outcome.exit_code();
+    for svc in services.values_mut() {
+        if svc.pid == Some(reaped_pid) {
+            svc.pid = None;
+            svc.last_exit = Some(code);
+            if svc.manually_stopped {
+                svc.state = ServiceState::Stopped;
+            } else {
+                let should_restart = match svc.unit.restart {
+                    RestartPolicy::No => false,
+                    RestartPolicy::OnFailure => code != 0,
+                    RestartPolicy::Always => true,
+                };
+                if should_restart && svc.restarts < svc.unit.max_restarts {
+                    svc.restarts += 1;
+                    svc.state = ServiceState::Failed;
+                    let backoff_ms = 200u64 * (1u64 << svc.restarts.min(4));
+                    svc.next_restart_at = Some(Instant::now() + Duration::from_millis(backoff_ms));
+                    println!(
+                        "[nilix-init] service '{}' exited ({}); scheduling restart {}/{}",
+                        svc.unit.name, code, svc.restarts, svc.unit.max_restarts
+                    );
+                } else {
+                    svc.state = if code == 0 {
+                        ServiceState::Exited
+                    } else {
+                        ServiceState::Failed
+                    };
+                }
+            }
+            return;
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cfg = match InitConfig::from_args(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[nilix-init] error: {}", e);
+            std::process::exit(2);
+        }
+    };
+
+    println!("[nilix-init] starting (pid={})", sys::pid());
+
+    if cfg.do_fhs_links {
+        setup_fhs_from_mnt();
+    }
+    if cfg.do_mounts {
+        mount_early_filesystems();
+    }
+    configure_hostname_and_env();
+
+    let _ = sys::install_signal_handler(SIGTERM, handle_shutdown_sig);
+    let _ = sys::install_signal_handler(SIGINT, handle_shutdown_sig);
+    let _ = sys::install_signal_handler(SIGCHLD, handle_sigchld);
+
+    // Ensure runtime directories exist.
+    if let Some(parent) = cfg.socket_path.parent() {
+        ensure_dir(parent);
+    }
+    ensure_dir(&cfg.log_dir);
+
+    // Load and start service units.
+    let units = match load_units_from_dir(&cfg.services_dir) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("[nilix-init] service load error: {}", e);
+            Vec::new()
+        }
+    };
+
+    let mut order: Vec<String> = Vec::with_capacity(units.len());
+    let mut services: BTreeMap<String, ManagedService> = BTreeMap::new();
+    for unit in units {
+        order.push(unit.name.clone());
+        services.insert(unit.name.clone(), ManagedService::new(unit, &cfg.log_dir));
+    }
+
+    for name in &order {
+        if let Some(svc) = services.get_mut(name) {
+            if svc.unit.enabled {
+                if let Err(e) = start_service(svc) {
+                    eprintln!("[nilix-init] failed to start '{}': {}", name, e);
+                    svc.state = ServiceState::Failed;
+                }
+            }
+        }
+    }
+
+    // Bind AF_UNIX control socket.
+    let _ = fs::remove_file(&cfg.socket_path);
+    let listener = match UnixListener::bind(&cfg.socket_path) {
+        Ok(l) => {
+            let _ = l.set_nonblocking(true);
+            println!(
+                "[nilix-init] control socket ready at {}",
+                cfg.socket_path.display()
+            );
+            Some(l)
+        }
+        Err(e) => {
+            eprintln!(
+                "[nilix-init] warn: failed to bind {}: {}",
+                cfg.socket_path.display(),
+                e
+            );
+            None
+        }
+    };
+
+    println!("NILIX-INIT-READY");
+
+    // Determine optional boot script (/etc/nilix/boot-script.sh or --script).
+    let effective_script = cfg.boot_script.clone().or_else(|| {
+        let default = PathBuf::from("/etc/nilix/boot-script.sh");
+        if default.exists() {
+            Some(default)
+        } else {
+            None
+        }
+    });
+
+    let mut session_child: Option<(i32, bool)> = None;
+    let mut final_exit_code = 0i32;
+
+    if effective_script.is_some() || cfg.shell_path.is_some() || sys::pid() == 1 {
+        if let Some((child, is_script)) =
+            spawn_session_child(effective_script.as_deref(), cfg.shell_path.as_deref())
+        {
+            let pid = child.id() as i32;
+            // Drop the Child handle without waiting; our unified waitpid(-1) loop reaps it.
+            core::mem::forget(child);
+            session_child = Some((pid, is_script));
+        }
+    }
+
+    let mut shutdown_action = ShutdownAction::None;
+
+    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        // 1. Drain control socket connections.
+        if let Some(ref l) = listener {
+            loop {
+                match l.accept() {
+                    Ok((stream, _)) => {
+                        handle_client(stream, &mut services, &order, &mut shutdown_action);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // 2. Reap any exited children (supervised services, session child, or orphans).
+        CHLD_RECEIVED.store(false, Ordering::SeqCst);
+        while let Ok(Some((reaped_pid, outcome))) = sys::waitpid_nohang(-1) {
+            if let Some((spid, is_script)) = session_child {
+                if reaped_pid == spid {
+                    let code = outcome.exit_code();
+                    session_child = None;
+                    if is_script {
+                        println!("[nilix-init] boot script exited with code {}", code);
+                        final_exit_code = code;
+                        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                        break;
+                    } else if !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                        // Respawn interactive shell unless shutting down.
+                        if let Some((child, false)) =
+                            spawn_session_child(None, cfg.shell_path.as_deref())
+                        {
+                            let pid = child.id() as i32;
+                            core::mem::forget(child);
+                            session_child = Some((pid, false));
+                        } else {
+                            SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            on_child_reaped(reaped_pid, outcome, &mut services);
+        }
+
+        // 3. Process scheduled service restarts.
+        let now = Instant::now();
+        for name in &order {
+            if let Some(svc) = services.get_mut(name) {
+                if let Some(at) = svc.next_restart_at {
+                    if now >= at {
+                        svc.next_restart_at = None;
+                        if let Err(e) = start_service(svc) {
+                            eprintln!("[nilix-init] restart '{}' failed: {}", name, e);
+                        }
+                    }
+                }
+            }
+        }
+
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Orderly shutdown: stop all services in reverse dependency order.
+    println!("[nilix-init] shutting down services...");
+    for name in order.iter().rev() {
+        if let Some(svc) = services.get_mut(name) {
+            let _ = stop_service(svc);
+        }
+    }
+    let _ = fs::remove_file(&cfg.socket_path);
+    sys::sync_all();
+    println!("NILIX-INIT-SHUTDOWN-OK");
+
+    if cfg.do_reboot_syscall {
+        match shutdown_action {
+            ShutdownAction::Reboot => {
+                let _ = sys::sys_reboot(LINUX_REBOOT_CMD_RESTART);
+            }
+            ShutdownAction::PowerOff => {
+                let _ = sys::sys_reboot(LINUX_REBOOT_CMD_POWER_OFF);
+            }
+            ShutdownAction::None => {}
+        }
+    }
+
+    std::process::exit(final_exit_code);
+}
