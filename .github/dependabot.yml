@@ -1,0 +1,67 @@
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+      time: "09:30"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 3
+    labels:
+      - dependencies
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      userspace-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /fuzzer
+    schedule:
+      interval: monthly
+      time: "10:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 3
+    labels:
+      - dependencies
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      rustcrypto:
+        patterns:
+          - "hmac"
+          - "sha2"
+          - "sha3"
+          - "digest"
+          - "crypto-common"
+          - "block-buffer"
+      fuzzer-tools-minor-and-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "hmac"
+          - "sha2"
+          - "sha3"
+          - "digest"
+          - "crypto-common"
+          - "block-buffer"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+      time: "11:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 3
+    labels:
+      - dependencies
+    commit-message:
+      prefix: chore(deps)

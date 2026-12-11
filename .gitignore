@@ -1,0 +1,13 @@
+/target/
+/clippy-userspace-target/
+/fuzzer/target/
+/nilix-syz-fuzzer/target/
+/system/target/
+/rootfs/out/
+*.img
+*.log
+*.swp
+*~
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,65 @@
+name: Userspace CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: userspace-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  license:
+    name: REUSE license check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install 'reuse[charset-normalizer]==6.2.0'
+      - run: reuse lint
+
+  legacy-and-fuzzers:
+    name: Legacy no_std & fuzzers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly-2025-12-08
+          components: rustfmt, clippy, rust-src
+          targets: x86_64-unknown-none
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --release --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins
+      - run: cargo test --locked --manifest-path fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
+      - run: cargo clippy --locked --manifest-path fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+      - run: cargo test --locked --manifest-path nilix-syz-fuzzer/Cargo.toml --all-targets --target x86_64-unknown-linux-gnu
+
+  system-workspace:
+    name: Hybrid Rust system workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools e2fsprogs
+      - name: Check system workspace if present
+        run: |
+          if [ -f system/Cargo.toml ]; then
+            cargo fmt --manifest-path system/Cargo.toml --all -- --check
+            cargo clippy --manifest-path system/Cargo.toml --all-targets -- -D warnings
+            cargo test --manifest-path system/Cargo.toml --all-targets
+            bash system/build-musl.sh
+          fi
