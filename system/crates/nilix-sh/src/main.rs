@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -80,7 +81,10 @@ struct Job {
     /// are still alive, so remaining children stay reaped without colliding
     /// with the newer job's `wait` lookup or completion status.
     id: Option<u32>,
-    last_pid: u32,
+    /// PID of the final pipeline stage if it spawned; `None` when the final
+    /// stage failed before spawn and its exit status is already recorded in
+    /// `last_status`.
+    last_pid: Option<u32>,
     desc: String,
     children: Vec<Child>,
     last_status: Option<i32>,
@@ -91,6 +95,10 @@ const MAX_COMPLETED_JOBS: usize = 256;
 struct Shell {
     vars: HashMap<String, String>,
     exported: HashSet<String>,
+    /// Inherited environment entries whose key is UTF-8 but value is non-UTF-8.
+    opaque_env_by_key: HashMap<String, OsString>,
+    /// Inherited environment entries whose key itself is non-UTF-8.
+    opaque_env_raw: Vec<(OsString, OsString)>,
     last_status: i32,
     last_bg_pid: Option<u32>,
     args: Vec<String>,
@@ -102,15 +110,40 @@ struct Shell {
 
 impl Shell {
     fn new(args: Vec<String>) -> Self {
+        Self::from_env_iter(args, env::vars_os())
+    }
+
+    fn from_env_iter<I>(args: Vec<String>, iter: I) -> Self
+    where
+        I: IntoIterator<Item = (OsString, OsString)>,
+    {
         let mut vars = HashMap::new();
         let mut exported = HashSet::new();
-        for (k, v) in env::vars() {
-            exported.insert(k.clone());
-            vars.insert(k, v);
+        let mut opaque_env_by_key = HashMap::new();
+        let mut opaque_env_raw = Vec::new();
+        for (k_os, v_os) in iter {
+            match k_os.into_string() {
+                Ok(k) => {
+                    exported.insert(k.clone());
+                    match v_os.into_string() {
+                        Ok(v) => {
+                            vars.insert(k, v);
+                        }
+                        Err(raw_v) => {
+                            opaque_env_by_key.insert(k, raw_v);
+                        }
+                    }
+                }
+                Err(raw_k) => {
+                    opaque_env_raw.push((raw_k, v_os));
+                }
+            }
         }
         Self {
             vars,
             exported,
+            opaque_env_by_key,
+            opaque_env_raw,
             last_status: 0,
             last_bg_pid: None,
             args,
@@ -119,6 +152,17 @@ impl Shell {
             should_exit: None,
             errexit: false,
         }
+    }
+
+    fn set_var(&mut self, key: String, val: String) {
+        self.opaque_env_by_key.remove(&key);
+        self.vars.insert(key, val);
+    }
+
+    fn unset_var(&mut self, key: &str) {
+        self.vars.remove(key);
+        self.opaque_env_by_key.remove(key);
+        self.exported.remove(key);
     }
 
     fn record_completed_job(&mut self, pid: u32, status: i32) {
@@ -264,23 +308,30 @@ impl Shell {
         self.last_status
     }
 
-    fn register_background_job(&mut self, pid: u32, desc: String, children: Vec<Child>) {
+    fn register_background_job(
+        &mut self,
+        job_id: u32,
+        last_pid: Option<u32>,
+        initial_last_status: Option<i32>,
+        desc: String,
+        children: Vec<Child>,
+    ) {
         // Discard any stale unwaited status from an earlier job whose PID was reused.
-        self.completed_jobs.retain(|(p, _)| *p != pid);
+        self.completed_jobs.retain(|(p, _)| *p != job_id);
         // Transfer sole PID ownership from any older pipeline whose last stage
-        // exited (releasing `pid`) while upstream stages are still running.
+        // exited (releasing `job_id`) while upstream stages are still running.
         for existing in &mut self.jobs {
-            if existing.id == Some(pid) {
+            if existing.id == Some(job_id) {
                 existing.id = None;
             }
         }
-        self.last_bg_pid = Some(pid);
+        self.last_bg_pid = Some(job_id);
         self.jobs.push(Job {
-            id: Some(pid),
-            last_pid: pid,
+            id: Some(job_id),
+            last_pid,
             desc,
             children,
-            last_status: None,
+            last_status: initial_last_status,
         });
     }
 
@@ -291,7 +342,7 @@ impl Shell {
             job.children.retain_mut(|child| match child.try_wait() {
                 Ok(None) => true,
                 Ok(Some(status)) => {
-                    if child.id() == last_pid {
+                    if last_pid == Some(child.id()) {
                         job.last_status = Some(status.code().unwrap_or(1));
                     }
                     false
@@ -325,6 +376,8 @@ impl Shell {
         let count = pipeline.cmds.len();
         let mut children: Vec<Child> = Vec::with_capacity(count);
         let mut prev_stdin: Option<File> = None;
+        let mut last_stage_pid: Option<u32> = None;
+        let mut last_stage_status: Option<i32> = None;
 
         for (idx, raw_cmd) in pipeline.cmds.iter().enumerate() {
             let expanded = self.expand_cmd(raw_cmd);
@@ -339,10 +392,11 @@ impl Shell {
                     Err(e) => {
                         eprintln!("nilix-sh: pipe error: {}", e);
                         drop(prev_stdin.take());
-                        for mut c in children {
-                            let _ = c.wait();
+                        if is_last {
+                            last_stage_pid = None;
+                            last_stage_status = Some(1);
                         }
-                        return 1;
+                        continue;
                     }
                 }
             } else {
@@ -353,16 +407,21 @@ impl Shell {
                 Ok(r) => r,
                 Err((msg, mut err_target)) => {
                     write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
-                    drop(next_in);
-                    for mut c in children {
-                        let _ = c.wait();
+                    if is_last {
+                        last_stage_pid = None;
+                        last_stage_status = Some(1);
                     }
-                    return 1;
+                    prev_stdin = next_in;
+                    continue;
                 }
             };
 
             if expanded.argv.is_empty() {
                 drop(resolved);
+                if is_last {
+                    last_stage_pid = None;
+                    last_stage_status = Some(0);
+                }
                 prev_stdin = next_in;
                 continue;
             }
@@ -376,17 +435,24 @@ impl Shell {
                 true,
             ) {
                 Ok(child) => {
+                    if is_last {
+                        last_stage_pid = Some(child.id());
+                        last_stage_status = None;
+                    }
                     drop(resolved);
                     prev_stdin = next_in;
                     children.push(child);
                 }
                 Err(code) => {
+                    // Close this stage's pipe ends so upstream producers see
+                    // SIGPIPE/EPIPE and downstream stages see EOF, while still
+                    // launching all remaining downstream stages.
                     drop(resolved);
-                    drop(next_in);
-                    for mut c in children {
-                        let _ = c.wait();
+                    if is_last {
+                        last_stage_pid = None;
+                        last_stage_status = Some(code);
                     }
-                    return code;
+                    prev_stdin = next_in;
                 }
             }
         }
@@ -394,24 +460,33 @@ impl Shell {
         drop(prev_stdin.take());
 
         if pipeline.background {
-            if let Some(last) = children.last() {
-                let pid = last.id();
+            if let Some(job_id) = last_stage_pid.or_else(|| children.last().map(Child::id)) {
                 let desc = pipeline
                     .cmds
                     .iter()
                     .map(|c| c.argv.join(" "))
                     .collect::<Vec<_>>()
                     .join(" | ");
-                self.register_background_job(pid, desc, children);
+                self.register_background_job(
+                    job_id,
+                    last_stage_pid,
+                    last_stage_status,
+                    desc,
+                    children,
+                );
             }
             return 0;
         }
 
-        let mut last_code = 0;
+        let mut last_code = last_stage_status.unwrap_or(0);
         for mut child in children {
-            match child.wait() {
-                Ok(status) => last_code = status.code().unwrap_or(1),
-                Err(_) => last_code = 1,
+            let is_last = last_stage_pid == Some(child.id());
+            let rc = match child.wait() {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(_) => 1,
+            };
+            if is_last {
+                last_code = rc;
             }
         }
         last_code
@@ -455,9 +530,14 @@ impl Shell {
 
     fn apply_child_env(&self, cmd: &mut Command, assignments: &[(String, String)]) {
         cmd.env_clear();
+        for (k, v) in &self.opaque_env_raw {
+            cmd.env(k, v);
+        }
         for k in &self.exported {
             if let Some(v) = self.vars.get(k) {
                 cmd.env(k, v);
+            } else if let Some(raw_v) = self.opaque_env_by_key.get(k) {
+                cmd.env(k, raw_v);
             }
         }
         for (k, v) in assignments {
@@ -593,7 +673,7 @@ impl Shell {
         let cmd = self.expand_cmd(raw);
         if cmd.argv.is_empty() {
             for (k, v) in cmd.assignments {
-                self.vars.insert(k, v);
+                self.set_var(k, v);
             }
             if !cmd.redirs.is_empty() {
                 if let Err((msg, mut err_target)) = open_redirs(None, None, &cmd.redirs) {
@@ -757,7 +837,7 @@ impl Shell {
                 }
                 for a in args {
                     if let Some((k, v)) = a.split_once('=') {
-                        self.vars.insert(k.to_string(), v.to_string());
+                        self.set_var(k.to_string(), v.to_string());
                         self.exported.insert(k.to_string());
                     } else {
                         self.exported.insert(a.to_string());
@@ -767,8 +847,7 @@ impl Shell {
             }
             "unset" => {
                 for a in args {
-                    self.vars.remove(a);
-                    self.exported.remove(a);
+                    self.unset_var(a);
                 }
                 0
             }
@@ -843,14 +922,14 @@ impl Shell {
                 };
                 match read_res {
                     Ok(0) => {
-                        self.vars.insert(var_name.to_string(), String::new());
+                        self.set_var(var_name.to_string(), String::new());
                         1
                     }
                     Ok(_) => {
                         while line.ends_with('\n') || line.ends_with('\r') {
                             line.pop();
                         }
-                        self.vars.insert(var_name.to_string(), line);
+                        self.set_var(var_name.to_string(), line);
                         0
                     }
                     Err(e) => {
@@ -939,7 +1018,7 @@ impl Shell {
 fn wait_job(job: Job) -> i32 {
     let mut last_code = job.last_status.unwrap_or(0);
     for mut child in job.children {
-        let is_last = child.id() == job.last_pid;
+        let is_last = job.last_pid == Some(child.id());
         let rc = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
         if is_last {
             last_code = rc;
@@ -1354,11 +1433,22 @@ fn run_script(shell: &mut Shell, content: &str) -> i32 {
     shell.last_status
 }
 
+fn shell_args_for_c(argv: &[String]) -> Vec<String> {
+    if argv.len() >= 4 {
+        argv[3..].to_vec()
+    } else {
+        vec![argv
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "nilix-sh".to_string())]
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
     if args.len() >= 3 && args[1] == "-c" {
-        let mut sh = Shell::new(args.clone());
+        let mut sh = Shell::new(shell_args_for_c(&args));
         let code = run_script(&mut sh, &args[2]);
         std::process::exit(code);
     }
@@ -1382,7 +1472,11 @@ fn main() {
     // before dispatching so builtins such as `read` never deadlock on `stdin`.
     let mut sh = Shell::new(args);
     loop {
-        let prompt = env::var("PS1").unwrap_or_else(|_| "nilix# ".to_string());
+        let prompt = sh
+            .vars
+            .get("PS1")
+            .cloned()
+            .unwrap_or_else(|| "nilix# ".to_string());
         print!("{}", prompt);
         let _ = io::stdout().flush();
 
@@ -1600,7 +1694,7 @@ mod tests {
             .unwrap();
         sh.jobs.push(Job {
             id: Some(77777),
-            last_pid: 77777,
+            last_pid: Some(77777),
             desc: "old-pipeline".into(),
             children: vec![upstream],
             last_status: Some(9),
@@ -1612,9 +1706,13 @@ mod tests {
             .spawn()
             .unwrap();
         let real_new_pid = new_child.id();
-        sh.register_background_job(77777, "new-job".into(), vec![new_child]);
-        // Adjust last_pid for the simulated PID match in the test helper.
-        sh.jobs.last_mut().unwrap().last_pid = real_new_pid;
+        sh.register_background_job(
+            77777,
+            Some(real_new_pid),
+            None,
+            "new-job".into(),
+            vec![new_child],
+        );
 
         // Older job must still be tracked for reaping, but no longer own PID 77777.
         assert_eq!(sh.jobs.len(), 2);
@@ -1850,6 +1948,77 @@ mod tests {
         assert!(fs::read_to_string(&pipe_missing_err)
             .unwrap()
             .contains("command not found"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_non_utf8_env_downstream_pipeline_failure_and_dash_c_args() {
+        use std::os::unix::ffi::OsStringExt;
+
+        // 1. Non-UTF-8 inherited environment entry must not panic and must be preserved for children.
+        let dir = env::temp_dir().join(format!("nilix-sh-r11-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let raw_val = OsString::from_vec(vec![b'o', b'k', 0xff, b'!']);
+        let mut init_env: Vec<(OsString, OsString)> = env::vars_os().collect();
+        init_env.push((OsString::from("NILIX_RAW_BYTES"), raw_val));
+        let mut sh_raw = Shell::from_env_iter(vec!["nilix-sh".into()], init_env);
+        let raw_out = dir.join("raw.out");
+        let rc_raw = sh_raw.run_line(&format!(
+            "/bin/sh -c 'printf \"%s\" \"$NILIX_RAW_BYTES\"' > {}",
+            raw_out.display()
+        ));
+        assert_eq!(rc_raw, 0);
+        assert_eq!(fs::read(&raw_out).unwrap(), vec![b'o', b'k', 0xff, b'!']);
+
+        // 2. Downstream stages still execute when an upstream pipeline stage fails lookup,
+        // and background pipelines with a failed last stage do not block synchronously.
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+        let down_out = dir.join("down.out");
+        let down_err = dir.join("down.err");
+        let rc_pipe = sh.run_line(&format!(
+            "__nilix_missing_upstream__ 2>{} | /bin/echo done > {}",
+            down_err.display(),
+            down_out.display()
+        ));
+        assert_eq!(rc_pipe, 0);
+        assert_eq!(fs::read_to_string(&down_out).unwrap(), "done\n");
+        assert!(fs::read_to_string(&down_err)
+            .unwrap()
+            .contains("command not found"));
+
+        let start = std::time::Instant::now();
+        let bg_err = dir.join("bg_fail.err");
+        let rc_bg = sh.run_line(&format!(
+            "/bin/sleep 1 | __nilix_missing_last__ 2>{} &",
+            bg_err.display()
+        ));
+        let elapsed = start.elapsed();
+        assert_eq!(rc_bg, 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "background pipeline with failed last stage blocked for {:?}",
+            elapsed
+        );
+        let bg_pid = sh.last_bg_pid.expect("bg pid recorded");
+        assert_eq!(sh.run_line(&format!("wait {}", bg_pid)), 127);
+
+        // 3. `sh -c <cmd> [command_name [arg1 ...]]` maps $0 and $1.. per POSIX.
+        let c_args = shell_args_for_c(&[
+            "nilix-sh".into(),
+            "-c".into(),
+            "echo $0 $1 $2".into(),
+            "job".into(),
+            "report".into(),
+            "extra".into(),
+        ]);
+        let sh_c = Shell::new(c_args);
+        assert_eq!(sh_c.expand_word("$0|$1|$2"), "job|report|extra");
+
+        let c_no_name = shell_args_for_c(&["nilix-sh".into(), "-c".into(), "echo $0".into()]);
+        let sh_c0 = Shell::new(c_no_name);
+        assert_eq!(sh_c0.expand_word("$0|$1"), "nilix-sh|");
 
         let _ = fs::remove_dir_all(&dir);
     }

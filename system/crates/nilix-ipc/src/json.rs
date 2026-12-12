@@ -34,6 +34,17 @@ impl JsonValue {
         }
     }
 
+    pub fn as_u32_exact(&self) -> Option<u32> {
+        match self {
+            JsonValue::Number(n)
+                if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= (u32::MAX as f64) =>
+            {
+                Some(*n as u32)
+            }
+            _ => None,
+        }
+    }
+
     pub fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             JsonValue::Array(a) => Some(a.as_slice()),

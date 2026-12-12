@@ -163,15 +163,25 @@ struct SigSet {
     val: [u64; 16],
 }
 
+/// Userspace `struct sigaction` matching x86-64 musl and glibc libc ABI.
 #[repr(C)]
 struct SigAction {
     sa_handler: usize,
-    sa_flags: u64,
-    sa_restorer: usize,
     sa_mask: SigSet,
+    sa_flags: i32,
+    sa_restorer: usize,
 }
 
-const SA_RESTART: u64 = 0x1000_0000;
+const SA_RESTART: i32 = 0x1000_0000;
+
+#[repr(C)]
+struct RLimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+const RLIMIT_NOFILE: i32 = 7;
+const SYS_CLOSE_RANGE: i64 = 436;
 
 extern "C" {
     fn mount(
@@ -212,6 +222,7 @@ extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
+    fn getrlimit(resource: i32, rlim: *mut RLimit) -> i32;
     fn syscall(num: i64, ...) -> i64;
 }
 
@@ -497,6 +508,47 @@ pub fn exec_program(path: &Path, argv: &[String], envp: &[String]) -> io::Error 
 
 pub fn exit_now(code: i32) -> ! {
     unsafe { _exit(code) }
+}
+
+/// Close every file descriptor strictly greater than `min_fd` in the current
+/// process. Uses `close_range(2)` when supported by the kernel, falling back to
+/// `/proc/self/fd` enumeration and finally an `RLIMIT_NOFILE`-bounded scan.
+pub fn close_fds_above(min_fd: i32) {
+    let first = min_fd.saturating_add(1).max(0);
+    let rc = unsafe { syscall(SYS_CLOSE_RANGE, first as i64, u32::MAX as i64, 0i64) };
+    if rc == 0 {
+        return;
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+        let mut fds = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if let Ok(fd) = name.parse::<i32>() {
+                    if fd >= first {
+                        fds.push(fd);
+                    }
+                }
+            }
+        }
+        for fd in fds {
+            close_raw(fd);
+        }
+        return;
+    }
+
+    let mut rl = RLimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let limit = if unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur > 0 {
+        (rl.rlim_cur as i32).clamp(256, 65536)
+    } else {
+        4096
+    };
+    for fd in first..limit {
+        close_raw(fd);
+    }
 }
 
 pub fn unshare_namespaces(flags: i32) -> io::Result<()> {
@@ -970,6 +1022,41 @@ mod tests {
     fn test_rtentry_size_matches_linux_x86_64() {
         assert_eq!(core::mem::size_of::<RtEntry>(), 120);
         assert_eq!(core::mem::size_of::<IfReq>(), 40);
+        // Verify libc `struct sigaction` x86_64 musl/glibc layout:
+        // sa_handler(0..8), sa_mask(8..136), sa_flags(136..140), pad(140..144), sa_restorer(144..152).
+        assert_eq!(core::mem::size_of::<SigAction>(), 152);
+        assert_eq!(core::mem::offset_of!(SigAction, sa_handler), 0);
+        assert_eq!(core::mem::offset_of!(SigAction, sa_mask), 8);
+        assert_eq!(core::mem::offset_of!(SigAction, sa_flags), 136);
+        assert_eq!(core::mem::offset_of!(SigAction, sa_restorer), 144);
+    }
+
+    #[test]
+    fn test_sigaction_install_preserves_sa_restart_and_empty_mask() {
+        extern "C" fn dummy_handler(_: i32) {}
+        let mut prev = SigAction {
+            sa_handler: 0,
+            sa_mask: SigSet { val: [0; 16] },
+            sa_flags: 0,
+            sa_restorer: 0,
+        };
+        let mut installed = SigAction {
+            sa_handler: 0,
+            sa_mask: SigSet { val: [0; 16] },
+            sa_flags: 0,
+            sa_restorer: 0,
+        };
+        unsafe {
+            assert_eq!(sigaction(SIGUSR1, core::ptr::null(), &mut prev), 0);
+        }
+        install_signal_handler(SIGUSR1, dummy_handler).expect("install SIGUSR1");
+        unsafe {
+            assert_eq!(sigaction(SIGUSR1, core::ptr::null(), &mut installed), 0);
+            let _ = sigaction(SIGUSR1, &prev, core::ptr::null_mut());
+        }
+        assert_eq!(installed.sa_handler, dummy_handler as *const () as usize);
+        assert_ne!(installed.sa_flags & SA_RESTART, 0);
+        assert_eq!(installed.sa_mask.val[0], 0);
     }
 
     #[test]

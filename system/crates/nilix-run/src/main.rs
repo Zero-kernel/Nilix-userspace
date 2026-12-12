@@ -7,7 +7,7 @@
 //! - cgroup v2 hierarchy placement (`/sys/fs/cgroup/<cgroupsPath>/cgroup.procs`)
 //! - `sethostname`, `chroot` rootfs isolation, `cwd`, and `env` injection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -54,26 +54,56 @@ impl OciSpec {
         let proc_obj = root
             .get("process")
             .ok_or_else(|| "config.json missing 'process' object".to_string())?;
-        if let Some(user_obj) = proc_obj.get("user") {
-            let uid = user_obj.get("uid").and_then(JsonValue::as_i64).unwrap_or(0);
-            let gid = user_obj.get("gid").and_then(JsonValue::as_i64).unwrap_or(0);
-            let extra_gids = user_obj
-                .get("additionalGids")
-                .and_then(JsonValue::as_array)
-                .map(|a| !a.is_empty())
-                .unwrap_or(false);
-            if uid != 0 || gid != 0 || extra_gids {
-                return Err(format!(
-                    "unsupported process.user (uid={}, gid={}, additionalGids={}): nilix-run does not yet drop privileges",
-                    uid, gid, extra_gids
-                ));
-            }
-            if let Some(umask) = user_obj.get("umask") {
-                if !matches!(umask, JsonValue::Null) {
-                    return Err(
-                        "unsupported process.user.umask: nilix-run does not yet apply custom umask"
-                            .to_string(),
-                    );
+        if proc_obj.as_object().is_none() {
+            return Err("config.json 'process' must be an object".to_string());
+        }
+        if let Some(user_val) = proc_obj.get("user") {
+            if !matches!(user_val, JsonValue::Null) {
+                if user_val.as_object().is_none() {
+                    return Err("process.user must be an object".to_string());
+                }
+                let uid = match user_val.get("uid") {
+                    None | Some(JsonValue::Null) => 0u32,
+                    Some(v) => v.as_u32_exact().ok_or_else(|| {
+                        "process.user.uid must be an integer in 0..=4294967295".to_string()
+                    })?,
+                };
+                let gid = match user_val.get("gid") {
+                    None | Some(JsonValue::Null) => 0u32,
+                    Some(v) => v.as_u32_exact().ok_or_else(|| {
+                        "process.user.gid must be an integer in 0..=4294967295".to_string()
+                    })?,
+                };
+                let extra_gids = match user_val.get("additionalGids") {
+                    None | Some(JsonValue::Null) => false,
+                    Some(v) => {
+                        let arr = v.as_array().ok_or_else(|| {
+                            "process.user.additionalGids must be an array of integers".to_string()
+                        })?;
+                        for item in arr {
+                            if item.as_u32_exact().is_none() {
+                                return Err(
+                                    "process.user.additionalGids entries must be integers in 0..=4294967295"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        !arr.is_empty()
+                    }
+                };
+                if uid != 0 || gid != 0 || extra_gids {
+                    return Err(format!(
+                        "unsupported process.user (uid={}, gid={}, additionalGids={}): nilix-run does not yet drop privileges",
+                        uid, gid, extra_gids
+                    ));
+                }
+                if let Some(umask) = user_val.get("umask") {
+                    if !matches!(umask, JsonValue::Null) {
+                        return Err(
+                            "unsupported process.user.umask: nilix-run does not yet apply custom umask"
+                                .to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -109,15 +139,26 @@ impl OciSpec {
                 );
             }
         }
-        if let Some(hooks) = root.get("hooks").and_then(JsonValue::as_object) {
-            if hooks
-                .values()
-                .any(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-            {
-                return Err(
-                    "unsupported hooks: nilix-run does not yet execute OCI lifecycle hooks"
-                        .to_string(),
-                );
+        if let Some(hooks_val) = root.get("hooks") {
+            if !matches!(hooks_val, JsonValue::Null) {
+                let hooks = hooks_val
+                    .as_object()
+                    .ok_or_else(|| "hooks must be an object".to_string())?;
+                for v in hooks.values() {
+                    match v {
+                        JsonValue::Null => {}
+                        JsonValue::Array(a) if a.is_empty() => {}
+                        JsonValue::Array(_) => {
+                            return Err(
+                                "unsupported hooks: nilix-run does not yet execute OCI lifecycle hooks"
+                                    .to_string(),
+                            );
+                        }
+                        _ => {
+                            return Err("hooks entries must be arrays".to_string());
+                        }
+                    }
+                }
             }
         }
         if let Some(caps) = proc_obj.get("capabilities") {
@@ -128,29 +169,48 @@ impl OciSpec {
                 );
             }
         }
-        if proc_obj
-            .get("noNewPrivileges")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false)
-        {
-            return Err(
-                "unsupported process.noNewPrivileges=true: nilix-run does not yet set PR_SET_NO_NEW_PRIVS"
-                    .to_string(),
-            );
-        }
-        if let Some(rlimits) = proc_obj.get("rlimits").and_then(JsonValue::as_array) {
-            if !rlimits.is_empty() {
-                return Err(
-                    "unsupported process.rlimits: nilix-run cannot yet enforce rlimits".to_string(),
-                );
+        if let Some(nnp) = proc_obj.get("noNewPrivileges") {
+            match nnp {
+                JsonValue::Null | JsonValue::Bool(false) => {}
+                JsonValue::Bool(true) => {
+                    return Err(
+                        "unsupported process.noNewPrivileges=true: nilix-run does not yet set PR_SET_NO_NEW_PRIVS"
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    return Err("process.noNewPrivileges must be a boolean".to_string());
+                }
             }
         }
-        if let Some(mounts) = root.get("mounts").and_then(JsonValue::as_array) {
-            if !mounts.is_empty() {
-                return Err(
-                    "unsupported mounts array: nilix-run does not yet apply custom OCI mounts"
-                        .to_string(),
-                );
+        if let Some(rlimits_val) = proc_obj.get("rlimits") {
+            match rlimits_val {
+                JsonValue::Null => {}
+                JsonValue::Array(rlimits) if rlimits.is_empty() => {}
+                JsonValue::Array(_) => {
+                    return Err(
+                        "unsupported process.rlimits: nilix-run cannot yet enforce rlimits"
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    return Err("process.rlimits must be an array".to_string());
+                }
+            }
+        }
+        if let Some(mounts_val) = root.get("mounts") {
+            match mounts_val {
+                JsonValue::Null => {}
+                JsonValue::Array(mounts) if mounts.is_empty() => {}
+                JsonValue::Array(_) => {
+                    return Err(
+                        "unsupported mounts array: nilix-run does not yet apply custom OCI mounts"
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    return Err("mounts must be an array".to_string());
+                }
             }
         }
         let args_arr = proc_obj
@@ -188,134 +248,203 @@ impl OciSpec {
             .unwrap_or("/")
             .to_string();
 
-        let root_obj = root.get("root");
-        let root_path = PathBuf::from(
-            root_obj
-                .and_then(|r| r.get("path"))
-                .and_then(JsonValue::as_str)
-                .unwrap_or("rootfs"),
-        );
-        let root_readonly = root_obj
-            .and_then(|r| r.get("readonly"))
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        if root_readonly {
-            return Err(
-                "unsupported root.readonly=true: nilix-run cannot yet enforce read-only rootfs"
-                    .to_string(),
-            );
+        let root_obj = match root.get("root") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => {
+                if v.as_object().is_none() {
+                    return Err("config.json 'root' must be an object".to_string());
+                }
+                Some(v)
+            }
+        };
+        let root_path = PathBuf::from(match root_obj.and_then(|r| r.get("path")) {
+            None | Some(JsonValue::Null) => "rootfs",
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| "root.path must be a string".to_string())?,
+        });
+        let root_readonly = false;
+        if let Some(ro_val) = root_obj.and_then(|r| r.get("readonly")) {
+            match ro_val {
+                JsonValue::Null | JsonValue::Bool(false) => {}
+                JsonValue::Bool(true) => {
+                    return Err(
+                        "unsupported root.readonly=true: nilix-run cannot yet enforce read-only rootfs"
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    return Err("root.readonly must be a boolean".to_string());
+                }
+            }
         }
 
         let mut namespaces = Vec::new();
         let mut cgroups_path = None;
         let mut rootfs_propagation = None;
         if let Some(linux) = root.get("linux") {
-            if let Some(prop_val) = linux.get("rootfsPropagation") {
-                match prop_val {
-                    JsonValue::Null => {}
-                    JsonValue::String(s) if s.is_empty() => {}
-                    JsonValue::String(s) if s == "private" => {
-                        rootfs_propagation = Some(s.clone());
-                    }
-                    JsonValue::String(other) => {
-                        return Err(format!(
-                            "unsupported linux.rootfsPropagation='{}': nilix-run only supports 'private'",
-                            other
-                        ));
-                    }
-                    _ => {
-                        return Err("linux.rootfsPropagation must be a string".to_string());
-                    }
+            if !matches!(linux, JsonValue::Null) {
+                if linux.as_object().is_none() {
+                    return Err("config.json 'linux' must be an object".to_string());
                 }
-            }
-            if let Some(seccomp) = linux.get("seccomp") {
-                if !matches!(seccomp, JsonValue::Null) {
-                    return Err(
-                        "unsupported linux.seccomp: nilix-run cannot yet load seccomp-BPF profiles"
-                            .to_string(),
-                    );
-                }
-            }
-            if let Some(resources) = linux.get("resources").and_then(JsonValue::as_object) {
-                if !resources.is_empty() {
-                    return Err(
-                        "unsupported linux.resources: nilix-run cannot yet enforce cgroup resource limits"
-                            .to_string(),
-                    );
-                }
-            }
-            if let Some(masked) = linux.get("maskedPaths").and_then(JsonValue::as_array) {
-                if !masked.is_empty() {
-                    return Err(
-                        "unsupported linux.maskedPaths: nilix-run cannot yet mask paths"
-                            .to_string(),
-                    );
-                }
-            }
-            if let Some(ro_paths) = linux.get("readonlyPaths").and_then(JsonValue::as_array) {
-                if !ro_paths.is_empty() {
-                    return Err(
-                        "unsupported linux.readonlyPaths: nilix-run cannot yet enforce readonly paths"
-                            .to_string(),
-                    );
-                }
-            }
-            if let Some(devices) = linux.get("devices").and_then(JsonValue::as_array) {
-                if !devices.is_empty() {
-                    return Err(
-                        "unsupported linux.devices: nilix-run cannot yet provision device nodes"
-                            .to_string(),
-                    );
-                }
-            }
-            if let Some(sysctl) = linux.get("sysctl").and_then(JsonValue::as_object) {
-                if !sysctl.is_empty() {
-                    return Err(
-                        "unsupported linux.sysctl: nilix-run cannot yet apply sysctl overrides"
-                            .to_string(),
-                    );
-                }
-            }
-            for map_key in ["uidMappings", "gidMappings"] {
-                if let Some(arr) = linux.get(map_key).and_then(JsonValue::as_array) {
-                    if !arr.is_empty() {
-                        return Err(format!(
-                            "unsupported linux.{}: user namespace ID mappings are not yet implemented",
-                            map_key
-                        ));
-                    }
-                }
-            }
-            if let Some(ns_arr) = linux.get("namespaces").and_then(JsonValue::as_array) {
-                for ns in ns_arr {
-                    let Some(ty) = ns.get("type").and_then(JsonValue::as_str) else {
-                        return Err("linux.namespaces entry missing string 'type'".to_string());
-                    };
-                    if let Some(path) = ns.get("path").and_then(JsonValue::as_str) {
-                        if !path.is_empty() {
-                            return Err(format!(
-                                "unsupported linux.namespaces[type={}].path='{}': joining existing namespaces via setns is not yet implemented",
-                                ty, path
-                            ));
+                if let Some(prop_val) = linux.get("rootfsPropagation") {
+                    match prop_val {
+                        JsonValue::Null => {}
+                        JsonValue::String(s) if s.is_empty() => {}
+                        JsonValue::String(s) if s == "private" => {
+                            rootfs_propagation = Some(s.clone());
                         }
-                    }
-                    match ty {
-                        "uts" | "ipc" | "cgroup" | "mount" | "network" => {
-                            namespaces.push(ty.to_string());
-                        }
-                        other => {
+                        JsonValue::String(other) => {
                             return Err(format!(
-                                "unsupported linux namespace type '{}': nilix-run cannot enforce it",
+                                "unsupported linux.rootfsPropagation='{}': nilix-run only supports 'private'",
                                 other
                             ));
                         }
+                        _ => {
+                            return Err("linux.rootfsPropagation must be a string".to_string());
+                        }
                     }
                 }
+                if let Some(seccomp) = linux.get("seccomp") {
+                    if !matches!(seccomp, JsonValue::Null) {
+                        return Err(
+                            "unsupported linux.seccomp: nilix-run cannot yet load seccomp-BPF profiles"
+                                .to_string(),
+                        );
+                    }
+                }
+                if let Some(res_val) = linux.get("resources") {
+                    match res_val {
+                        JsonValue::Null => {}
+                        JsonValue::Object(resources) if resources.is_empty() => {}
+                        JsonValue::Object(_) => {
+                            return Err(
+                                "unsupported linux.resources: nilix-run cannot yet enforce cgroup resource limits"
+                                    .to_string(),
+                            );
+                        }
+                        _ => return Err("linux.resources must be an object".to_string()),
+                    }
+                }
+                if let Some(masked_val) = linux.get("maskedPaths") {
+                    match masked_val {
+                        JsonValue::Null => {}
+                        JsonValue::Array(masked) if masked.is_empty() => {}
+                        JsonValue::Array(_) => {
+                            return Err(
+                                "unsupported linux.maskedPaths: nilix-run cannot yet mask paths"
+                                    .to_string(),
+                            );
+                        }
+                        _ => return Err("linux.maskedPaths must be an array".to_string()),
+                    }
+                }
+                if let Some(ro_val) = linux.get("readonlyPaths") {
+                    match ro_val {
+                        JsonValue::Null => {}
+                        JsonValue::Array(ro_paths) if ro_paths.is_empty() => {}
+                        JsonValue::Array(_) => {
+                            return Err(
+                                "unsupported linux.readonlyPaths: nilix-run cannot yet enforce readonly paths"
+                                    .to_string(),
+                            );
+                        }
+                        _ => return Err("linux.readonlyPaths must be an array".to_string()),
+                    }
+                }
+                if let Some(dev_val) = linux.get("devices") {
+                    match dev_val {
+                        JsonValue::Null => {}
+                        JsonValue::Array(devices) if devices.is_empty() => {}
+                        JsonValue::Array(_) => {
+                            return Err(
+                                "unsupported linux.devices: nilix-run cannot yet provision device nodes"
+                                    .to_string(),
+                            );
+                        }
+                        _ => return Err("linux.devices must be an array".to_string()),
+                    }
+                }
+                if let Some(sys_val) = linux.get("sysctl") {
+                    match sys_val {
+                        JsonValue::Null => {}
+                        JsonValue::Object(sysctl) if sysctl.is_empty() => {}
+                        JsonValue::Object(_) => {
+                            return Err(
+                                "unsupported linux.sysctl: nilix-run cannot yet apply sysctl overrides"
+                                    .to_string(),
+                            );
+                        }
+                        _ => return Err("linux.sysctl must be an object".to_string()),
+                    }
+                }
+                for map_key in ["uidMappings", "gidMappings"] {
+                    if let Some(map_val) = linux.get(map_key) {
+                        match map_val {
+                            JsonValue::Null => {}
+                            JsonValue::Array(arr) if arr.is_empty() => {}
+                            JsonValue::Array(_) => {
+                                return Err(format!(
+                                    "unsupported linux.{}: user namespace ID mappings are not yet implemented",
+                                    map_key
+                                ));
+                            }
+                            _ => return Err(format!("linux.{} must be an array", map_key)),
+                        }
+                    }
+                }
+                if let Some(ns_val) = linux.get("namespaces") {
+                    if !matches!(ns_val, JsonValue::Null) {
+                        let ns_arr = ns_val
+                            .as_array()
+                            .ok_or_else(|| "linux.namespaces must be an array".to_string())?;
+                        for ns in ns_arr {
+                            let Some(ty) = ns.get("type").and_then(JsonValue::as_str) else {
+                                return Err(
+                                    "linux.namespaces entry missing string 'type'".to_string()
+                                );
+                            };
+                            if let Some(path_val) = ns.get("path") {
+                                match path_val {
+                                    JsonValue::Null => {}
+                                    JsonValue::String(path) if path.is_empty() => {}
+                                    JsonValue::String(path) => {
+                                        return Err(format!(
+                                            "unsupported linux.namespaces[type={}].path='{}': joining existing namespaces via setns is not yet implemented",
+                                            ty, path
+                                        ));
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "linux.namespaces[type={}].path must be a string",
+                                            ty
+                                        ));
+                                    }
+                                }
+                            }
+                            match ty {
+                                "uts" | "ipc" | "cgroup" | "mount" | "network" => {
+                                    namespaces.push(ty.to_string());
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "unsupported linux namespace type '{}': nilix-run cannot enforce it",
+                                        other
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                cgroups_path = match linux.get("cgroupsPath") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| "linux.cgroupsPath must be a string".to_string())?
+                            .to_string(),
+                    ),
+                };
             }
-            cgroups_path = linux
-                .get("cgroupsPath")
-                .and_then(JsonValue::as_str)
-                .map(ToString::to_string);
         }
 
         let use_overlay = root
@@ -748,16 +877,207 @@ fn is_safe_cgroup_subpath(cgroup_root: &Path, path: &Path) -> bool {
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
 
+/// Collect cgroup directories still claimed in `state.json` by any OTHER
+/// same-boot container under `state_root` (`id != exclude_id`). Caller must
+/// hold `StateLock` on `state_root`.
+fn collect_claimed_cgroup_dirs(
+    state_root: &Path,
+    current_boot_id: &str,
+    exclude_id: Option<&str>,
+) -> Result<HashSet<String>, String> {
+    let mut claimed = HashSet::new();
+    if current_boot_id.is_empty() {
+        return Ok(claimed);
+    }
+    let entries = match fs::read_dir(state_root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(claimed),
+        Err(e) => return Err(format!("read_dir {}: {}", state_root.display(), e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry {}: {}", state_root.display(), e))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || exclude_id == Some(name_str) {
+            continue;
+        }
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let st_path = dir.join("state.json");
+        let raw = fs::read_to_string(&st_path).map_err(|e| {
+            format!(
+                "read {} while checking cgroup owners: {}",
+                st_path.display(),
+                e
+            )
+        })?;
+        let v = parse_json(&raw).map_err(|e| {
+            format!(
+                "parse {} while checking cgroup owners: {}",
+                st_path.display(),
+                e
+            )
+        })?;
+        let recorded_boot = v.get("bootId").and_then(JsonValue::as_str).unwrap_or("");
+        if recorded_boot != current_boot_id {
+            continue;
+        }
+        if let Some(arr) = v.get("createdCgroupDirs").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    claimed.insert(s.to_string());
+                }
+            }
+        }
+    }
+    Ok(claimed)
+}
+
+/// Before creating `planned_dirs` under `StateLock`, reconcile any abandoned
+/// same-boot `"creating"` container records that planned one of those paths
+/// but died before `mkdir` created it. Stripping non-existent paths from an
+/// abandoned launcher's record prevents its later `delete` from claiming and
+/// removing the directory created by this launcher.
+fn reconcile_abandoned_cgroup_plans(
+    state_root: &Path,
+    current_boot_id: &str,
+    current_pid_ns: &str,
+    exclude_id: &str,
+    planned_dirs: &[String],
+) -> Result<(), String> {
+    if planned_dirs.is_empty() || current_boot_id.is_empty() {
+        return Ok(());
+    }
+    let planned_set: HashSet<&str> = planned_dirs.iter().map(String::as_str).collect();
+    let entries = match fs::read_dir(state_root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read_dir {}: {}", state_root.display(), e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry {}: {}", state_root.display(), e))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || name_str == exclude_id {
+            continue;
+        }
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let st_path = dir.join("state.json");
+        let raw = fs::read_to_string(&st_path).map_err(|e| {
+            format!(
+                "read {} while reconciling cgroup ownership: {}",
+                st_path.display(),
+                e
+            )
+        })?;
+        let v = parse_json(&raw).map_err(|e| {
+            format!(
+                "parse {} while reconciling cgroup ownership: {}",
+                st_path.display(),
+                e
+            )
+        })?;
+        let status = v.get("status").and_then(JsonValue::as_str).unwrap_or("");
+        let recorded_boot = v.get("bootId").and_then(JsonValue::as_str).unwrap_or("");
+        if status != "creating" || recorded_boot != current_boot_id {
+            continue;
+        }
+        let existing_dirs: Vec<String> = v
+            .get("createdCgroupDirs")
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !existing_dirs
+            .iter()
+            .any(|d| planned_set.contains(d.as_str()))
+        {
+            continue;
+        }
+        let recorded_pid_ns = v.get("pidNs").and_then(JsonValue::as_str).unwrap_or("");
+        if recorded_pid_ns.is_empty() || recorded_pid_ns != current_pid_ns {
+            return Err(format!(
+                "cannot reconcile cgroup reservation for '{}' from another PID namespace",
+                name_str
+            ));
+        }
+        let launcher_pid = v
+            .get("launcherPid")
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0) as i32;
+        let launcher_start_time = parse_u64_field(&v, "launcherStartTime");
+        if is_process_identity_alive(launcher_pid, launcher_start_time)? {
+            return Err(format!(
+                "container '{}' is still actively creating overlapping cgroups",
+                name_str
+            ));
+        }
+        let retained: Vec<String> = existing_dirs
+            .into_iter()
+            .filter(|d| !planned_set.contains(d.as_str()) || Path::new(d).exists())
+            .collect();
+        let updated = ContainerState {
+            oci_version: v
+                .get("ociVersion")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("1.0.2")
+                .to_string(),
+            id: v
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(name_str)
+                .to_string(),
+            status: status.to_string(),
+            boot_id: recorded_boot.to_string(),
+            pid_ns: recorded_pid_ns.to_string(),
+            pid: v.get("pid").and_then(JsonValue::as_i64).unwrap_or(0) as i32,
+            pid_start_time: parse_u64_field(&v, "pidStartTime").unwrap_or(0),
+            launcher_pid,
+            launcher_start_time: launcher_start_time.unwrap_or(0),
+            bundle: v
+                .get("bundle")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            hostname: v
+                .get("hostname")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(name_str)
+                .to_string(),
+            created_cgroup_dirs: retained,
+        };
+        write_state(&dir, &updated)?;
+    }
+    Ok(())
+}
+
 /// Remove cgroup directories created by `nilix-run` in deepest-first order,
 /// persisting any directories that return busy (e.g. a parent shared with an
 /// overlapping container) into `<state_root>/.pending_cgroups` so a later
 /// container teardown or delete retries and removes them once empty.
 ///
-/// Caller should hold `StateLock` on `state_root`.
+/// Directories currently claimed by another same-boot container's `state.json`
+/// (`id != exclude_id`) are never removed.
+///
+/// Caller must hold `StateLock` on `state_root`.
 fn remove_created_cgroups_with_retry_under(
     state_root: &Path,
     cgroup_root: &Path,
     current_boot_id: &str,
+    exclude_id: Option<&str>,
     newly_done: &[String],
 ) -> Result<(), String> {
     let pending_path = state_root.join(".pending_cgroups");
@@ -815,10 +1135,15 @@ fn remove_created_cgroups_with_retry_under(
     });
     candidates.dedup();
 
+    let claimed_by_others = collect_claimed_cgroup_dirs(state_root, current_boot_id, exclude_id)?;
+
     let mut still_busy: Vec<String> = Vec::new();
     for raw in candidates {
         let path = Path::new(&raw);
         if !is_safe_cgroup_subpath(cgroup_root, path) {
+            continue;
+        }
+        if claimed_by_others.contains(&raw) {
             continue;
         }
         match fs::remove_dir(path) {
@@ -882,12 +1207,14 @@ fn remove_created_cgroups_with_retry_under(
 fn remove_created_cgroups_with_retry(
     state_root: &Path,
     current_boot_id: &str,
+    exclude_id: Option<&str>,
     newly_done: &[String],
 ) -> Result<(), String> {
     remove_created_cgroups_with_retry_under(
         state_root,
         Path::new(CGROUP_FS_ROOT),
         current_boot_id,
+        exclude_id,
         newly_done,
     )
 }
@@ -961,6 +1288,7 @@ fn create_cgroup_dirs_under(
 fn cleanup_container_dir(
     state_root: &Path,
     state_dir: &Path,
+    id: &str,
     overlay_merged: Option<&Path>,
     boot_id: &str,
     created_cgroups: &[String],
@@ -978,7 +1306,9 @@ fn cleanup_container_dir(
     if let Some(m) = overlay_merged {
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
-    if let Err(e) = remove_created_cgroups_with_retry(state_root, boot_id, created_cgroups) {
+    if let Err(e) =
+        remove_created_cgroups_with_retry(state_root, boot_id, Some(id), created_cgroups)
+    {
         eprintln!(
             "nilix-run: retaining container state for cgroup cleanup retry: {}",
             e
@@ -1083,17 +1413,42 @@ fn setup_cgroup(
     }
 }
 
-fn reserve_state_dir(state_root: &Path, id: &str) -> Result<PathBuf, String> {
+/// Atomically publish a new container ID directory together with its initial
+/// `state.json` recovery record. Caller must hold `StateLock` on `state_root`.
+/// Because `state.json` is written inside a private dot-prefixed staging
+/// directory before `rename(2)`, an interrupted launcher can never leave an
+/// unrecoverable empty `<id>` directory blocking future runs or deletes.
+fn publish_initial_state_dir(
+    state_root: &Path,
+    id: &str,
+    state: &ContainerState,
+) -> Result<PathBuf, String> {
     fs::create_dir_all(state_root).map_err(|e| format!("mkdir {}: {}", state_root.display(), e))?;
-    let state_dir = state_root.join(id);
-    fs::create_dir(&state_dir).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
+    let final_dir = state_root.join(id);
+    if final_dir.exists() {
+        return Err(format!("container '{}' already exists", id));
+    }
+    let staging = state_root.join(format!(".creating.{}.{}", id, sys::pid()));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir(&staging).map_err(|e| format!("mkdir {}: {}", staging.display(), e))?;
+    if let Err(e) = write_state(&staging, state) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&staging, &final_dir) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(if final_dir.exists() {
             format!("container '{}' already exists", id)
         } else {
-            format!("mkdir {}: {}", state_dir.display(), e)
-        }
-    })?;
-    Ok(state_dir)
+            format!(
+                "rename {} -> {}: {}",
+                staging.display(),
+                final_dir.display(),
+                e
+            )
+        });
+    }
+    Ok(final_dir)
 }
 
 fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, String> {
@@ -1326,19 +1681,13 @@ fn cmd_run(
                 return 1;
             }
         };
-        let dir = match reserve_state_dir(state_root, id) {
+        match publish_initial_state_dir(state_root, id, &state) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("nilix-run: {}", e);
                 return 1;
             }
-        };
-        if let Err(e) = write_state(&dir, &state) {
-            eprintln!("nilix-run: {}", e);
-            let _ = fs::remove_dir_all(&dir);
-            return 1;
         }
-        dir
     };
 
     // Always resolve `root.path` from `config.json` first. When overlayfs
@@ -1355,7 +1704,7 @@ fn cmd_run(
             "nilix-run: configured root.path '{}' does not exist",
             configured_root.display()
         );
-        cleanup_container_dir(state_root, &state_dir, None, &state.boot_id, &[]);
+        cleanup_container_dir(state_root, &state_dir, id, None, &state.boot_id, &[]);
         return 1;
     }
 
@@ -1367,7 +1716,7 @@ fn cmd_run(
         for d in [&upper, &work, &merged] {
             if let Err(e) = fs::create_dir_all(d) {
                 eprintln!("nilix-run: mkdir {}: {}", d.display(), e);
-                cleanup_container_dir(state_root, &state_dir, None, &state.boot_id, &[]);
+                cleanup_container_dir(state_root, &state_dir, id, None, &state.boot_id, &[]);
                 return 1;
             }
         }
@@ -1379,7 +1728,7 @@ fn cmd_run(
         );
         if let Err(e) = sys::mount_fs("overlay", &merged, "overlay", 0, Some(&opts)) {
             eprintln!("nilix-run: overlayfs mount failed: {}", e);
-            cleanup_container_dir(state_root, &state_dir, None, &state.boot_id, &[]);
+            cleanup_container_dir(state_root, &state_dir, id, None, &state.boot_id, &[]);
             return 1;
         }
         overlay_merged = Some(merged.clone());
@@ -1399,6 +1748,7 @@ fn cmd_run(
             cleanup_container_dir(
                 state_root,
                 &state_dir,
+                id,
                 overlay_merged.as_deref(),
                 &state.boot_id,
                 &[],
@@ -1421,6 +1771,11 @@ fn cmd_run(
             if !read_ok {
                 sys::exit_now(125);
             }
+
+            // Close every inherited descriptor above stderr before entering the
+            // container rootfs/namespaces so host files lacking FD_CLOEXEC can
+            // never leak into the container process.
+            sys::close_fds_above(2);
 
             if ns_flags != 0 {
                 if let Err(e) = sys::unshare_namespaces(ns_flags) {
@@ -1477,6 +1832,7 @@ fn cmd_run(
             cleanup_container_dir(
                 state_root,
                 &state_dir,
+                id,
                 overlay_merged.as_deref(),
                 &state.boot_id,
                 &[],
@@ -1487,11 +1843,13 @@ fn cmd_run(
 
     // Place child into its configured cgroup in the launcher's namespace and
     // verify membership before signaling the child to unshare and exec.
-    // Hold `StateLock` across planning, persisting ownership in `state.json`,
-    // directory creation, and PID placement so (a) an exiting sibling sharing
-    // the same `cgroupsPath` cannot remove the empty directory before our child
-    // joins it, and (b) if the launcher exits before publishing `running`,
-    // same-boot recovery already knows every cgroup directory to clean up.
+    // Hold `StateLock` across planning, reconciling abandoned plans, persisting
+    // ownership in `state.json`, directory creation, and PID placement so
+    // (a) an exiting sibling sharing the same `cgroupsPath` cannot remove the
+    // empty directory before our child joins it, (b) if the launcher exits
+    // before publishing `running`, same-boot recovery knows every directory to
+    // clean up, and (c) an abandoned launcher that died before `mkdir` never
+    // steals ownership from a later container that actually creates the group.
     if let Some(ref cg) = spec.cgroups_path {
         let placement_res = {
             let _state_lock = match StateLock::acquire(state_root) {
@@ -1504,6 +1862,7 @@ fn cmd_run(
                     cleanup_container_dir(
                         state_root,
                         &state_dir,
+                        id,
                         overlay_merged.as_deref(),
                         &state.boot_id,
                         &[],
@@ -1522,22 +1881,32 @@ fn cmd_run(
                 match plan_cgroup_dirs_under(Path::new(CGROUP_FS_ROOT), rel) {
                     Ok(planned_dirs) => {
                         if !planned_dirs.is_empty() {
-                            state.created_cgroup_dirs = planned_dirs;
-                            if let Err(e) = write_state(&state_dir, &state) {
-                                state.created_cgroup_dirs.clear();
-                                Err((
-                                    format!("persist planned cgroup ownership: {}", e),
-                                    Vec::new(),
-                                ))
+                            if let Err(e) = reconcile_abandoned_cgroup_plans(
+                                state_root,
+                                &state.boot_id,
+                                &state.pid_ns,
+                                id,
+                                &planned_dirs,
+                            ) {
+                                Err((e, Vec::new()))
                             } else {
-                                let res = setup_cgroup(cg, child_pid);
-                                if let Ok((_, ref created_dirs)) = res {
-                                    if *created_dirs != state.created_cgroup_dirs {
-                                        state.created_cgroup_dirs = created_dirs.clone();
-                                        let _ = write_state(&state_dir, &state);
+                                state.created_cgroup_dirs = planned_dirs;
+                                if let Err(e) = write_state(&state_dir, &state) {
+                                    state.created_cgroup_dirs.clear();
+                                    Err((
+                                        format!("persist planned cgroup ownership: {}", e),
+                                        Vec::new(),
+                                    ))
+                                } else {
+                                    let res = setup_cgroup(cg, child_pid);
+                                    if let Ok((_, ref created_dirs)) = res {
+                                        if *created_dirs != state.created_cgroup_dirs {
+                                            state.created_cgroup_dirs = created_dirs.clone();
+                                            let _ = write_state(&state_dir, &state);
+                                        }
                                     }
+                                    res
                                 }
-                                res
                             }
                         } else {
                             setup_cgroup(cg, child_pid)
@@ -1560,6 +1929,7 @@ fn cmd_run(
                 cleanup_container_dir(
                     state_root,
                     &state_dir,
+                    id,
                     overlay_merged.as_deref(),
                     &state.boot_id,
                     &created_dirs,
@@ -1582,6 +1952,7 @@ fn cmd_run(
             cleanup_container_dir(
                 state_root,
                 &state_dir,
+                id,
                 overlay_merged.as_deref(),
                 &state.boot_id,
                 &state.created_cgroup_dirs,
@@ -1599,6 +1970,7 @@ fn cmd_run(
             cleanup_container_dir(
                 state_root,
                 &state_dir,
+                id,
                 overlay_merged.as_deref(),
                 &state.boot_id,
                 &state.created_cgroup_dirs,
@@ -1618,6 +1990,7 @@ fn cmd_run(
         cleanup_container_dir(
             state_root,
             &state_dir,
+            id,
             overlay_merged.as_deref(),
             &state.boot_id,
             &state.created_cgroup_dirs,
@@ -1636,6 +2009,7 @@ fn cmd_run(
         cleanup_container_dir(
             state_root,
             &state_dir,
+            id,
             overlay_merged.as_deref(),
             &state.boot_id,
             &state.created_cgroup_dirs,
@@ -1676,6 +2050,7 @@ fn cmd_run(
                 match remove_created_cgroups_with_retry(
                     state_root,
                     &state.boot_id,
+                    Some(id),
                     &state.created_cgroup_dirs,
                 ) {
                     Ok(()) => {
@@ -1885,9 +2260,12 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
                 return 1;
             }
         };
-        if let Err(e) =
-            remove_created_cgroups_with_retry(state_root, &current_boot_id, &created_cgroups)
-        {
+        if let Err(e) = remove_created_cgroups_with_retry(
+            state_root,
+            &current_boot_id,
+            Some(id),
+            &created_cgroups,
+        ) {
             eprintln!(
                 "nilix-run: cannot clean up or persist busy cgroups (retaining state): {}",
                 e
@@ -1895,7 +2273,7 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
             return 1;
         }
     } else if let Ok(current_boot_id) = read_boot_id() {
-        let _ = remove_created_cgroups_with_retry(state_root, &current_boot_id, &[]);
+        let _ = remove_created_cgroups_with_retry(state_root, &current_boot_id, Some(id), &[]);
     }
     match fs::remove_dir_all(&dir) {
         Ok(()) => 0,
@@ -2199,6 +2577,34 @@ mod tests {
                 "hooks",
                 r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"hooks":{"prestart":[{"path":"/bin/true"}]}}"#,
             ),
+            (
+                "string uid",
+                r#"{"process":{"args":["/bin/sh"],"user":{"uid":"1000","gid":0}},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "string gid",
+                r#"{"process":{"args":["/bin/sh"],"user":{"uid":0,"gid":"1000"}},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "fractional uid",
+                r#"{"process":{"args":["/bin/sh"],"user":{"uid":0.5,"gid":0}},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "negative uid",
+                r#"{"process":{"args":["/bin/sh"],"user":{"uid":-1,"gid":0}},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "string noNewPrivileges",
+                r#"{"process":{"args":["/bin/sh"],"noNewPrivileges":"true"},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "string root.readonly",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs","readonly":"true"}}"#,
+            ),
+            (
+                "mistyped user object",
+                r#"{"process":{"args":["/bin/sh"],"user":"nobody"},"root":{"path":"rootfs"}}"#,
+            ),
         ] {
             assert!(
                 OciSpec::parse(json).is_err(),
@@ -2224,20 +2630,6 @@ mod tests {
     fn test_exclusive_id_reservation_and_active_delete_guard() {
         let base = env::temp_dir().join(format!("nilix-run-id-test-{}", sys::pid()));
         let _ = fs::remove_dir_all(&base);
-        let dir = reserve_state_dir(&base, "ctr1").expect("first reservation succeeds");
-        assert!(
-            reserve_state_dir(&base, "ctr1").is_err(),
-            "duplicate container ID must fail"
-        );
-
-        // Missing state.json right after reservation must block delete (fail closed).
-        assert!(check_deletable_state(&dir, "ctr1").is_err());
-
-        // Partial / malformed state.json must block delete.
-        fs::write(dir.join("state.json"), "{partial").unwrap();
-        assert!(check_deletable_state(&dir, "ctr1").is_err());
-
-        // Active running state pointing at our own live PID must block delete.
         let boot_id = read_boot_id().expect("read boot_id");
         let pid_ns = read_pid_ns_id().expect("read pid_ns");
         let my_start = read_proc_stat_starttime(sys::pid()).expect("read self stat");
@@ -2256,6 +2648,19 @@ mod tests {
             hostname: "ctr1".into(),
             created_cgroup_dirs: Vec::new(),
         };
+        let dir = publish_initial_state_dir(&base, "ctr1", &active)
+            .expect("first atomic publication succeeds");
+        assert!(dir.join("state.json").is_file());
+        assert!(
+            publish_initial_state_dir(&base, "ctr1", &active).is_err(),
+            "duplicate container ID must fail"
+        );
+
+        // Partial / malformed state.json must block delete.
+        fs::write(dir.join("state.json"), "{partial").unwrap();
+        assert!(check_deletable_state(&dir, "ctr1").is_err());
+
+        // Active running state pointing at our own live PID must block delete.
         write_state(&dir, &active).unwrap();
         assert!(check_deletable_state(&dir, "ctr1").is_err());
 
@@ -2480,7 +2885,7 @@ mod tests {
         fs::create_dir_all(&state_root).unwrap();
         let (_, created_one) = create_cgroup_dirs_under(&base, "jobs/one").unwrap();
         let (_, created_two) = create_cgroup_dirs_under(&base, "jobs/two").unwrap();
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_one)
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &created_one)
             .unwrap();
         assert!(!base.join("jobs/one").exists());
         assert!(
@@ -2490,23 +2895,88 @@ mod tests {
         assert!(state_root.join(".pending_cgroups").is_file());
 
         // Prior-boot pending entries must NOT remove current-boot directories.
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-B", &[]).unwrap();
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-B", None, &[]).unwrap();
         assert!(base.join("jobs").is_dir());
 
         // Re-record under boot-A, then finish jobs/two -> both jobs/two and jobs removed.
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_one)
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &created_one)
             .unwrap();
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_two)
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &created_two)
             .unwrap();
         assert!(!base.join("jobs/two").exists());
         assert!(!base.join("jobs").exists());
         assert!(!state_root.join(".pending_cgroups").exists());
 
+        // Interrupted launcher A planned `shared/g` before mkdir and died; launcher B
+        // reconciles A's abandoned plan, creates `shared/g`, and retains it (`--keep`).
+        // Deleting A must NOT remove B's `shared/g`!
+        let pid_ns = read_pid_ns_id().expect("pid_ns");
+        let planned_shared = plan_cgroup_dirs_under(&base, "shared/g").unwrap();
+        let ctr_a_state = ContainerState {
+            oci_version: "1.0.2".into(),
+            id: "ctr-a".into(),
+            status: "creating".into(),
+            boot_id: "boot-A".into(),
+            pid_ns: pid_ns.clone(),
+            pid: 0,
+            pid_start_time: 0,
+            launcher_pid: 2_000_999,
+            launcher_start_time: 12345,
+            bundle: "/tmp".into(),
+            hostname: "ctr-a".into(),
+            created_cgroup_dirs: planned_shared.clone(),
+        };
+        let ctr_a_dir = publish_initial_state_dir(&state_root, "ctr-a", &ctr_a_state).unwrap();
+        reconcile_abandoned_cgroup_plans(&state_root, "boot-A", &pid_ns, "ctr-b", &planned_shared)
+            .unwrap();
+        let (_, created_b) = create_cgroup_dirs_under(&base, "shared/g").unwrap();
+        let ctr_b_state = ContainerState {
+            oci_version: "1.0.2".into(),
+            id: "ctr-b".into(),
+            status: "stopped".into(),
+            boot_id: "boot-A".into(),
+            pid_ns: pid_ns.clone(),
+            pid: 0,
+            pid_start_time: 0,
+            launcher_pid: 0,
+            launcher_start_time: 0,
+            bundle: "/tmp".into(),
+            hostname: "ctr-b".into(),
+            created_cgroup_dirs: created_b.clone(),
+        };
+        let ctr_b_dir = publish_initial_state_dir(&state_root, "ctr-b", &ctr_b_state).unwrap();
+        // Even if we pass A's original planned list directly, B's ownership protects `shared/g`.
+        remove_created_cgroups_with_retry_under(
+            &state_root,
+            &base,
+            "boot-A",
+            Some("ctr-a"),
+            &planned_shared,
+        )
+        .unwrap();
+        assert!(
+            base.join("shared/g").is_dir(),
+            "deleting abandoned ctr-a must preserve ctr-b's cgroup"
+        );
+        let _ = fs::remove_dir_all(&ctr_a_dir);
+        // Deleting ctr-b removes `shared/g` and `shared` once no other owner remains.
+        remove_created_cgroups_with_retry_under(
+            &state_root,
+            &base,
+            "boot-A",
+            Some("ctr-b"),
+            &created_b,
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&ctr_b_dir);
+        assert!(!base.join("shared/g").exists());
+        assert!(!base.join("shared").exists());
+
         // Failing to persist busy cgroups (e.g. missing boot_id) MUST return Err.
         let (_, created_three) = create_cgroup_dirs_under(&base, "busy/leaf").unwrap();
         let (_, _created_four) = create_cgroup_dirs_under(&base, "busy/other").unwrap();
         assert!(
-            remove_created_cgroups_with_retry_under(&state_root, &base, "", &created_three)
+            remove_created_cgroups_with_retry_under(&state_root, &base, "", None, &created_three)
                 .is_err(),
             "busy cgroup without valid boot_id must propagate Err"
         );
@@ -2516,7 +2986,8 @@ mod tests {
         let journal = state_root.join(".pending_cgroups");
         fs::write(&journal, "{not-valid-json").unwrap();
         assert!(
-            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &[]).is_err(),
+            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[])
+                .is_err(),
             "malformed pending journal must fail without unlinking"
         );
         assert!(
@@ -2527,7 +2998,8 @@ mod tests {
         // Simulate read failure by replacing journal path with a directory.
         fs::create_dir(&journal).unwrap();
         assert!(
-            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &[]).is_err(),
+            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[])
+                .is_err(),
             "unreadable pending journal must fail without unlinking"
         );
         assert!(

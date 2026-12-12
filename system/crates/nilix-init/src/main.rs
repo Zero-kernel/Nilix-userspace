@@ -485,36 +485,56 @@ fn fail_pending_oneshots_for_service(
     *pending = remaining;
 }
 
-fn start_service(svc: &mut ManagedService) -> Result<String, String> {
-    match start_service_nonblocking(svc)? {
-        StartOutcome::Immediate(msg) => Ok(msg),
-        StartOutcome::PendingOneshot { pid, .. } => match sys::waitpid_blocking(pid) {
-            Ok((_, outcome)) => {
-                let code = outcome.exit_code();
-                svc.pid = None;
-                svc.last_exit = Some(code);
-                if code == 0 {
-                    svc.state = ServiceState::Exited;
-                    println!(
-                        "[nilix-init] oneshot '{}' completed (exit=0)",
-                        svc.unit.name
-                    );
-                    Ok(format!("{} exited 0", svc.unit.name))
-                } else {
-                    svc.state = ServiceState::Failed;
-                    eprintln!(
-                        "[nilix-init] oneshot '{}' failed (exit={})",
-                        svc.unit.name, code
-                    );
-                    Err(format!("{} failed (exit {})", svc.unit.name, code))
+struct BootSequencer {
+    queue: std::collections::VecDeque<String>,
+    waiting_oneshot: Option<String>,
+}
+
+impl BootSequencer {
+    fn new(order: &[String], services: &BTreeMap<String, ManagedService>) -> Self {
+        let queue = order
+            .iter()
+            .filter(|name| services.get(*name).is_some_and(|s| s.unit.enabled))
+            .cloned()
+            .collect();
+        Self {
+            queue,
+            waiting_oneshot: None,
+        }
+    }
+
+    /// Advance enabled boot-time units in topological order without blocking
+    /// PID 1's control/reaping/signal loop. Returns `true` once all enabled
+    /// boot units have started and every boot-time oneshot has completed.
+    fn advance(&mut self, services: &mut BTreeMap<String, ManagedService>) -> bool {
+        if let Some(ref waiting) = self.waiting_oneshot {
+            let still_running = services
+                .get(waiting)
+                .is_some_and(|s| s.state == ServiceState::Running);
+            if still_running {
+                return false;
+            }
+            self.waiting_oneshot = None;
+        }
+        while let Some(name) = self.queue.pop_front() {
+            if let Some(svc) = services.get_mut(&name) {
+                if svc.state != ServiceState::Stopped {
+                    continue;
+                }
+                match start_service_nonblocking(svc) {
+                    Ok(StartOutcome::PendingOneshot { service_name, .. }) => {
+                        self.waiting_oneshot = Some(service_name);
+                        return false;
+                    }
+                    Ok(StartOutcome::Immediate(_)) => {}
+                    Err(e) => {
+                        eprintln!("[nilix-init] failed to start '{}': {}", name, e);
+                        svc.state = ServiceState::Failed;
+                    }
                 }
             }
-            Err(e) => {
-                svc.pid = None;
-                svc.state = ServiceState::Failed;
-                Err(format!("waitpid({}): {}", pid, e))
-            }
-        },
+        }
+        true
     }
 }
 
@@ -919,18 +939,8 @@ fn main() {
         services.insert(unit.name.clone(), ManagedService::new(unit, &cfg.log_dir));
     }
 
-    for name in &order {
-        if let Some(svc) = services.get_mut(name) {
-            if svc.unit.enabled {
-                if let Err(e) = start_service(svc) {
-                    eprintln!("[nilix-init] failed to start '{}': {}", name, e);
-                    svc.state = ServiceState::Failed;
-                }
-            }
-        }
-    }
-
-    // Bind AF_UNIX control socket.
+    // Bind AF_UNIX control socket BEFORE starting any enabled boot units so
+    // boot-time oneshots can query PID 1 via `nilixctl` without deadlocking.
     let _ = fs::remove_file(&cfg.socket_path);
     let listener = match UnixListener::bind(&cfg.socket_path) {
         Ok(l) => {
@@ -951,8 +961,6 @@ fn main() {
         }
     };
 
-    println!("NILIX-INIT-READY");
-
     // Determine optional boot script (/etc/nilix/boot-script.sh or --script).
     let effective_script = cfg.boot_script.clone().or_else(|| {
         let default = PathBuf::from("/etc/nilix/boot-script.sh");
@@ -963,24 +971,31 @@ fn main() {
         }
     });
 
+    let mut boot_seq = BootSequencer::new(&order, &services);
+    let mut boot_ready = false;
     let mut session_child: Option<(i32, bool)> = None;
     let mut final_exit_code = 0i32;
-
-    if effective_script.is_some() || cfg.shell_path.is_some() || sys::pid() == 1 {
-        if let Some((child, is_script)) =
-            spawn_session_child(effective_script.as_deref(), cfg.shell_path.as_deref())
-        {
-            let pid = child.id() as i32;
-            // Drop the Child handle without waiting; our unified waitpid(-1) loop reaps it.
-            core::mem::forget(child);
-            session_child = Some((pid, is_script));
-        }
-    }
 
     let mut shutdown_action = ShutdownAction::None;
     let mut pending_oneshots: Vec<PendingOneshot> = Vec::new();
 
     while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        // 0. Advance boot-time unit startup in topological order without
+        // blocking control requests, child reaping, or shutdown signals.
+        if !boot_ready && boot_seq.advance(&mut services) {
+            boot_ready = true;
+            println!("NILIX-INIT-READY");
+            if effective_script.is_some() || cfg.shell_path.is_some() || sys::pid() == 1 {
+                if let Some((child, is_script)) =
+                    spawn_session_child(effective_script.as_deref(), cfg.shell_path.as_deref())
+                {
+                    let pid = child.id() as i32;
+                    // Drop the Child handle without waiting; our unified waitpid(-1) loop reaps it.
+                    core::mem::forget(child);
+                    session_child = Some((pid, is_script));
+                }
+            }
+        }
         // 1. Drain a bounded batch of control socket connections per pass so
         // continuous client traffic cannot starve child reaping or restarts.
         let hit_client_budget = if let Some(ref l) = listener {
@@ -1095,12 +1110,93 @@ mod tests {
             "bad",
         )
         .unwrap();
-        let mut svc = ManagedService::new(unit, &log_dir);
-        let res = start_service(&mut svc);
-        assert!(res.is_err(), "failing oneshot must return Err to nilixctl");
+        let mut services = BTreeMap::new();
+        services.insert("bad".into(), ManagedService::new(unit, &log_dir));
+        let mut pending = Vec::new();
+        let pid = match start_service_nonblocking(services.get_mut("bad").unwrap()).unwrap() {
+            StartOutcome::PendingOneshot { pid, .. } => pid,
+            StartOutcome::Immediate(m) => panic!("expected pending oneshot, got {}", m),
+        };
+        let (reaped, outcome) = sys::waitpid_blocking(pid).unwrap();
+        on_child_reaped(reaped, outcome, &mut services, &mut pending);
+        let svc = &services["bad"];
         assert_eq!(svc.state, ServiceState::Failed);
         assert_eq!(svc.last_exit, Some(7));
         let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn test_boot_sequencer_keeps_control_socket_responsive_and_preserves_order() {
+        use std::io::Write;
+        let dir = env::temp_dir().join(format!("nilix-init-bootseq-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("init.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let u1 = ServiceUnit::parse(
+            "name = first\ntype = oneshot\nenabled = true\nexec = /bin/sh -c 'sleep 0.2; exit 0'",
+            "first",
+        )
+        .unwrap();
+        let u2 = ServiceUnit::parse(
+            "name = second\ntype = simple\nenabled = true\nafter = first\nexec = /bin/sh -c 'sleep 10'",
+            "second",
+        )
+        .unwrap();
+        let order = vec!["first".to_string(), "second".to_string()];
+        let mut services = BTreeMap::new();
+        services.insert("first".into(), ManagedService::new(u1, &dir));
+        services.insert("second".into(), ManagedService::new(u2, &dir));
+        let mut boot_seq = BootSequencer::new(&order, &services);
+        let mut shutdown_action = ShutdownAction::None;
+        let mut pending = Vec::new();
+
+        // First advance starts `first` (oneshot) and MUST NOT start `second` yet.
+        assert!(!boot_seq.advance(&mut services));
+        assert_eq!(services["first"].state, ServiceState::Running);
+        assert_eq!(services["second"].state, ServiceState::Stopped);
+
+        // Control socket responds to PING immediately while boot-time oneshot runs.
+        let sock_clone = sock.clone();
+        let ping_handle = thread::spawn(move || {
+            let mut s = UnixStream::connect(&sock_clone).unwrap();
+            s.write_all(b"PING\n").unwrap();
+            s.flush().unwrap();
+            let mut r = BufReader::new(s);
+            ControlResponse::read_from(&mut r).unwrap()
+        });
+
+        let mut boot_done = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !boot_done && Instant::now() < deadline {
+            let _ = drain_control_clients(
+                &listener,
+                &mut services,
+                &order,
+                &mut shutdown_action,
+                &mut pending,
+                MAX_CONTROL_CLIENTS_PER_PASS,
+                CONTROL_DRAIN_BUDGET,
+            );
+            if let Some(pid) = services["first"].pid {
+                if let Ok(Some((reaped, outcome))) = sys::waitpid_nohang(pid) {
+                    on_child_reaped(reaped, outcome, &mut services, &mut pending);
+                }
+            }
+            boot_done = boot_seq.advance(&mut services);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let ping_resp = ping_handle.join().unwrap();
+        assert!(ping_resp.ok);
+        assert!(boot_done);
+        assert_eq!(services["first"].state, ServiceState::Exited);
+        assert_eq!(services["second"].state, ServiceState::Running);
+
+        let _ = stop_service(services.get_mut("second").unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
