@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    char cg_val[128] = "unknown";
+    char cg_val[256] = "unknown";
     FILE *cgf = fopen("/proc/self/cgroup", "r");
     if (cgf != NULL) {
         char line[256];
