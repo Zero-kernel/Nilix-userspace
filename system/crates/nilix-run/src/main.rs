@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 
@@ -27,6 +28,9 @@ pub const DEFAULT_STATE_ROOT: &str = "/run/nilix/containers";
 pub struct OciSpec {
     pub oci_version: String,
     pub hostname: Option<String>,
+    pub uid: u32,
+    pub gid: u32,
+    pub additional_gids: Vec<u32>,
     pub args: Vec<String>,
     pub env: Vec<String>,
     pub cwd: String,
@@ -57,6 +61,9 @@ impl OciSpec {
         if proc_obj.as_object().is_none() {
             return Err("config.json 'process' must be an object".to_string());
         }
+        let mut spec_uid = 0u32;
+        let mut spec_gid = 0u32;
+        let mut spec_additional_gids: Vec<u32> = Vec::new();
         if let Some(user_val) = proc_obj.get("user") {
             if !matches!(user_val, JsonValue::Null) {
                 if user_val.as_object().is_none() {
@@ -74,29 +81,31 @@ impl OciSpec {
                         "process.user.gid must be an integer in 0..=4294967295".to_string()
                     })?,
                 };
-                let extra_gids = match user_val.get("additionalGids") {
-                    None | Some(JsonValue::Null) => false,
-                    Some(v) => {
+                let mut extra_gids_vec = Vec::new();
+                if let Some(v) = user_val.get("additionalGids") {
+                    if !matches!(v, JsonValue::Null) {
                         let arr = v.as_array().ok_or_else(|| {
                             "process.user.additionalGids must be an array of integers".to_string()
                         })?;
                         for item in arr {
-                            if item.as_u32_exact().is_none() {
-                                return Err(
-                                    "process.user.additionalGids entries must be integers in 0..=4294967295"
-                                        .to_string(),
-                                );
-                            }
+                            let g = item.as_u32_exact().ok_or_else(|| {
+                                "process.user.additionalGids entries must be integers in 0..=4294967295"
+                                    .to_string()
+                            })?;
+                            extra_gids_vec.push(g);
                         }
-                        !arr.is_empty()
                     }
-                };
+                }
+                let extra_gids = !extra_gids_vec.is_empty();
                 if uid != 0 || gid != 0 || extra_gids {
                     return Err(format!(
                         "unsupported process.user (uid={}, gid={}, additionalGids={}): nilix-run does not yet drop privileges",
                         uid, gid, extra_gids
                     ));
                 }
+                spec_uid = uid;
+                spec_gid = gid;
+                spec_additional_gids = extra_gids_vec;
                 if let Some(umask) = user_val.get("umask") {
                     if !matches!(umask, JsonValue::Null) {
                         return Err(
@@ -464,6 +473,9 @@ impl OciSpec {
         Ok(OciSpec {
             oci_version,
             hostname,
+            uid: spec_uid,
+            gid: spec_gid,
+            additional_gids: spec_additional_gids,
             args,
             env: env_list,
             cwd,
@@ -492,6 +504,33 @@ impl OciSpec {
     }
 }
 
+/// Confirmed cgroup directory created by `nilix-run`, bound to its `(dev, ino)`
+/// inode identity so cleanup can never delete a directory later recreated by
+/// another owner (even under a different `--root`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TrackedCgroupDir {
+    path: String,
+    dev: u64,
+    ino: u64,
+}
+
+impl TrackedCgroupDir {
+    fn to_json_value(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("path".into(), JsonValue::String(self.path.clone()));
+        m.insert("dev".into(), JsonValue::String(self.dev.to_string()));
+        m.insert("ino".into(), JsonValue::String(self.ino.to_string()));
+        JsonValue::Object(m)
+    }
+
+    fn from_json_value(v: &JsonValue) -> Option<Self> {
+        let path = v.get("path")?.as_str()?.to_string();
+        let dev = parse_u64_field(v, "dev")?;
+        let ino = parse_u64_field(v, "ino")?;
+        Some(Self { path, dev, ino })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ContainerState {
     oci_version: String,
@@ -505,7 +544,8 @@ struct ContainerState {
     launcher_start_time: u64,
     bundle: String,
     hostname: String,
-    created_cgroup_dirs: Vec<String>,
+    planned_cgroup_dirs: Vec<String>,
+    created_cgroup_dirs: Vec<TrackedCgroupDir>,
 }
 
 impl ContainerState {
@@ -535,12 +575,21 @@ impl ContainerState {
         map.insert("bundle".into(), JsonValue::String(self.bundle.clone()));
         map.insert("hostname".into(), JsonValue::String(self.hostname.clone()));
         map.insert(
+            "plannedCgroupDirs".into(),
+            JsonValue::Array(
+                self.planned_cgroup_dirs
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
+        map.insert(
             "createdCgroupDirs".into(),
             JsonValue::Array(
                 self.created_cgroup_dirs
                     .iter()
-                    .cloned()
-                    .map(JsonValue::String)
+                    .map(TrackedCgroupDir::to_json_value)
                     .collect(),
             ),
         );
@@ -877,14 +926,16 @@ fn is_safe_cgroup_subpath(cgroup_root: &Path, path: &Path) -> bool {
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
 
-/// Collect cgroup directories still claimed in `state.json` by any OTHER
-/// same-boot container under `state_root` (`id != exclude_id`). Caller must
-/// hold `StateLock` on `state_root`.
+/// Collect confirmed cgroup directories still claimed in `state.json` by any
+/// OTHER valid same-boot container under `state_root` (`id != exclude_id`).
+/// Unrelated directories (such as `lost+found` on an ext mount point or dirs
+/// with invalid container IDs / no `state.json`) are skipped cleanly.
+/// Caller must hold `StateLock` on `state_root`.
 fn collect_claimed_cgroup_dirs(
     state_root: &Path,
     current_boot_id: &str,
     exclude_id: Option<&str>,
-) -> Result<HashSet<String>, String> {
+) -> Result<HashSet<TrackedCgroupDir>, String> {
     let mut claimed = HashSet::new();
     if current_boot_id.is_empty() {
         return Ok(claimed);
@@ -900,7 +951,7 @@ fn collect_claimed_cgroup_dirs(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with('.') || exclude_id == Some(name_str) {
+        if validate_container_id(name_str).is_err() || exclude_id == Some(name_str) {
             continue;
         }
         let dir = entry.path();
@@ -908,13 +959,17 @@ fn collect_claimed_cgroup_dirs(
             continue;
         }
         let st_path = dir.join("state.json");
-        let raw = fs::read_to_string(&st_path).map_err(|e| {
-            format!(
-                "read {} while checking cgroup owners: {}",
-                st_path.display(),
-                e
-            )
-        })?;
+        let raw = match fs::read_to_string(&st_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "read {} while checking cgroup owners: {}",
+                    st_path.display(),
+                    e
+                ));
+            }
+        };
         let v = parse_json(&raw).map_err(|e| {
             format!(
                 "parse {} while checking cgroup owners: {}",
@@ -928,8 +983,8 @@ fn collect_claimed_cgroup_dirs(
         }
         if let Some(arr) = v.get("createdCgroupDirs").and_then(JsonValue::as_array) {
             for item in arr {
-                if let Some(s) = item.as_str() {
-                    claimed.insert(s.to_string());
+                if let Some(tracked) = TrackedCgroupDir::from_json_value(item) {
+                    claimed.insert(tracked);
                 }
             }
         }
@@ -937,140 +992,12 @@ fn collect_claimed_cgroup_dirs(
     Ok(claimed)
 }
 
-/// Before creating `planned_dirs` under `StateLock`, reconcile any abandoned
-/// same-boot `"creating"` container records that planned one of those paths
-/// but died before `mkdir` created it. Stripping non-existent paths from an
-/// abandoned launcher's record prevents its later `delete` from claiming and
-/// removing the directory created by this launcher.
-fn reconcile_abandoned_cgroup_plans(
-    state_root: &Path,
-    current_boot_id: &str,
-    current_pid_ns: &str,
-    exclude_id: &str,
-    planned_dirs: &[String],
-) -> Result<(), String> {
-    if planned_dirs.is_empty() || current_boot_id.is_empty() {
-        return Ok(());
-    }
-    let planned_set: HashSet<&str> = planned_dirs.iter().map(String::as_str).collect();
-    let entries = match fs::read_dir(state_root) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("read_dir {}: {}", state_root.display(), e)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read_dir entry {}: {}", state_root.display(), e))?;
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str.starts_with('.') || name_str == exclude_id {
-            continue;
-        }
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let st_path = dir.join("state.json");
-        let raw = fs::read_to_string(&st_path).map_err(|e| {
-            format!(
-                "read {} while reconciling cgroup ownership: {}",
-                st_path.display(),
-                e
-            )
-        })?;
-        let v = parse_json(&raw).map_err(|e| {
-            format!(
-                "parse {} while reconciling cgroup ownership: {}",
-                st_path.display(),
-                e
-            )
-        })?;
-        let status = v.get("status").and_then(JsonValue::as_str).unwrap_or("");
-        let recorded_boot = v.get("bootId").and_then(JsonValue::as_str).unwrap_or("");
-        if status != "creating" || recorded_boot != current_boot_id {
-            continue;
-        }
-        let existing_dirs: Vec<String> = v
-            .get("createdCgroupDirs")
-            .and_then(JsonValue::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(JsonValue::as_str)
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !existing_dirs
-            .iter()
-            .any(|d| planned_set.contains(d.as_str()))
-        {
-            continue;
-        }
-        let recorded_pid_ns = v.get("pidNs").and_then(JsonValue::as_str).unwrap_or("");
-        if recorded_pid_ns.is_empty() || recorded_pid_ns != current_pid_ns {
-            return Err(format!(
-                "cannot reconcile cgroup reservation for '{}' from another PID namespace",
-                name_str
-            ));
-        }
-        let launcher_pid = v
-            .get("launcherPid")
-            .and_then(JsonValue::as_i64)
-            .unwrap_or(0) as i32;
-        let launcher_start_time = parse_u64_field(&v, "launcherStartTime");
-        if is_process_identity_alive(launcher_pid, launcher_start_time)? {
-            return Err(format!(
-                "container '{}' is still actively creating overlapping cgroups",
-                name_str
-            ));
-        }
-        let retained: Vec<String> = existing_dirs
-            .into_iter()
-            .filter(|d| !planned_set.contains(d.as_str()) || Path::new(d).exists())
-            .collect();
-        let updated = ContainerState {
-            oci_version: v
-                .get("ociVersion")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("1.0.2")
-                .to_string(),
-            id: v
-                .get("id")
-                .and_then(JsonValue::as_str)
-                .unwrap_or(name_str)
-                .to_string(),
-            status: status.to_string(),
-            boot_id: recorded_boot.to_string(),
-            pid_ns: recorded_pid_ns.to_string(),
-            pid: v.get("pid").and_then(JsonValue::as_i64).unwrap_or(0) as i32,
-            pid_start_time: parse_u64_field(&v, "pidStartTime").unwrap_or(0),
-            launcher_pid,
-            launcher_start_time: launcher_start_time.unwrap_or(0),
-            bundle: v
-                .get("bundle")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            hostname: v
-                .get("hostname")
-                .and_then(JsonValue::as_str)
-                .unwrap_or(name_str)
-                .to_string(),
-            created_cgroup_dirs: retained,
-        };
-        write_state(&dir, &updated)?;
-    }
-    Ok(())
-}
-
-/// Remove cgroup directories created by `nilix-run` in deepest-first order,
-/// persisting any directories that return busy (e.g. a parent shared with an
-/// overlapping container) into `<state_root>/.pending_cgroups` so a later
-/// container teardown or delete retries and removes them once empty.
-///
-/// Directories currently claimed by another same-boot container's `state.json`
-/// (`id != exclude_id`) are never removed.
+/// Remove confirmed cgroup directories created by `nilix-run` in deepest-first
+/// order, verifying each directory's `(dev, ino)` identity before `rmdir` so an
+/// abandoned or stale record can never remove a directory recreated by another
+/// owner (even under a different `--root`). Any directory that returns busy
+/// (e.g. a parent shared with an overlapping container) is persisted into
+/// `<state_root>/.pending_cgroups` for retry.
 ///
 /// Caller must hold `StateLock` on `state_root`.
 fn remove_created_cgroups_with_retry_under(
@@ -1078,10 +1005,10 @@ fn remove_created_cgroups_with_retry_under(
     cgroup_root: &Path,
     current_boot_id: &str,
     exclude_id: Option<&str>,
-    newly_done: &[String],
+    newly_done: &[TrackedCgroupDir],
 ) -> Result<(), String> {
     let pending_path = state_root.join(".pending_cgroups");
-    let mut candidates: Vec<String> = Vec::new();
+    let mut candidates: Vec<TrackedCgroupDir> = Vec::new();
     let mut pending_existed = false;
 
     match fs::read_to_string(&pending_path) {
@@ -1105,10 +1032,13 @@ fn remove_created_cgroups_with_retry_under(
             }
             if !recorded_boot.is_empty() && recorded_boot == current_boot_id {
                 for item in arr {
-                    let s = item.as_str().ok_or_else(|| {
-                        format!("non-string entry in {} dirs", pending_path.display())
+                    let tracked = TrackedCgroupDir::from_json_value(item).ok_or_else(|| {
+                        format!(
+                            "malformed tracked cgroup entry in {} dirs",
+                            pending_path.display()
+                        )
                     })?;
-                    candidates.push(s.to_string());
+                    candidates.push(tracked);
                 }
             }
         }
@@ -1124,32 +1054,59 @@ fn remove_created_cgroups_with_retry_under(
         }
     }
 
+    if candidates.is_empty() {
+        if pending_existed {
+            match fs::remove_file(&pending_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("remove {}: {}", pending_path.display(), e)),
+            }
+        }
+        return Ok(());
+    }
+
     // Sort deepest-first (by component count, then length) so child groups are
     // removed before their parent groups.
     candidates.sort_by(|a, b| {
-        let ca = Path::new(a).components().count();
-        let cb = Path::new(b).components().count();
+        let ca = Path::new(&a.path).components().count();
+        let cb = Path::new(&b.path).components().count();
         cb.cmp(&ca)
-            .then_with(|| b.len().cmp(&a.len()))
-            .then_with(|| a.cmp(b))
+            .then_with(|| b.path.len().cmp(&a.path.len()))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.dev.cmp(&b.dev))
+            .then_with(|| a.ino.cmp(&b.ino))
     });
     candidates.dedup();
 
     let claimed_by_others = collect_claimed_cgroup_dirs(state_root, current_boot_id, exclude_id)?;
 
-    let mut still_busy: Vec<String> = Vec::new();
-    for raw in candidates {
-        let path = Path::new(&raw);
+    let mut still_busy: Vec<TrackedCgroupDir> = Vec::new();
+    for entry in candidates {
+        let path = Path::new(&entry.path);
         if !is_safe_cgroup_subpath(cgroup_root, path) {
             continue;
         }
-        if claimed_by_others.contains(&raw) {
+        if claimed_by_others.contains(&entry) {
             continue;
+        }
+        // Verify exact `(dev, ino)` identity before removing so we never delete
+        // a directory created by another owner at the same path.
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if !meta.is_dir() || meta.dev() != entry.dev || meta.ino() != entry.ino {
+                    continue;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                still_busy.push(entry);
+                continue;
+            }
         }
         match fs::remove_dir(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => still_busy.push(raw),
+            Err(_) => still_busy.push(entry),
         }
     }
 
@@ -1177,7 +1134,12 @@ fn remove_created_cgroups_with_retry_under(
     );
     map.insert(
         "dirs".into(),
-        JsonValue::Array(still_busy.into_iter().map(JsonValue::String).collect()),
+        JsonValue::Array(
+            still_busy
+                .iter()
+                .map(TrackedCgroupDir::to_json_value)
+                .collect(),
+        ),
     );
     let tmp = state_root.join(format!(".pending_cgroups.tmp.{}", sys::pid()));
     let payload = format!("{}\n", JsonValue::Object(map).to_json_string());
@@ -1208,7 +1170,7 @@ fn remove_created_cgroups_with_retry(
     state_root: &Path,
     current_boot_id: &str,
     exclude_id: Option<&str>,
-    newly_done: &[String],
+    newly_done: &[TrackedCgroupDir],
 ) -> Result<(), String> {
     remove_created_cgroups_with_retry_under(
         state_root,
@@ -1248,41 +1210,77 @@ fn plan_cgroup_dirs_under(cgroup_root: &Path, rel: &str) -> Result<Vec<String>, 
         .collect())
 }
 
-fn create_cgroup_dirs_under(
+fn create_cgroup_dirs_under_with_hook<F>(
     cgroup_root: &Path,
     rel: &str,
-) -> Result<(PathBuf, Vec<String>), String> {
+    mut on_created: F,
+) -> Result<(PathBuf, Vec<TrackedCgroupDir>), (String, Vec<TrackedCgroupDir>)>
+where
+    F: FnMut(&TrackedCgroupDir) -> Result<(), String>,
+{
     let mut cur = cgroup_root.to_path_buf();
-    let mut created_shallow_to_deep: Vec<PathBuf> = Vec::new();
+    let mut created_shallow_to_deep: Vec<TrackedCgroupDir> = Vec::new();
     for part in rel.split('/') {
         cur.push(part);
         match fs::create_dir(&cur) {
-            Ok(()) => created_shallow_to_deep.push(cur.clone()),
+            Ok(()) => {
+                let meta = match fs::symlink_metadata(&cur) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = fs::remove_dir(&cur);
+                        let created_deepest_first: Vec<TrackedCgroupDir> =
+                            created_shallow_to_deep.into_iter().rev().collect();
+                        return Err((
+                            format!("stat created cgroup dir {}: {}", cur.display(), e),
+                            created_deepest_first,
+                        ));
+                    }
+                };
+                let tracked = TrackedCgroupDir {
+                    path: cur.display().to_string(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                };
+                created_shallow_to_deep.push(tracked.clone());
+                if let Err(e) = on_created(&tracked) {
+                    let created_deepest_first: Vec<TrackedCgroupDir> =
+                        created_shallow_to_deep.into_iter().rev().collect();
+                    return Err((e, created_deepest_first));
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if !cur.is_dir() {
-                    for d in created_shallow_to_deep.iter().rev() {
-                        let _ = fs::remove_dir(d);
-                    }
-                    return Err(format!(
-                        "cgroup path {} exists and is not a directory",
-                        cur.display()
+                    let created_deepest_first: Vec<TrackedCgroupDir> =
+                        created_shallow_to_deep.into_iter().rev().collect();
+                    return Err((
+                        format!(
+                            "cgroup path {} exists and is not a directory",
+                            cur.display()
+                        ),
+                        created_deepest_first,
                     ));
                 }
             }
             Err(e) => {
-                for d in created_shallow_to_deep.iter().rev() {
-                    let _ = fs::remove_dir(d);
-                }
-                return Err(format!("create cgroup dir {}: {}", cur.display(), e));
+                let created_deepest_first: Vec<TrackedCgroupDir> =
+                    created_shallow_to_deep.into_iter().rev().collect();
+                return Err((
+                    format!("create cgroup dir {}: {}", cur.display(), e),
+                    created_deepest_first,
+                ));
             }
         }
     }
-    let created_deepest_first = created_shallow_to_deep
-        .into_iter()
-        .rev()
-        .map(|p| p.display().to_string())
-        .collect();
+    let created_deepest_first = created_shallow_to_deep.into_iter().rev().collect();
     Ok((cur, created_deepest_first))
+}
+
+#[cfg(test)]
+fn create_cgroup_dirs_under(
+    cgroup_root: &Path,
+    rel: &str,
+) -> Result<(PathBuf, Vec<TrackedCgroupDir>), String> {
+    create_cgroup_dirs_under_with_hook(cgroup_root, rel, |_| Ok(())).map_err(|(e, _)| e)
 }
 
 fn cleanup_container_dir(
@@ -1291,7 +1289,7 @@ fn cleanup_container_dir(
     id: &str,
     overlay_merged: Option<&Path>,
     boot_id: &str,
-    created_cgroups: &[String],
+    created_cgroups: &[TrackedCgroupDir],
 ) {
     let _state_lock = match StateLock::acquire(state_root) {
         Ok(l) => l,
@@ -1368,7 +1366,9 @@ fn read_proc_cgroup_path(pid: i32) -> Result<String, String> {
 fn setup_cgroup(
     cgroups_path: &str,
     pid: i32,
-) -> Result<(String, Vec<String>), (String, Vec<String>)> {
+    state_dir: &Path,
+    state: &mut ContainerState,
+) -> Result<(String, Vec<TrackedCgroupDir>), (String, Vec<TrackedCgroupDir>)> {
     let rel = cgroups_path.trim_start_matches('/');
     if rel.is_empty()
         || rel
@@ -1381,7 +1381,10 @@ fn setup_cgroup(
         ));
     }
     let (cg_dir, created_dirs) =
-        create_cgroup_dirs_under(Path::new(CGROUP_FS_ROOT), rel).map_err(|e| (e, Vec::new()))?;
+        create_cgroup_dirs_under_with_hook(Path::new(CGROUP_FS_ROOT), rel, |tracked| {
+            state.created_cgroup_dirs.insert(0, tracked.clone());
+            write_state(state_dir, state)
+        })?;
     let procs_path = cg_dir.join("cgroup.procs");
     let place_res = (|| {
         // Open write-only without O_TRUNC: Nilix cgroupfs rejects truncate(0) on control files.
@@ -1411,6 +1414,36 @@ fn setup_cgroup(
         Ok(observed) => Ok((observed, created_dirs)),
         Err(e) => Err((e, created_dirs)),
     }
+}
+
+/// Apply the OCI `process.user` credentials (`uid`, `gid`, `additionalGids`)
+/// before `execve` and verify that the resulting process credentials match
+/// exactly so the container never inherits mismatched primary or supplementary
+/// groups from the launcher.
+fn apply_container_credentials(uid: u32, gid: u32, additional_gids: &[u32]) -> Result<(), String> {
+    if sys::euid() == 0 {
+        sys::set_groups(additional_gids)
+            .map_err(|e| format!("setgroups({:?}) failed: {}", additional_gids, e))?;
+        sys::set_gid(gid).map_err(|e| format!("setgid({}) failed: {}", gid, e))?;
+        sys::set_uid(uid).map_err(|e| format!("setuid({}) failed: {}", uid, e))?;
+    }
+    let cur_uid = sys::uid();
+    let cur_euid = sys::euid();
+    let cur_gid = sys::gid();
+    let cur_egid = sys::egid();
+    let cur_groups = sys::get_groups().map_err(|e| format!("getgroups() failed: {}", e))?;
+    if cur_uid != uid
+        || cur_euid != uid
+        || cur_gid != gid
+        || cur_egid != gid
+        || cur_groups != additional_gids
+    {
+        return Err(format!(
+            "container credentials mismatch: requested uid={} gid={} groups={:?}, effective uid={}/{} gid={}/{} groups={:?}",
+            uid, gid, additional_gids, cur_uid, cur_euid, cur_gid, cur_egid, cur_groups
+        ));
+    }
+    Ok(())
 }
 
 /// Atomically publish a new container ID directory together with its initial
@@ -1451,7 +1484,7 @@ fn publish_initial_state_dir(
     Ok(final_dir)
 }
 
-fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, String> {
+fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<TrackedCgroupDir>, String> {
     let st_path = state_dir.join("state.json");
     let raw = fs::read_to_string(&st_path).map_err(|_| {
         format!(
@@ -1475,13 +1508,14 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, Stri
         .and_then(JsonValue::as_i64)
         .unwrap_or(0) as i32;
     let launcher_start_time = parse_u64_field(&v, "launcherStartTime");
-    let created_cgroups: Vec<String> = v
+    // Only confirmed `createdCgroupDirs` (each bound to `(dev, ino)`) are
+    // eligible for cleanup; unconfirmed `plannedCgroupDirs` are never removed.
+    let created_cgroups: Vec<TrackedCgroupDir> = v
         .get("createdCgroupDirs")
         .and_then(JsonValue::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(JsonValue::as_str)
-                .map(ToString::to_string)
+                .filter_map(TrackedCgroupDir::from_json_value)
                 .collect()
         })
         .unwrap_or_default();
@@ -1671,6 +1705,7 @@ fn cmd_run(
         launcher_start_time,
         bundle: bundle_abs.display().to_string(),
         hostname: hostname.clone(),
+        planned_cgroup_dirs: Vec::new(),
         created_cgroup_dirs: Vec::new(),
     };
     let state_dir = {
@@ -1774,8 +1809,11 @@ fn cmd_run(
 
             // Close every inherited descriptor above stderr before entering the
             // container rootfs/namespaces so host files lacking FD_CLOEXEC can
-            // never leak into the container process.
-            sys::close_fds_above(2);
+            // never leak into the container process. Fail closed on error.
+            if let Err(e) = sys::close_fds_above(2) {
+                eprintln!("nilix-run: close inherited fds failed: {}", e);
+                sys::exit_now(125);
+            }
 
             if ns_flags != 0 {
                 if let Err(e) = sys::unshare_namespaces(ns_flags) {
@@ -1817,6 +1855,10 @@ fn cmd_run(
                 eprintln!("nilix-run: chdir({}) failed: {}", spec.cwd, e);
                 sys::exit_now(125);
             }
+            if let Err(e) = apply_container_credentials(spec.uid, spec.gid, &spec.additional_gids) {
+                eprintln!("nilix-run: {}", e);
+                sys::exit_now(125);
+            }
             let (code, msg) = exec_container_command(&spec.args, &spec.env);
             eprintln!("nilix-run: {}", msg);
             sys::exit_now(code);
@@ -1843,13 +1885,13 @@ fn cmd_run(
 
     // Place child into its configured cgroup in the launcher's namespace and
     // verify membership before signaling the child to unshare and exec.
-    // Hold `StateLock` across planning, reconciling abandoned plans, persisting
-    // ownership in `state.json`, directory creation, and PID placement so
-    // (a) an exiting sibling sharing the same `cgroupsPath` cannot remove the
-    // empty directory before our child joins it, (b) if the launcher exits
-    // before publishing `running`, same-boot recovery knows every directory to
-    // clean up, and (c) an abandoned launcher that died before `mkdir` never
-    // steals ownership from a later container that actually creates the group.
+    // Hold `StateLock` across planning, directory creation (persisting each
+    // confirmed `(path, dev, ino)` in `createdCgroupDirs` as soon as `mkdir`
+    // succeeds, separate from unconfirmed `plannedCgroupDirs`), and PID
+    // placement so (a) an exiting sibling cannot remove the empty directory
+    // before our child joins it, and (b) an interrupted launcher that died
+    // before `mkdir` never deletes another owner's directory (even across
+    // different `--root` state roots).
     if let Some(ref cg) = spec.cgroups_path {
         let placement_res = {
             let _state_lock = match StateLock::acquire(state_root) {
@@ -1881,35 +1923,21 @@ fn cmd_run(
                 match plan_cgroup_dirs_under(Path::new(CGROUP_FS_ROOT), rel) {
                     Ok(planned_dirs) => {
                         if !planned_dirs.is_empty() {
-                            if let Err(e) = reconcile_abandoned_cgroup_plans(
-                                state_root,
-                                &state.boot_id,
-                                &state.pid_ns,
-                                id,
-                                &planned_dirs,
-                            ) {
-                                Err((e, Vec::new()))
+                            state.planned_cgroup_dirs = planned_dirs;
+                            if let Err(e) = write_state(&state_dir, &state) {
+                                state.planned_cgroup_dirs.clear();
+                                Err((format!("persist planned cgroup dirs: {}", e), Vec::new()))
                             } else {
-                                state.created_cgroup_dirs = planned_dirs;
-                                if let Err(e) = write_state(&state_dir, &state) {
-                                    state.created_cgroup_dirs.clear();
-                                    Err((
-                                        format!("persist planned cgroup ownership: {}", e),
-                                        Vec::new(),
-                                    ))
-                                } else {
-                                    let res = setup_cgroup(cg, child_pid);
-                                    if let Ok((_, ref created_dirs)) = res {
-                                        if *created_dirs != state.created_cgroup_dirs {
-                                            state.created_cgroup_dirs = created_dirs.clone();
-                                            let _ = write_state(&state_dir, &state);
-                                        }
-                                    }
-                                    res
+                                let res = setup_cgroup(cg, child_pid, &state_dir, &mut state);
+                                state.planned_cgroup_dirs.clear();
+                                if let Ok((_, ref created_dirs)) = res {
+                                    state.created_cgroup_dirs = created_dirs.clone();
+                                    let _ = write_state(&state_dir, &state);
                                 }
+                                res
                             }
                         } else {
-                            setup_cgroup(cg, child_pid)
+                            setup_cgroup(cg, child_pid, &state_dir, &mut state)
                         }
                     }
                     Err(e) => Err((e, Vec::new())),
@@ -2646,6 +2674,7 @@ mod tests {
             launcher_start_time: my_start,
             bundle: "/tmp".into(),
             hostname: "ctr1".into(),
+            planned_cgroup_dirs: Vec::new(),
             created_cgroup_dirs: Vec::new(),
         };
         let dir = publish_initial_state_dir(&base, "ctr1", &active)
@@ -2682,7 +2711,11 @@ mod tests {
         // and MUST NOT authorize removal of any current-boot cgroup paths.
         let prior_boot = ContainerState {
             boot_id: "00000000-0000-0000-0000-000000000000".into(),
-            created_cgroup_dirs: vec!["/sys/fs/cgroup/should-not-remove".into()],
+            created_cgroup_dirs: vec![TrackedCgroupDir {
+                path: "/sys/fs/cgroup/should-not-remove".into(),
+                dev: 1,
+                ino: 2,
+            }],
             ..active.clone()
         };
         write_state(&dir, &prior_boot).unwrap();
@@ -2862,10 +2895,11 @@ mod tests {
 
         let planned = plan_cgroup_dirs_under(&base, "preexisting/sub/ctr").unwrap();
         let (leaf, created) = create_cgroup_dirs_under(&base, "preexisting/sub/ctr").unwrap();
-        assert_eq!(planned, created);
+        let created_paths: Vec<String> = created.iter().map(|d| d.path.clone()).collect();
+        assert_eq!(planned, created_paths);
         assert_eq!(leaf, base.join("preexisting/sub/ctr"));
         assert_eq!(
-            created,
+            created_paths,
             vec![
                 base.join("preexisting/sub/ctr").display().to_string(),
                 base.join("preexisting/sub").display().to_string(),
@@ -2873,16 +2907,18 @@ mod tests {
         );
         // Remove tracked dirs in deepest-first order and confirm preexisting parent stays.
         for d in &created {
-            let _ = fs::remove_dir(d);
+            let _ = fs::remove_dir(&d.path);
         }
         assert!(!base.join("preexisting/sub").exists());
         assert!(existing_parent.is_dir());
 
-        // Overlapping containers: `jobs/one` creates `jobs` + `jobs/one` and exits
-        // while `jobs/two` is still active. `jobs` returns busy, gets retained in
-        // `.pending_cgroups`, and is removed once `jobs/two` exits.
+        // Overlapping containers + unrelated `lost+found` directory in `state_root`:
+        // `lost+found` must never block empty-candidate teardown or cgroup cleanup.
         let state_root = base.join("state");
-        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(state_root.join("lost+found")).unwrap();
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[])
+            .expect("empty candidates must succeed even with lost+found in state_root");
+
         let (_, created_one) = create_cgroup_dirs_under(&base, "jobs/one").unwrap();
         let (_, created_two) = create_cgroup_dirs_under(&base, "jobs/two").unwrap();
         remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &created_one)
@@ -2907,9 +2943,13 @@ mod tests {
         assert!(!base.join("jobs").exists());
         assert!(!state_root.join(".pending_cgroups").exists());
 
-        // Interrupted launcher A planned `shared/g` before mkdir and died; launcher B
-        // reconciles A's abandoned plan, creates `shared/g`, and retains it (`--keep`).
-        // Deleting A must NOT remove B's `shared/g`!
+        // Interrupted launcher A in state_root A planned `shared/g` before mkdir
+        // and died; launcher B in a DIFFERENT `--root` (state_root_b) created
+        // `shared/g` and retained it (`--keep`).
+        // Deleting A must NOT remove B's `shared/g` because A only had unconfirmed
+        // `plannedCgroupDirs` (and even a stale `(dev, ino)` would mismatch B's dir).
+        let state_root_b = base.join("state_b");
+        fs::create_dir_all(&state_root_b).unwrap();
         let pid_ns = read_pid_ns_id().expect("pid_ns");
         let planned_shared = plan_cgroup_dirs_under(&base, "shared/g").unwrap();
         let ctr_a_state = ContainerState {
@@ -2924,11 +2964,10 @@ mod tests {
             launcher_start_time: 12345,
             bundle: "/tmp".into(),
             hostname: "ctr-a".into(),
-            created_cgroup_dirs: planned_shared.clone(),
+            planned_cgroup_dirs: planned_shared.clone(),
+            created_cgroup_dirs: Vec::new(),
         };
         let ctr_a_dir = publish_initial_state_dir(&state_root, "ctr-a", &ctr_a_state).unwrap();
-        reconcile_abandoned_cgroup_plans(&state_root, "boot-A", &pid_ns, "ctr-b", &planned_shared)
-            .unwrap();
         let (_, created_b) = create_cgroup_dirs_under(&base, "shared/g").unwrap();
         let ctr_b_state = ContainerState {
             oci_version: "1.0.2".into(),
@@ -2942,26 +2981,35 @@ mod tests {
             launcher_start_time: 0,
             bundle: "/tmp".into(),
             hostname: "ctr-b".into(),
+            planned_cgroup_dirs: Vec::new(),
             created_cgroup_dirs: created_b.clone(),
         };
-        let ctr_b_dir = publish_initial_state_dir(&state_root, "ctr-b", &ctr_b_state).unwrap();
-        // Even if we pass A's original planned list directly, B's ownership protects `shared/g`.
+        let ctr_b_dir = publish_initial_state_dir(&state_root_b, "ctr-b", &ctr_b_state).unwrap();
+        // A's `check_deletable_state` returns ONLY confirmed `created_cgroup_dirs` (empty).
+        let a_deletable = check_deletable_state(&ctr_a_dir, "ctr-a").unwrap();
+        assert!(a_deletable.is_empty());
+        // Even a stale confirmed record with a mismatched inode MUST NOT delete B's dir.
+        let stale_wrong_ino = vec![TrackedCgroupDir {
+            path: created_b[0].path.clone(),
+            dev: created_b[0].dev,
+            ino: created_b[0].ino.wrapping_add(1),
+        }];
         remove_created_cgroups_with_retry_under(
             &state_root,
             &base,
             "boot-A",
             Some("ctr-a"),
-            &planned_shared,
+            &stale_wrong_ino,
         )
         .unwrap();
         assert!(
             base.join("shared/g").is_dir(),
-            "deleting abandoned ctr-a must preserve ctr-b's cgroup"
+            "stale/mismatched inode record must preserve ctr-b's cgroup across state roots"
         );
         let _ = fs::remove_dir_all(&ctr_a_dir);
-        // Deleting ctr-b removes `shared/g` and `shared` once no other owner remains.
+        // Deleting ctr-b removes `shared/g` and `shared` once B cleans up its confirmed inodes.
         remove_created_cgroups_with_retry_under(
-            &state_root,
+            &state_root_b,
             &base,
             "boot-A",
             Some("ctr-b"),

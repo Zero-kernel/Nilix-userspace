@@ -75,6 +75,38 @@ struct ListEntry {
     pipeline: Pipeline,
 }
 
+enum TrackedChild {
+    #[cfg(test)]
+    Std(Child),
+    Forked(i32),
+}
+
+impl TrackedChild {
+    fn id(&self) -> u32 {
+        match self {
+            #[cfg(test)]
+            TrackedChild::Std(c) => c.id(),
+            TrackedChild::Forked(pid) => *pid as u32,
+        }
+    }
+
+    fn try_wait_code(&mut self) -> io::Result<Option<i32>> {
+        match self {
+            #[cfg(test)]
+            TrackedChild::Std(c) => Ok(c.try_wait()?.map(|s| s.code().unwrap_or(1))),
+            TrackedChild::Forked(pid) => Ok(sys::waitpid_nohang(*pid)?.map(|(_, o)| o.exit_code())),
+        }
+    }
+
+    fn wait_code(self) -> io::Result<i32> {
+        match self {
+            #[cfg(test)]
+            TrackedChild::Std(mut c) => Ok(c.wait()?.code().unwrap_or(1)),
+            TrackedChild::Forked(pid) => Ok(sys::waitpid_blocking(pid)?.1.exit_code()),
+        }
+    }
+}
+
 struct Job {
     /// Waitable PID identity owned by this job. Cleared to `None` if a newer
     /// background job reuses the same PID while upstream stages of this job
@@ -86,7 +118,7 @@ struct Job {
     /// `last_status`.
     last_pid: Option<u32>,
     desc: String,
-    children: Vec<Child>,
+    children: Vec<TrackedChild>,
     last_status: Option<i32>,
 }
 
@@ -314,7 +346,7 @@ impl Shell {
         last_pid: Option<u32>,
         initial_last_status: Option<i32>,
         desc: String,
-        children: Vec<Child>,
+        children: Vec<TrackedChild>,
     ) {
         // Discard any stale unwaited status from an earlier job whose PID was reused.
         self.completed_jobs.retain(|(p, _)| *p != job_id);
@@ -339,16 +371,17 @@ impl Shell {
         let mut completed = Vec::new();
         self.jobs.retain_mut(|job| {
             let last_pid = job.last_pid;
-            job.children.retain_mut(|child| match child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(status)) => {
-                    if last_pid == Some(child.id()) {
-                        job.last_status = Some(status.code().unwrap_or(1));
+            job.children
+                .retain_mut(|child| match child.try_wait_code() {
+                    Ok(None) => true,
+                    Ok(Some(code)) => {
+                        if last_pid == Some(child.id()) {
+                            job.last_status = Some(code);
+                        }
+                        false
                     }
-                    false
-                }
-                Err(_) => false,
-            });
+                    Err(_) => false,
+                });
             if job.children.is_empty() {
                 if let Some(id) = job.id {
                     completed.push((id, job.last_status.unwrap_or(0)));
@@ -368,8 +401,50 @@ impl Shell {
             return 0;
         }
 
-        // Fast path: single command without pipeline can run built-ins in-process.
-        if pipeline.cmds.len() == 1 && !pipeline.background {
+        // Launch background pipelines in a dedicated waitable child BEFORE
+        // opening any redirections (e.g. `cat <fifo &`) or performing command
+        // lookup, so blocking opens cannot stall the parent shell and `$!`
+        // always tracks a fresh waitable PID even when lookup fails.
+        if pipeline.background {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            match unsafe { sys::fork_process() } {
+                Ok(0) => {
+                    let fg = Pipeline {
+                        cmds: pipeline.cmds.clone(),
+                        background: false,
+                    };
+                    let code = self.exec_pipeline(&fg);
+                    let _ = io::stdout().flush();
+                    let _ = io::stderr().flush();
+                    sys::exit_now(code);
+                }
+                Ok(bg_pid) => {
+                    let pid = bg_pid as u32;
+                    let desc = pipeline
+                        .cmds
+                        .iter()
+                        .map(|c| c.argv.join(" "))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    self.register_background_job(
+                        pid,
+                        Some(pid),
+                        None,
+                        desc,
+                        vec![TrackedChild::Forked(bg_pid)],
+                    );
+                    return 0;
+                }
+                Err(e) => {
+                    eprintln!("nilix-sh: fork failed: {}", e);
+                    return 1;
+                }
+            }
+        }
+
+        // Fast path: single foreground command can run built-ins in-process.
+        if pipeline.cmds.len() == 1 {
             return self.exec_single_cmd(&pipeline.cmds[0]);
         }
 
@@ -392,11 +467,10 @@ impl Shell {
                     Err(e) => {
                         eprintln!("nilix-sh: pipe error: {}", e);
                         drop(prev_stdin.take());
-                        if is_last {
-                            last_stage_pid = None;
-                            last_stage_status = Some(1);
+                        for mut c in children {
+                            let _ = c.wait();
                         }
-                        continue;
+                        return 1;
                     }
                 }
             } else {
@@ -458,25 +532,6 @@ impl Shell {
         }
 
         drop(prev_stdin.take());
-
-        if pipeline.background {
-            if let Some(job_id) = last_stage_pid.or_else(|| children.last().map(Child::id)) {
-                let desc = pipeline
-                    .cmds
-                    .iter()
-                    .map(|c| c.argv.join(" "))
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                self.register_background_job(
-                    job_id,
-                    last_stage_pid,
-                    last_stage_status,
-                    desc,
-                    children,
-                );
-            }
-            return 0;
-        }
 
         let mut last_code = last_stage_status.unwrap_or(0);
         for mut child in children {
@@ -1017,9 +1072,9 @@ impl Shell {
 
 fn wait_job(job: Job) -> i32 {
     let mut last_code = job.last_status.unwrap_or(0);
-    for mut child in job.children {
+    for child in job.children {
         let is_last = job.last_pid == Some(child.id());
-        let rc = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+        let rc = child.wait_code().unwrap_or(1);
         if is_last {
             last_code = rc;
         }
@@ -1444,6 +1499,10 @@ fn shell_args_for_c(argv: &[String]) -> Vec<String> {
     }
 }
 
+fn is_interactive_session(args: &[String], stdin_is_tty: bool, stderr_is_tty: bool) -> bool {
+    args.get(1).is_some_and(|a| a == "-i") || (stdin_is_tty && stderr_is_tty)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -1467,18 +1526,21 @@ fn main() {
         std::process::exit(code);
     }
 
-    // Interactive / stdin REPL.
-    // Acquire stdin only while reading the command line and release the lock
-    // before dispatching so builtins such as `read` never deadlock on `stdin`.
+    // Interactive / stdin REPL. Only print prompts when `-i` is requested or
+    // stdin & stderr are terminals, and write prompts to stderr so piped
+    // scripts never see prompt text mixed into stdout.
+    let interactive = is_interactive_session(&args, sys::is_tty(0), sys::is_tty(2));
     let mut sh = Shell::new(args);
     loop {
-        let prompt = sh
-            .vars
-            .get("PS1")
-            .cloned()
-            .unwrap_or_else(|| "nilix# ".to_string());
-        print!("{}", prompt);
-        let _ = io::stdout().flush();
+        if interactive {
+            let prompt = sh
+                .vars
+                .get("PS1")
+                .cloned()
+                .unwrap_or_else(|| "nilix# ".to_string());
+            let _ = io::stderr().write_all(prompt.as_bytes());
+            let _ = io::stderr().flush();
+        }
 
         let mut line = String::new();
         let read_res = {
@@ -1594,7 +1656,7 @@ mod tests {
             elapsed
         );
         assert_eq!(sh.jobs.len(), 1);
-        assert_eq!(sh.jobs[0].children.len(), 2);
+        assert_eq!(sh.jobs[0].children.len(), 1);
 
         let wait_rc = sh.run_line("wait");
         assert_eq!(wait_rc, 0);
@@ -1696,7 +1758,7 @@ mod tests {
             id: Some(77777),
             last_pid: Some(77777),
             desc: "old-pipeline".into(),
-            children: vec![upstream],
+            children: vec![TrackedChild::Std(upstream)],
             last_status: Some(9),
         });
 
@@ -1711,7 +1773,7 @@ mod tests {
             Some(real_new_pid),
             None,
             "new-job".into(),
-            vec![new_child],
+            vec![TrackedChild::Std(new_child)],
         );
 
         // Older job must still be tracked for reaping, but no longer own PID 77777.
@@ -2019,6 +2081,61 @@ mod tests {
         let c_no_name = shell_args_for_c(&["nilix-sh".into(), "-c".into(), "echo $0".into()]);
         let sh_c0 = Shell::new(c_no_name);
         assert_eq!(sh_c0.expand_word("$0|$1"), "nilix-sh|");
+
+        // 4. Background command with FIFO input redirection MUST NOT block the parent shell,
+        // and a background command that fails lookup still updates `$!` to a waitable 127 job.
+        let fifo = dir.join("test.fifo");
+        let mkfifo_ok = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if mkfifo_ok {
+            let fifo_out = dir.join("fifo.out");
+            let start_fifo = std::time::Instant::now();
+            assert_eq!(
+                sh.run_line(&format!(
+                    "/bin/cat < {} > {} &",
+                    fifo.display(),
+                    fifo_out.display()
+                )),
+                0
+            );
+            assert!(
+                start_fifo.elapsed() < std::time::Duration::from_millis(500),
+                "background FIFO redirection blocked parent shell"
+            );
+            let fifo_pid = sh.last_bg_pid.expect("fifo bg pid");
+            assert_eq!(
+                sh.run_line(&format!("echo from-fifo > {}", fifo.display())),
+                0
+            );
+            assert_eq!(sh.run_line(&format!("wait {}", fifo_pid)), 0);
+            assert_eq!(fs::read_to_string(&fifo_out).unwrap(), "from-fifo\n");
+        }
+
+        let prev_bg = sh.last_bg_pid;
+        let bg_miss_err = dir.join("bg_miss.err");
+        assert_eq!(
+            sh.run_line(&format!(
+                "__nilix_bg_missing__ 2>{} &",
+                bg_miss_err.display()
+            )),
+            0
+        );
+        let miss_pid = sh.last_bg_pid.expect("missing bg job must update $!");
+        assert_ne!(Some(miss_pid), prev_bg);
+        assert_eq!(sh.run_line(&format!("wait {}", miss_pid)), 127);
+
+        // 5. Piped stdin suppresses interactive prompts while `-i` or TTY enables them.
+        assert!(!is_interactive_session(&["nilix-sh".into()], false, false));
+        assert!(!is_interactive_session(&["nilix-sh".into()], false, true));
+        assert!(is_interactive_session(&["nilix-sh".into()], true, true));
+        assert!(is_interactive_session(
+            &["nilix-sh".into(), "-i".into()],
+            false,
+            false
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

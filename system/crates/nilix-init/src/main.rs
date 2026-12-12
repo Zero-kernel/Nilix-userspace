@@ -327,9 +327,7 @@ fn spawn_service_process(svc: &ManagedService) -> Result<i32, String> {
     if svc.unit.exec.len() > 1 {
         cmd.args(&svc.unit.exec[1..]);
     }
-    if svc.unit.workdir.exists() {
-        cmd.current_dir(&svc.unit.workdir);
-    }
+    cmd.current_dir(&svc.unit.workdir);
     for (k, v) in &svc.unit.env {
         cmd.env(k, v);
     }
@@ -518,6 +516,16 @@ impl BootSequencer {
         }
         while let Some(name) = self.queue.pop_front() {
             if let Some(svc) = services.get_mut(&name) {
+                if svc.manually_stopped {
+                    continue;
+                }
+                if svc.state == ServiceState::Running {
+                    if svc.unit.service_type == ServiceType::Oneshot {
+                        self.waiting_oneshot = Some(name);
+                        return false;
+                    }
+                    continue;
+                }
                 if svc.state != ServiceState::Stopped {
                     continue;
                 }
@@ -851,27 +859,21 @@ fn on_child_reaped(
             svc.last_exit = Some(code);
             if svc.manually_stopped {
                 svc.state = ServiceState::Stopped;
-            } else if svc.unit.service_type == ServiceType::Oneshot {
-                if code == 0 {
+            } else {
+                let should_restart = match svc.unit.restart {
+                    RestartPolicy::No => false,
+                    RestartPolicy::OnFailure => code != 0,
+                    RestartPolicy::Always => {
+                        svc.unit.service_type != ServiceType::Oneshot || code != 0
+                    }
+                };
+                if svc.unit.service_type == ServiceType::Oneshot && code == 0 {
                     svc.state = ServiceState::Exited;
                     println!(
                         "[nilix-init] oneshot '{}' completed (exit=0)",
                         svc.unit.name
                     );
-                } else {
-                    svc.state = ServiceState::Failed;
-                    eprintln!(
-                        "[nilix-init] oneshot '{}' failed (exit={})",
-                        svc.unit.name, code
-                    );
-                }
-            } else {
-                let should_restart = match svc.unit.restart {
-                    RestartPolicy::No => false,
-                    RestartPolicy::OnFailure => code != 0,
-                    RestartPolicy::Always => true,
-                };
-                if should_restart && svc.restarts < svc.unit.max_restarts {
+                } else if should_restart && svc.restarts < svc.unit.max_restarts {
                     svc.restarts += 1;
                     svc.state = ServiceState::Failed;
                     let backoff_ms = 200u64 * (1u64 << svc.restarts.min(4));
@@ -884,6 +886,12 @@ fn on_child_reaped(
                     svc.state = if code == 0 {
                         ServiceState::Exited
                     } else {
+                        if svc.unit.service_type == ServiceType::Oneshot {
+                            eprintln!(
+                                "[nilix-init] oneshot '{}' failed (exit={})",
+                                svc.unit.name, code
+                            );
+                        }
                         ServiceState::Failed
                     };
                 }
@@ -1196,6 +1204,97 @@ mod tests {
         assert_eq!(services["second"].state, ServiceState::Running);
 
         let _ = stop_service(services.get_mut("second").unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_boot_queue_honors_pre_controls_missing_workdir_and_oneshot_restart_policy() {
+        let dir = env::temp_dir().join(format!("nilix-init-r12-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Missing configured workdir MUST fail start instead of falling back to PID 1 cwd.
+        let bad_wd_unit = ServiceUnit::parse(
+            "name = badwd\ntype = simple\nworkdir = /__nilix_missing_workdir__\nexec = /bin/true",
+            "badwd",
+        )
+        .unwrap();
+        let mut bad_wd_svc = ManagedService::new(bad_wd_unit, &dir);
+        assert!(
+            start_service_nonblocking(&mut bad_wd_svc).is_err(),
+            "missing workdir must fail service start"
+        );
+
+        // 2. Failed oneshot with `restart = on-failure` and `max_restarts = 2` schedules retry.
+        let retry_unit = ServiceUnit::parse(
+            "name = flaky\ntype = oneshot\nrestart = on-failure\nmax_restarts = 2\nexec = /bin/sh -c 'exit 3'",
+            "flaky",
+        )
+        .unwrap();
+        let mut services = BTreeMap::new();
+        services.insert("flaky".into(), ManagedService::new(retry_unit, &dir));
+        let mut pending = Vec::new();
+        let pid = match start_service_nonblocking(services.get_mut("flaky").unwrap()).unwrap() {
+            StartOutcome::PendingOneshot { pid, .. } => pid,
+            StartOutcome::Immediate(_) => panic!("expected oneshot"),
+        };
+        let (reaped, outcome) = sys::waitpid_blocking(pid).unwrap();
+        on_child_reaped(reaped, outcome, &mut services, &mut pending);
+        assert_eq!(services["flaky"].state, ServiceState::Failed);
+        assert_eq!(services["flaky"].restarts, 1);
+        assert!(
+            services["flaky"].next_restart_at.is_some(),
+            "failed oneshot with restart=on-failure must schedule retry"
+        );
+
+        // 3. Boot queue honors `stop` received before a unit's turn AND waits for
+        // a later oneshot that was started early via control socket.
+        let u_stop = ServiceUnit::parse(
+            "name = skipme\ntype = simple\nenabled = true\nexec = /bin/sh -c 'sleep 10'",
+            "skipme",
+        )
+        .unwrap();
+        let u_early = ServiceUnit::parse(
+            "name = early\ntype = oneshot\nenabled = true\nexec = /bin/sh -c 'sleep 0.15; exit 0'",
+            "early",
+        )
+        .unwrap();
+        let u_after = ServiceUnit::parse(
+            "name = after_early\ntype = simple\nenabled = true\nafter = early\nexec = /bin/sh -c 'sleep 10'",
+            "after_early",
+        )
+        .unwrap();
+        let order = vec!["skipme".into(), "early".into(), "after_early".into()];
+        let mut boot_svcs = BTreeMap::new();
+        boot_svcs.insert("skipme".into(), ManagedService::new(u_stop, &dir));
+        boot_svcs.insert("early".into(), ManagedService::new(u_early, &dir));
+        boot_svcs.insert("after_early".into(), ManagedService::new(u_after, &dir));
+        let mut boot_seq = BootSequencer::new(&order, &boot_svcs);
+
+        // Operator stops `skipme` and starts `early` before boot_seq reaches them.
+        let _ = stop_service(boot_svcs.get_mut("skipme").unwrap());
+        let early_pid =
+            match start_service_nonblocking(boot_svcs.get_mut("early").unwrap()).unwrap() {
+                StartOutcome::PendingOneshot { pid, .. } => pid,
+                StartOutcome::Immediate(_) => panic!("expected oneshot"),
+            };
+
+        // Advance must skip `skipme` (honoring manually_stopped) and wait for `early`
+        // BEFORE starting `after_early`!
+        assert!(!boot_seq.advance(&mut boot_svcs));
+        assert_eq!(boot_svcs["skipme"].state, ServiceState::Stopped);
+        assert!(boot_svcs["skipme"].manually_stopped);
+        assert_eq!(boot_svcs["after_early"].state, ServiceState::Stopped);
+
+        // Once `early` exits, advance starts `after_early` and finishes boot.
+        let (reaped, outcome) = sys::waitpid_blocking(early_pid).unwrap();
+        on_child_reaped(reaped, outcome, &mut boot_svcs, &mut pending);
+        assert!(boot_seq.advance(&mut boot_svcs));
+        assert_eq!(boot_svcs["skipme"].state, ServiceState::Stopped);
+        assert_eq!(boot_svcs["early"].state, ServiceState::Exited);
+        assert_eq!(boot_svcs["after_early"].state, ServiceState::Running);
+
+        let _ = stop_service(boot_svcs.get_mut("after_early").unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -173,14 +173,6 @@ struct SigAction {
 }
 
 const SA_RESTART: i32 = 0x1000_0000;
-
-#[repr(C)]
-struct RLimit {
-    rlim_cur: u64,
-    rlim_max: u64,
-}
-
-const RLIMIT_NOFILE: i32 = 7;
 const SYS_CLOSE_RANGE: i64 = 436;
 
 extern "C" {
@@ -199,6 +191,13 @@ extern "C" {
     fn getppid() -> i32;
     fn getuid() -> u32;
     fn geteuid() -> u32;
+    fn getgid() -> u32;
+    fn getegid() -> u32;
+    fn setuid(uid: u32) -> i32;
+    fn setgid(gid: u32) -> i32;
+    fn setgroups(size: usize, list: *const u32) -> i32;
+    fn getgroups(size: i32, list: *mut u32) -> i32;
+    fn isatty(fd: i32) -> i32;
     fn setsid() -> i32;
     fn setpgid(pid: i32, pgid: i32) -> i32;
     fn tcsetpgrp(fd: i32, pgrp: i32) -> i32;
@@ -222,7 +221,6 @@ extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
-    fn getrlimit(resource: i32, rlim: *mut RLimit) -> i32;
     fn syscall(num: i64, ...) -> i64;
 }
 
@@ -321,6 +319,67 @@ pub fn uid() -> u32 {
 
 pub fn euid() -> u32 {
     unsafe { geteuid() }
+}
+
+pub fn gid() -> u32 {
+    unsafe { getgid() }
+}
+
+pub fn egid() -> u32 {
+    unsafe { getegid() }
+}
+
+pub fn set_uid(uid: u32) -> io::Result<()> {
+    let rc = unsafe { setuid(uid) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub fn set_gid(gid: u32) -> io::Result<()> {
+    let rc = unsafe { setgid(gid) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub fn set_groups(groups: &[u32]) -> io::Result<()> {
+    let ptr = if groups.is_empty() {
+        core::ptr::null()
+    } else {
+        groups.as_ptr()
+    };
+    let rc = unsafe { setgroups(groups.len(), ptr) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub fn get_groups() -> io::Result<Vec<u32>> {
+    let count = unsafe { getgroups(0, core::ptr::null_mut()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u32; count as usize];
+    let got = unsafe { getgroups(count, buf.as_mut_ptr()) };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(got as usize);
+    Ok(buf)
+}
+
+pub fn is_tty(fd: i32) -> bool {
+    unsafe { isatty(fd) != 0 }
 }
 
 pub fn create_session() -> io::Result<i32> {
@@ -512,43 +571,40 @@ pub fn exit_now(code: i32) -> ! {
 
 /// Close every file descriptor strictly greater than `min_fd` in the current
 /// process. Uses `close_range(2)` when supported by the kernel, falling back to
-/// `/proc/self/fd` enumeration and finally an `RLIMIT_NOFILE`-bounded scan.
-pub fn close_fds_above(min_fd: i32) {
+/// complete `/proc/self/fd` enumeration. Fails closed with `Err` if neither
+/// mechanism can establish that all inherited descriptors were closed.
+pub fn close_fds_above(min_fd: i32) -> io::Result<()> {
     let first = min_fd.saturating_add(1).max(0);
     let rc = unsafe { syscall(SYS_CLOSE_RANGE, first as i64, u32::MAX as i64, 0i64) };
     if rc == 0 {
-        return;
+        return Ok(());
     }
 
-    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
-        let mut fds = Vec::new();
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if let Ok(fd) = name.parse::<i32>() {
-                    if fd >= first {
-                        fds.push(fd);
-                    }
-                }
-            }
+    let entries = std::fs::read_dir("/proc/self/fd")?;
+    let mut fds = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res?;
+        let name = entry.file_name();
+        let name_str = name.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-UTF-8 entry in /proc/self/fd",
+            )
+        })?;
+        let fd = name_str.parse::<i32>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-numeric entry '{}' in /proc/self/fd", name_str),
+            )
+        })?;
+        if fd >= first {
+            fds.push(fd);
         }
-        for fd in fds {
-            close_raw(fd);
-        }
-        return;
     }
-
-    let mut rl = RLimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let limit = if unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur > 0 {
-        (rl.rlim_cur as i32).clamp(256, 65536)
-    } else {
-        4096
-    };
-    for fd in first..limit {
+    for fd in fds {
         close_raw(fd);
     }
+    Ok(())
 }
 
 pub fn unshare_namespaces(flags: i32) -> io::Result<()> {
