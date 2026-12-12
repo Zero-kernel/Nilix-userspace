@@ -379,7 +379,7 @@ fn start_service(svc: &mut ManagedService) -> Result<String, String> {
                         "[nilix-init] oneshot '{}' failed (exit={})",
                         svc.unit.name, code
                     );
-                    Ok(format!("{} failed (exit {})", svc.unit.name, code))
+                    Err(format!("{} failed (exit {})", svc.unit.name, code))
                 }
             }
             Err(e) => {
@@ -818,4 +818,26 @@ fn main() {
     }
 
     std::process::exit(final_exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_failed_oneshot_returns_err() {
+        let log_dir = env::temp_dir().join(format!("nilix-init-test-{}", sys::pid()));
+        let _ = fs::create_dir_all(&log_dir);
+        let unit = ServiceUnit::parse(
+            "name = bad\ntype = oneshot\nexec = /bin/sh -c 'exit 7'",
+            "bad",
+        )
+        .unwrap();
+        let mut svc = ManagedService::new(unit, &log_dir);
+        let res = start_service(&mut svc);
+        assert!(res.is_err(), "failing oneshot must return Err to nilixctl");
+        assert_eq!(svc.state, ServiceState::Failed);
+        assert_eq!(svc.last_exit, Some(7));
+        let _ = fs::remove_dir_all(&log_dir);
+    }
 }

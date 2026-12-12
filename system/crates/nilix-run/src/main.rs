@@ -10,7 +10,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 
 use nilix_ipc::json::{parse_json, JsonValue};
@@ -170,6 +171,48 @@ impl OciSpec {
                     );
                 }
             }
+            if let Some(masked) = linux.get("maskedPaths").and_then(JsonValue::as_array) {
+                if !masked.is_empty() {
+                    return Err(
+                        "unsupported linux.maskedPaths: nilix-run cannot yet mask paths"
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(ro_paths) = linux.get("readonlyPaths").and_then(JsonValue::as_array) {
+                if !ro_paths.is_empty() {
+                    return Err(
+                        "unsupported linux.readonlyPaths: nilix-run cannot yet enforce readonly paths"
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(devices) = linux.get("devices").and_then(JsonValue::as_array) {
+                if !devices.is_empty() {
+                    return Err(
+                        "unsupported linux.devices: nilix-run cannot yet provision device nodes"
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(sysctl) = linux.get("sysctl").and_then(JsonValue::as_object) {
+                if !sysctl.is_empty() {
+                    return Err(
+                        "unsupported linux.sysctl: nilix-run cannot yet apply sysctl overrides"
+                            .to_string(),
+                    );
+                }
+            }
+            for map_key in ["uidMappings", "gidMappings"] {
+                if let Some(arr) = linux.get(map_key).and_then(JsonValue::as_array) {
+                    if !arr.is_empty() {
+                        return Err(format!(
+                            "unsupported linux.{}: user namespace ID mappings are not yet implemented",
+                            map_key
+                        ));
+                    }
+                }
+            }
             if let Some(ns_arr) = linux.get("namespaces").and_then(JsonValue::as_array) {
                 for ns in ns_arr {
                     let Some(ty) = ns.get("type").and_then(JsonValue::as_str) else {
@@ -237,6 +280,7 @@ struct ContainerState {
     id: String,
     status: String,
     pid: i32,
+    launcher_pid: i32,
     bundle: String,
     hostname: String,
 }
@@ -251,6 +295,10 @@ impl ContainerState {
         map.insert("id".into(), JsonValue::String(self.id.clone()));
         map.insert("status".into(), JsonValue::String(self.status.clone()));
         map.insert("pid".into(), JsonValue::Number(self.pid as f64));
+        map.insert(
+            "launcherPid".into(),
+            JsonValue::Number(self.launcher_pid as f64),
+        );
         map.insert("bundle".into(), JsonValue::String(self.bundle.clone()));
         map.insert("hostname".into(), JsonValue::String(self.hostname.clone()));
         JsonValue::Object(map).to_json_string()
@@ -270,14 +318,41 @@ fn validate_container_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomically publish `state.json` via a sibling temp file + `rename(2)` so
+/// concurrent readers never observe an empty or partially written state file.
 fn write_state(state_dir: &Path, state: &ContainerState) -> Result<(), String> {
-    fs::create_dir_all(state_dir).map_err(|e| format!("mkdir {}: {}", state_dir.display(), e))?;
-    let path = state_dir.join("state.json");
-    fs::write(&path, format!("{}\n", state.to_json()))
-        .map_err(|e| format!("write {}: {}", path.display(), e))
+    let tmp = state_dir.join(format!(".state.json.tmp.{}", sys::pid()));
+    let dst = state_dir.join("state.json");
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| format!("open {}: {}", tmp.display(), e))?;
+        f.write_all(format!("{}\n", state.to_json()).as_bytes())
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        f.flush()
+            .map_err(|e| format!("flush {}: {}", tmp.display(), e))?;
+    }
+    fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {}", tmp.display(), dst.display(), e)
+    })
 }
 
-fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<(), String> {
+fn read_proc_cgroup_path(pid: i32) -> Result<String, String> {
+    let path = format!("/proc/{}/cgroup", pid);
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read {}: {}", path, e))?;
+    let first = raw
+        .lines()
+        .next()
+        .ok_or_else(|| format!("{} is empty", path))?
+        .trim();
+    Ok(first.strip_prefix("0::").unwrap_or(first).to_string())
+}
+
+fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<String, String> {
     let rel = cgroups_path.trim_start_matches('/');
     if rel.is_empty()
         || rel
@@ -300,7 +375,16 @@ fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<(), String> {
         .map_err(|e| format!("write pid {} to {}: {}", pid, procs_path.display(), e))?;
     f.flush()
         .map_err(|e| format!("flush {}: {}", procs_path.display(), e))?;
-    Ok(())
+
+    let observed = read_proc_cgroup_path(pid)?;
+    let expected = format!("/{}", rel);
+    if observed != expected {
+        return Err(format!(
+            "cgroup verification mismatch for pid {}: expected '{}', observed '{}'",
+            pid, expected, observed
+        ));
+    }
+    Ok(observed)
 }
 
 fn reserve_state_dir(state_root: &Path, id: &str) -> Result<PathBuf, String> {
@@ -318,23 +402,84 @@ fn reserve_state_dir(state_root: &Path, id: &str) -> Result<PathBuf, String> {
 
 fn check_deletable_state(state_dir: &Path, id: &str) -> Result<(), String> {
     let st_path = state_dir.join("state.json");
-    let Ok(raw) = fs::read_to_string(&st_path) else {
-        return Ok(());
-    };
-    let Ok(v) = parse_json(&raw) else {
-        return Ok(());
-    };
+    let raw = fs::read_to_string(&st_path).map_err(|_| {
+        format!(
+            "container '{}' state is initializing or unreadable; refusing delete",
+            id
+        )
+    })?;
+    let v = parse_json(&raw).map_err(|_| {
+        format!(
+            "container '{}' state.json is malformed or incomplete; refusing delete",
+            id
+        )
+    })?;
     let status = v.get("status").and_then(JsonValue::as_str).unwrap_or("");
     let pid = v.get("pid").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
-    if matches!(status, "creating" | "running")
-        && (status == "creating" || (pid > 0 && sys::send_signal(pid, 0).is_ok()))
-    {
-        return Err(format!(
-            "container '{}' is still active (status={}, pid={})",
-            id, status, pid
-        ));
+    let launcher_pid = v
+        .get("launcherPid")
+        .and_then(JsonValue::as_i64)
+        .unwrap_or(0) as i32;
+
+    let child_alive = pid > 0 && sys::send_signal(pid, 0).is_ok();
+    let launcher_alive = launcher_pid > 0 && sys::send_signal(launcher_pid, 0).is_ok();
+
+    match status {
+        "stopped" => {
+            if child_alive {
+                return Err(format!(
+                    "container '{}' child pid {} is still alive",
+                    id, pid
+                ));
+            }
+            Ok(())
+        }
+        "creating" => {
+            if launcher_alive || launcher_pid <= 0 {
+                return Err(format!(
+                    "container '{}' is still creating (launcher_pid={})",
+                    id, launcher_pid
+                ));
+            }
+            Ok(())
+        }
+        "running" => {
+            if child_alive || launcher_alive {
+                return Err(format!(
+                    "container '{}' is still active (status={}, pid={}, launcher_pid={})",
+                    id, status, pid, launcher_pid
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "container '{}' has unknown status '{}'; refusing delete",
+            id, other
+        )),
     }
-    Ok(())
+}
+
+fn mount_container_proc_if_real_dir() -> Result<(), String> {
+    let proc_path = Path::new("/proc");
+    let meta = match fs::symlink_metadata(proc_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("lstat /proc: {}", e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err("refusing to mount procfs on symlinked /proc".to_string());
+    }
+    if !meta.is_dir() {
+        return Err("refusing to mount procfs on non-directory /proc".to_string());
+    }
+    sys::mount_fs(
+        "proc",
+        proc_path,
+        "proc",
+        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        None,
+    )
+    .map_err(|e| format!("mount proc on /proc: {}", e))
 }
 
 fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 {
@@ -367,6 +512,22 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
             return 1;
         }
     };
+
+    let hostname = spec.hostname.clone().unwrap_or_else(|| id.to_string());
+    let mut state = ContainerState {
+        oci_version: spec.oci_version.clone(),
+        id: id.to_string(),
+        status: "creating".to_string(),
+        pid: 0,
+        launcher_pid: sys::pid(),
+        bundle: bundle_abs.display().to_string(),
+        hostname: hostname.clone(),
+    };
+    if let Err(e) = write_state(&state_dir, &state) {
+        eprintln!("nilix-run: {}", e);
+        let _ = fs::remove_dir_all(&state_dir);
+        return 1;
+    }
 
     // Determine effective rootfs: if `<bundle>/lower` exists, mount overlayfs
     // onto `<state_dir>/merged` with dedicated upper/work directories so writes
@@ -415,53 +576,44 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         return 1;
     }
 
-    // Mount /proc inside the container rootfs when a /proc mountpoint exists.
-    let container_proc = effective_rootfs.join("proc");
-    let proc_mounted = if container_proc.is_dir() {
-        sys::mount_fs(
-            "proc",
-            &container_proc,
-            "proc",
-            MS_NOSUID | MS_NODEV | MS_NOEXEC,
-            None,
-        )
-        .is_ok()
-    } else {
-        false
+    // Create a synchronization pipe so the launcher places the child into its
+    // configured cgroup BEFORE the child calls `unshare(CLONE_NEWCGROUP)`. That
+    // way the child's new cgroup namespace is rooted at the container's cgroup
+    // (`0::/` inside the container) while the launcher verifies named membership.
+    let (sync_r, sync_w) = match sys::create_pipe() {
+        Ok(fds) => fds,
+        Err(e) => {
+            eprintln!("nilix-run: pipe failed: {}", e);
+            if let Some(ref m) = overlay_merged {
+                let _ = sys::umount_fs(m, MNT_DETACH);
+            }
+            let _ = fs::remove_dir_all(&state_dir);
+            return 1;
+        }
     };
 
-    let hostname = spec.hostname.clone().unwrap_or_else(|| id.to_string());
-
-    let mut state = ContainerState {
-        oci_version: spec.oci_version.clone(),
-        id: id.to_string(),
-        status: "creating".to_string(),
-        pid: 0,
-        bundle: bundle_abs.display().to_string(),
-        hostname: hostname.clone(),
-    };
-    let _ = write_state(&state_dir, &state);
-
-    let ns_flags = spec.unshare_flags();
+    // Always isolate mount namespace when setting up container /proc so mounts
+    // inside the chroot cannot escape to the launcher's mount namespace.
+    let ns_flags = spec.unshare_flags() | CLONE_NEWNS;
     let fork_res = unsafe { sys::fork_process() };
     let child_pid = match fork_res {
         Ok(0) => {
-            // Child container process.
-            if ns_flags != 0 {
-                if let Err(e) = sys::unshare_namespaces(ns_flags) {
-                    eprintln!("nilix-run: unshare({:#x}) failed: {}", ns_flags, e);
-                    sys::exit_now(125);
-                }
+            sys::close_raw(sync_w);
+            let mut token = [0u8; 1];
+            let mut sync_file = unsafe { fs::File::from_raw_fd(sync_r) };
+            let read_ok = sync_file.read_exact(&mut token).is_ok() && token[0] == 1;
+            drop(sync_file);
+            if !read_ok {
+                sys::exit_now(125);
+            }
+
+            if let Err(e) = sys::unshare_namespaces(ns_flags) {
+                eprintln!("nilix-run: unshare({:#x}) failed: {}", ns_flags, e);
+                sys::exit_now(125);
             }
             if (ns_flags & CLONE_NEWUTS) != 0 {
                 if let Err(e) = sys::set_hostname(&hostname) {
                     eprintln!("nilix-run: sethostname({}) failed: {}", hostname, e);
-                    sys::exit_now(125);
-                }
-            }
-            if let Some(ref cg) = spec.cgroups_path {
-                if let Err(e) = setup_cgroup(cg, sys::pid()) {
-                    eprintln!("nilix-run: cgroup placement failed: {}", e);
                     sys::exit_now(125);
                 }
             }
@@ -473,6 +625,11 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
                 );
                 sys::exit_now(125);
             }
+            // Mount procfs strictly inside the chrooted container root & isolated mount namespace.
+            if let Err(e) = mount_container_proc_if_real_dir() {
+                eprintln!("nilix-run: {}", e);
+                sys::exit_now(125);
+            }
             if let Err(e) = env::set_current_dir(&spec.cwd) {
                 eprintln!("nilix-run: chdir({}) failed: {}", spec.cwd, e);
                 sys::exit_now(125);
@@ -482,12 +639,14 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
             eprintln!("nilix-run: execve({}) failed: {}", prog.display(), err);
             sys::exit_now(127);
         }
-        Ok(pid) => pid,
+        Ok(pid) => {
+            sys::close_raw(sync_r);
+            pid
+        }
         Err(e) => {
+            sys::close_raw(sync_r);
+            sys::close_raw(sync_w);
             eprintln!("nilix-run: fork failed: {}", e);
-            if proc_mounted {
-                let _ = sys::umount_fs(&container_proc, MNT_DETACH);
-            }
             if let Some(ref m) = overlay_merged {
                 let _ = sys::umount_fs(m, MNT_DETACH);
             }
@@ -496,9 +655,36 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         }
     };
 
+    // Place child into its configured cgroup in the launcher's namespace and
+    // verify membership before signaling the child to unshare and exec.
+    if let Some(ref cg) = spec.cgroups_path {
+        match setup_cgroup(cg, child_pid) {
+            Ok(host_cg) => {
+                println!("[nilix-run] cgroup_host_view={} pid={}", host_cg, child_pid);
+            }
+            Err(e) => {
+                eprintln!("nilix-run: cgroup placement failed: {}", e);
+                sys::close_raw(sync_w);
+                let _ = sys::send_signal(child_pid, SIGKILL);
+                let _ = sys::waitpid_blocking(child_pid);
+                if let Some(ref m) = overlay_merged {
+                    let _ = sys::umount_fs(m, MNT_DETACH);
+                }
+                let _ = fs::remove_dir_all(&state_dir);
+                return 1;
+            }
+        }
+    }
+
     state.status = "running".to_string();
     state.pid = child_pid;
     let _ = write_state(&state_dir, &state);
+
+    {
+        let mut sync_file = unsafe { fs::File::from_raw_fd(sync_w) };
+        let _ = sync_file.write_all(&[1u8]);
+        let _ = sync_file.flush();
+    }
 
     let exit_code = match sys::waitpid_blocking(child_pid) {
         Ok((_, outcome)) => outcome.exit_code(),
@@ -510,11 +696,9 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
 
     state.status = "stopped".to_string();
     state.pid = 0;
+    state.launcher_pid = 0;
     let _ = write_state(&state_dir, &state);
 
-    if proc_mounted {
-        let _ = sys::umount_fs(&container_proc, MNT_DETACH);
-    }
     if let Some(ref m) = overlay_merged {
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
@@ -881,6 +1065,18 @@ mod tests {
                 "mounts",
                 r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"mounts":[{"destination":"/data","type":"tmpfs"}]}"#,
             ),
+            (
+                "maskedPaths",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"maskedPaths":["/proc/kcore"]}}"#,
+            ),
+            (
+                "readonlyPaths",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"readonlyPaths":["/proc/sys"]}}"#,
+            ),
+            (
+                "sysctl",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"sysctl":{"net.ipv4.ip_forward":"1"}}}"#,
+            ),
         ] {
             assert!(
                 OciSpec::parse(json).is_err(),
@@ -900,22 +1096,40 @@ mod tests {
             "duplicate container ID must fail"
         );
 
+        // Missing state.json right after reservation must block delete (fail closed).
+        assert!(check_deletable_state(&dir, "ctr1").is_err());
+
+        // Partial / malformed state.json must block delete.
+        fs::write(dir.join("state.json"), "{partial").unwrap();
+        assert!(check_deletable_state(&dir, "ctr1").is_err());
+
         // Active running state pointing at our own live PID must block delete.
         let active = ContainerState {
             oci_version: "1.0.2".into(),
             id: "ctr1".into(),
             status: "running".into(),
             pid: sys::pid(),
+            launcher_pid: sys::pid(),
             bundle: "/tmp".into(),
             hostname: "ctr1".into(),
         };
         write_state(&dir, &active).unwrap();
         assert!(check_deletable_state(&dir, "ctr1").is_err());
 
+        // Creating state with live launcher must block delete.
+        let creating = ContainerState {
+            status: "creating".into(),
+            pid: 0,
+            ..active.clone()
+        };
+        write_state(&dir, &creating).unwrap();
+        assert!(check_deletable_state(&dir, "ctr1").is_err());
+
         // Stopped state allows delete.
         let stopped = ContainerState {
             status: "stopped".into(),
             pid: 0,
+            launcher_pid: 0,
             ..active
         };
         write_state(&dir, &stopped).unwrap();

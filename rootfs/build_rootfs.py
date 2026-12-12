@@ -26,6 +26,10 @@ USERSPACE_ROOT = Path(__file__).resolve().parents[1]
 ROOTFS_DIR = USERSPACE_ROOT / "rootfs"
 SYSTEM_DIR = USERSPACE_ROOT / "system"
 
+DEFAULT_BUILD_EPOCH = 1700000000
+DEFAULT_FS_UUID = "4e696c69-7852-4f6f-b466-733030303031"
+DEFAULT_HASH_SEED = "4e696c69-7848-4153-b830-303030303031"
+
 OCI_DEMO_CONFIG = {
     "ociVersion": "1.0.2",
     "hostname": "nilix-oci-demo",
@@ -40,6 +44,7 @@ OCI_DEMO_CONFIG = {
     "root": {"path": "rootfs", "readonly": False},
     "linux": {
         "namespaces": [
+            {"type": "mount"},
             {"type": "uts"},
             {"type": "ipc"},
             {"type": "cgroup"},
@@ -75,6 +80,7 @@ def compile_dyn_c_probe(out_bin: Path) -> None:
             "-O2",
             "-fPIE",
             "-pie",
+            "-frandom-seed=nilix-musl-dyn-hello",
             "-Wall",
             "-Wextra",
             "-Werror",
@@ -119,6 +125,9 @@ def build_ext3_rootfs(
     ensure_system_dist(dist_dir)
     musl_loader = find_musl_loader()
 
+    build_epoch = int(os.environ.get("SOURCE_DATE_EPOCH", str(DEFAULT_BUILD_EPOCH)))
+    fs_env = {**os.environ, "E2FSPROGS_FAKE_TIME": str(build_epoch), "TZ": "UTC"}
+
     out_img.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nilix-rootfs-", dir=out_img.parent) as td:
         td_path = Path(td)
@@ -148,13 +157,22 @@ def build_ext3_rootfs(
                 "size=4",
                 "-L",
                 "nilix-rootfs",
+                "-U",
+                DEFAULT_FS_UUID,
+                "-E",
+                f"hash_seed={DEFAULT_HASH_SEED}",
                 str(tmp_img),
             ],
             check=True,
+            env=fs_env,
         )
 
         dirs_created: set[str] = set()
         cmds: list[str] = []
+
+        def stamp_inode(path_str: str) -> None:
+            for field in ("atime", "ctime", "mtime", "crtime"):
+                cmds.append(f"set_inode_field {path_str} {field} @{build_epoch}")
 
         def ensure_dir(path_str: str) -> None:
             cur = ""
@@ -164,16 +182,19 @@ def build_ext3_rootfs(
                 cur += "/" + part
                 if cur not in dirs_created:
                     cmds.append(f"mkdir {cur}")
+                    stamp_inode(cur)
                     dirs_created.add(cur)
 
         def write_file(src: Path, dst: str, mode: str) -> None:
             ensure_dir(str(Path(dst).parent))
             cmds.append(f"write {src} {dst}")
             cmds.append(f"set_inode_field {dst} mode {mode}")
+            stamp_inode(dst)
 
         def add_symlink(link_path: str, target: str) -> None:
             ensure_dir(str(Path(link_path).parent))
             cmds.append(f"symlink {link_path} {target}")
+            stamp_inode(link_path)
 
         # 1. Standard Linux FHS directory skeleton
         for d in (
@@ -272,6 +293,11 @@ def build_ext3_rootfs(
         if boot_script is not None:
             write_file(boot_script, "/etc/nilix/boot-script.sh", "0100755")
 
+        # Normalize root directory timestamps after all entries are populated.
+        stamp_inode("/")
+        for d in sorted(dirs_created):
+            stamp_inode(d)
+
         cmd_file = td_path / "debugfs.cmds"
         cmd_file.write_text("\n".join(cmds) + "\n", encoding="utf-8")
         res = subprocess.run(
@@ -279,6 +305,7 @@ def build_ext3_rootfs(
             capture_output=True,
             text=True,
             check=True,
+            env=fs_env,
         )
         if "File not found" in res.stderr or "EXT2FS" in res.stderr:
             raise RuntimeError(f"debugfs reported errors:\n{res.stderr}")

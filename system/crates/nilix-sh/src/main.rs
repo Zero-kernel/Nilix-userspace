@@ -249,6 +249,7 @@ impl Shell {
         for (idx, raw_cmd) in pipeline.cmds.iter().enumerate() {
             let expanded = self.expand_cmd(raw_cmd);
             if expanded.argv.is_empty() {
+                drop(prev_stdout.take());
                 continue;
             }
             let is_last = idx + 1 == count;
@@ -256,6 +257,9 @@ impl Shell {
                 Some(p) => p,
                 None => {
                     eprintln!("nilix-sh: {}: command not found", expanded.argv[0]);
+                    // Close unused pipe read ends before waiting so upstream producers
+                    // receive SIGPIPE/EPIPE instead of blocking on a full pipe buffer.
+                    drop(prev_stdout.take());
                     for mut c in children {
                         let _ = c.wait();
                     }
@@ -289,6 +293,8 @@ impl Shell {
 
             if let Err(e) = apply_redirs_to_command(&mut cmd, &expanded.redirs) {
                 eprintln!("nilix-sh: redirection error: {}", e);
+                drop(cmd);
+                drop(prev_stdout.take());
                 for mut c in children {
                     let _ = c.wait();
                 }
@@ -304,6 +310,8 @@ impl Shell {
                 }
                 Err(e) => {
                     eprintln!("nilix-sh: {}: {}", expanded.argv[0], e);
+                    drop(cmd);
+                    drop(prev_stdout.take());
                     for mut c in children {
                         let _ = c.wait();
                     }
@@ -1064,5 +1072,15 @@ mod tests {
         let rc3 = run_script(&mut sh3, "set -e\nfalse && true\ntrue\n");
         assert_eq!(rc3, 0);
         assert!(sh3.should_exit.is_none());
+    }
+
+    #[test]
+    fn test_pipeline_missing_downstream_does_not_deadlock_large_producer() {
+        // Producer emits > 128 KiB (exceeding standard 64 KiB Linux pipe capacity) into a
+        // nonexistent downstream command; dropping the unused read end avoids hanging.
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+        let rc =
+            sh.run_line("dd if=/dev/zero bs=1024 count=256 2>/dev/null | __nilix_no_such_cmd__");
+        assert_eq!(rc, 127);
     }
 }
