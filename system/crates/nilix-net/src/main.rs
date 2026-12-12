@@ -144,17 +144,19 @@ fn cmd_up(config_path: &Path) -> i32 {
         }
     };
 
-    if let Err(e) = sys::configure_ipv4_interface(
+    let lo_ok = if let Err(e) = sys::configure_ipv4_interface(
         "lo",
         Ipv4Addr::new(127, 0, 0, 1),
         Ipv4Addr::new(255, 0, 0, 0),
     ) {
         eprintln!("nilix-net: warn: configuring lo failed: {}", e);
+        false
     } else {
         println!("[nilix-net] lo UP 127.0.0.1/8");
-    }
+        true
+    };
 
-    match sys::configure_ipv4_interface(&cfg.interface, cfg.address, cfg.netmask) {
+    let primary_ok = match sys::configure_ipv4_interface(&cfg.interface, cfg.address, cfg.netmask) {
         Ok(()) => {
             println!(
                 "[nilix-net] {} UP {} netmask {}",
@@ -171,13 +173,23 @@ fn cmd_up(config_path: &Path) -> i32 {
                     }
                 }
             }
+            true
         }
         Err(e) => {
             eprintln!(
                 "nilix-net: warn: configuring {} failed: {} (continuing with lo)",
                 cfg.interface, e
             );
+            false
         }
+    };
+
+    if !lo_ok && !primary_ok {
+        eprintln!(
+            "nilix-net: error: failed to configure both loopback and primary interface '{}'",
+            cfg.interface
+        );
+        return 1;
     }
 
     write_resolv_and_hosts(&cfg);

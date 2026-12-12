@@ -15,12 +15,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 use nilix_ipc::sys;
 
@@ -87,6 +87,41 @@ enum TrackedChild {
     Forked(i32),
 }
 
+fn exit_status_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128 + sig
+    } else {
+        1
+    }
+}
+
+fn read_line_from_fd0(out: &mut String) -> io::Result<usize> {
+    let dup_fd = sys::dup_cloexec(0)?;
+    let mut f = unsafe { File::from_raw_fd(dup_fd) };
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 1];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                bytes.push(buf[0]);
+                if buf[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let count = bytes.len();
+    let text =
+        String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    out.push_str(&text);
+    Ok(count)
+}
+
 impl TrackedChild {
     fn id(&self) -> u32 {
         match self {
@@ -99,7 +134,7 @@ impl TrackedChild {
     fn try_wait_code(&mut self) -> io::Result<Option<i32>> {
         match self {
             #[cfg(test)]
-            TrackedChild::Std(c) => Ok(c.try_wait()?.map(|s| s.code().unwrap_or(1))),
+            TrackedChild::Std(c) => Ok(c.try_wait()?.map(exit_status_code)),
             TrackedChild::Forked(pid) => Ok(sys::waitpid_nohang(*pid)?.map(|(_, o)| o.exit_code())),
         }
     }
@@ -107,7 +142,7 @@ impl TrackedChild {
     fn wait_code(self) -> io::Result<i32> {
         match self {
             #[cfg(test)]
-            TrackedChild::Std(mut c) => Ok(c.wait()?.code().unwrap_or(1)),
+            TrackedChild::Std(mut c) => Ok(exit_status_code(c.wait()?)),
             TrackedChild::Forked(pid) => Ok(sys::waitpid_blocking(pid)?.1.exit_code()),
         }
     }
@@ -304,6 +339,9 @@ impl Shell {
             Err(e) => {
                 eprintln!("nilix-sh: syntax error: {}", e);
                 self.last_status = 2;
+                if self.errexit {
+                    self.should_exit = Some(2);
+                }
                 return 2;
             }
         };
@@ -315,6 +353,9 @@ impl Shell {
             Err(e) => {
                 eprintln!("nilix-sh: parse error: {}", e);
                 self.last_status = 2;
+                if self.errexit {
+                    self.should_exit = Some(2);
+                }
                 return 2;
             }
         };
@@ -482,10 +523,23 @@ impl Shell {
                 // POSIX asynchronous list with job control disabled: connect
                 // stdin to `/dev/null` before applying any explicit redirection
                 // so unredirected background jobs never consume foreground input.
-                if let Ok(devnull) = File::open("/dev/null") {
-                    let fd = devnull.as_raw_fd();
-                    if fd != 0 {
-                        let _ = sys::dup2_raw(fd, 0);
+                match sys::open_raw(Path::new("/dev/null"), sys::O_RDONLY, 0) {
+                    Ok(fd) => {
+                        if fd != 0 {
+                            let dup_res = sys::dup2_raw(fd, 0);
+                            sys::close_raw(fd);
+                            if let Err(e) = dup_res {
+                                let _ = io::stderr().write_all(
+                                    format!("nilix-sh: dup2 /dev/null: {}\n", e).as_bytes(),
+                                );
+                                sys::exit_now(1);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = io::stderr()
+                            .write_all(format!("nilix-sh: /dev/null: {}\n", e).as_bytes());
+                        sys::exit_now(1);
                     }
                 }
                 // For a single external background command (e.g. `sleep 60 &`),
@@ -687,7 +741,7 @@ impl Shell {
         for mut child in children {
             let is_last = last_stage_pid == Some(child.id());
             let rc = match child.wait() {
-                Ok(status) => status.code().unwrap_or(1),
+                Ok(status) => exit_status_code(status),
                 Err(_) => 1,
             };
             if is_last {
@@ -922,7 +976,7 @@ impl Shell {
         drop(resolved);
 
         match child.wait() {
-            Ok(st) => st.code().unwrap_or(1),
+            Ok(st) => exit_status_code(st),
             Err(e) => {
                 eprintln!("nilix-sh: {}: {}", name, e);
                 126
@@ -1123,7 +1177,7 @@ impl Shell {
                     let mut reader = io::BufReader::new(f);
                     reader.read_line(&mut line)
                 } else {
-                    io::stdin().read_line(&mut line)
+                    read_line_from_fd0(&mut line)
                 };
                 match read_res {
                     Ok(0) => {
@@ -1161,41 +1215,43 @@ impl Shell {
             }
             "wait" => {
                 self.reap_finished_jobs();
-                if let Some(raw_arg) = args.first() {
-                    let Ok(pid_arg) = raw_arg.parse::<u32>() else {
-                        write_err(&format!("nilix-sh: wait: invalid pid '{}'\n", raw_arg));
-                        return 2;
-                    };
-                    if let Some(pos) = self.jobs.iter().position(|j| j.id == Some(pid_arg)) {
-                        let job = self.jobs.remove(pos);
-                        wait_job(job)
-                    } else if let Some(pos) =
-                        self.completed_jobs.iter().position(|(p, _)| *p == pid_arg)
-                    {
-                        self.completed_jobs
-                            .remove(pos)
-                            .map(|(_, s)| s)
-                            .unwrap_or(127)
-                    } else {
-                        write_err(&format!(
-                            "nilix-sh: wait: pid {} is not a child of this shell\n",
-                            pid_arg
-                        ));
-                        127
+                if !args.is_empty() {
+                    let mut pids = Vec::with_capacity(args.len());
+                    for raw_arg in args {
+                        let Ok(pid_arg) = raw_arg.parse::<u32>() else {
+                            write_err(&format!("nilix-sh: wait: invalid pid '{}'\n", raw_arg));
+                            return 2;
+                        };
+                        pids.push(pid_arg);
                     }
-                } else {
-                    let mut code = 0;
-                    for (_, status) in self.completed_jobs.drain(..) {
-                        code = status;
-                    }
-                    for job in self.jobs.drain(..) {
-                        let owned = job.id.is_some();
-                        let rc = wait_job(job);
-                        if owned {
-                            code = rc;
+                    let mut last_rc = 0;
+                    for pid_arg in pids {
+                        if let Some(pos) = self.jobs.iter().position(|j| j.id == Some(pid_arg)) {
+                            let job = self.jobs.remove(pos);
+                            last_rc = wait_job(job);
+                        } else if let Some(pos) =
+                            self.completed_jobs.iter().position(|(p, _)| *p == pid_arg)
+                        {
+                            last_rc = self
+                                .completed_jobs
+                                .remove(pos)
+                                .map(|(_, s)| s)
+                                .unwrap_or(127);
+                        } else {
+                            write_err(&format!(
+                                "nilix-sh: wait: pid {} is not a child of this shell\n",
+                                pid_arg
+                            ));
+                            last_rc = 127;
                         }
                     }
-                    code
+                    last_rc
+                } else {
+                    self.completed_jobs.clear();
+                    for job in self.jobs.drain(..) {
+                        let _ = wait_job(job);
+                    }
+                    0
                 }
             }
             "exit" => {
@@ -1405,7 +1461,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         if b == b'#' {
-            break;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
         }
         // Two-char / multi-char operators
         if input[i..].starts_with("2>&1") {
@@ -1523,6 +1582,7 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
     let mut entries = Vec::new();
     let mut idx = 0;
     let mut next_op = ListOp::Always;
+    let mut expect_cmd_after: Option<&'static str> = None;
 
     while idx < tokens.len() {
         let mut cmds = Vec::new();
@@ -1535,6 +1595,7 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
         while idx < tokens.len() {
             match &tokens[idx] {
                 Token::Word(w) => {
+                    expect_cmd_after = None;
                     if cur.argv.is_empty() {
                         if let Some((k, v)) = is_valid_assignment(w) {
                             cur.assignments.push((k, v));
@@ -1550,6 +1611,7 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
                 | Token::RedirAppend
                 | Token::RedirErr
                 | Token::RedirErrAppend => {
+                    expect_cmd_after = None;
                     let op = tokens[idx].clone();
                     idx += 1;
                     let Some(Token::Word(target)) = tokens.get(idx) else {
@@ -1567,6 +1629,7 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
                     idx += 1;
                 }
                 Token::RedirErrToOut => {
+                    expect_cmd_after = None;
                     cur.redirs.push(Redir::StderrToStdout);
                     idx += 1;
                 }
@@ -1580,26 +1643,32 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
                         argv: Vec::new(),
                         redirs: Vec::new(),
                     };
+                    expect_cmd_after = Some("|");
                     idx += 1;
                 }
                 Token::AndIf | Token::OrIf => {
-                    let op_after = match tokens[idx] {
-                        Token::AndIf => ListOp::And,
-                        Token::OrIf => ListOp::Or,
+                    let (op_after, op_str) = match tokens[idx] {
+                        Token::AndIf => (ListOp::And, "&&"),
+                        Token::OrIf => (ListOp::Or, "||"),
                         _ => unreachable!(),
                     };
+                    if let Some(prev) = expect_cmd_after {
+                        return Err(format!("unexpected '{}' after '{}'", op_str, prev));
+                    }
                     idx += 1;
                     if !cur.argv.is_empty() || !cur.assignments.is_empty() || !cur.redirs.is_empty()
                     {
                         cmds.push(cur);
                     }
-                    if !cmds.is_empty() {
-                        entries.push(ListEntry {
-                            op: next_op,
-                            pipeline: Pipeline { cmds },
-                        });
+                    if cmds.is_empty() {
+                        return Err(format!("unexpected '{}'", op_str));
                     }
+                    entries.push(ListEntry {
+                        op: next_op,
+                        pipeline: Pipeline { cmds },
+                    });
                     next_op = op_after;
+                    expect_cmd_after = Some(op_str);
                     cmds = Vec::new();
                     cur = SimpleCmd {
                         assignments: Vec::new(),
@@ -1609,7 +1678,14 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
                     break;
                 }
                 Token::Semi | Token::Amp => {
-                    let background = tokens[idx] == Token::Amp;
+                    let (background, op_str) = if tokens[idx] == Token::Amp {
+                        (true, "&")
+                    } else {
+                        (false, ";")
+                    };
+                    if let Some(prev) = expect_cmd_after {
+                        return Err(format!("unexpected '{}' after '{}'", op_str, prev));
+                    }
                     idx += 1;
                     if !cur.argv.is_empty() || !cur.assignments.is_empty() || !cur.redirs.is_empty()
                     {
@@ -1628,6 +1704,7 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
                         });
                     }
                     next_op = ListOp::Always;
+                    expect_cmd_after = None;
                     cmds = Vec::new();
                     cur = SimpleCmd {
                         assignments: Vec::new(),
@@ -1649,6 +1726,9 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
             next_op = ListOp::Always;
         }
     }
+    if let Some(op) = expect_cmd_after {
+        return Err(format!("incomplete command after '{}'", op));
+    }
     if !entries.is_empty() {
         lists.push(AndOrList {
             entries,
@@ -1658,9 +1738,34 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
     Ok(lists)
 }
 
+fn needs_continuation(pending: &str) -> bool {
+    match tokenize(pending) {
+        Ok(tokens) => matches!(
+            tokens.last(),
+            Some(Token::Pipe | Token::AndIf | Token::OrIf)
+        ),
+        Err(_) => false,
+    }
+}
+
 fn run_script(shell: &mut Shell, content: &str) -> i32 {
+    let mut pending = String::new();
     for line in content.lines() {
-        shell.run_line(line);
+        if !pending.is_empty() {
+            pending.push('\n');
+        }
+        pending.push_str(line);
+        if needs_continuation(&pending) {
+            continue;
+        }
+        shell.run_line(&pending);
+        pending.clear();
+        if let Some(code) = shell.should_exit {
+            return code;
+        }
+    }
+    if !pending.is_empty() {
+        shell.run_line(&pending);
         if let Some(code) = shell.should_exit {
             return code;
         }
@@ -1708,29 +1813,47 @@ fn main() {
 
     // Interactive / stdin REPL. Only print prompts when `-i` is requested or
     // stdin & stderr are terminals, and write prompts to stderr so piped
-    // scripts never see prompt text mixed into stdout.
+    // scripts never see prompt text mixed into stdout. Read directly from fd 0
+    // one line at a time (without Rust's global `io::stdin()` BufReader) so
+    // forked background children never inherit buffered script lines.
     let interactive = is_interactive_session(&args, sys::is_tty(0), sys::is_tty(2));
     let mut sh = Shell::new(args);
+    let mut pending = String::new();
     loop {
         if interactive {
-            let prompt = sh
-                .vars
-                .get("PS1")
-                .cloned()
-                .unwrap_or_else(|| "nilix# ".to_string());
+            let prompt = if pending.is_empty() {
+                sh.vars
+                    .get("PS1")
+                    .cloned()
+                    .unwrap_or_else(|| "nilix# ".to_string())
+            } else {
+                sh.vars
+                    .get("PS2")
+                    .cloned()
+                    .unwrap_or_else(|| "> ".to_string())
+            };
             let _ = io::stderr().write_all(prompt.as_bytes());
             let _ = io::stderr().flush();
         }
 
         let mut line = String::new();
-        let read_res = {
-            let stdin = io::stdin();
-            stdin.read_line(&mut line)
-        };
-        match read_res {
-            Ok(0) => break,
+        match read_line_from_fd0(&mut line) {
+            Ok(0) => {
+                if !pending.is_empty() {
+                    sh.run_line(&pending);
+                    if let Some(code) = sh.should_exit {
+                        std::process::exit(code);
+                    }
+                }
+                break;
+            }
             Ok(_) => {
-                sh.run_line(&line);
+                pending.push_str(&line);
+                if needs_continuation(&pending) {
+                    continue;
+                }
+                sh.run_line(&pending);
+                pending.clear();
                 if let Some(code) = sh.should_exit {
                     std::process::exit(code);
                 }
@@ -2371,6 +2494,149 @@ mod tests {
         let _ = sys::send_signal(sleep_pid as i32, sys::SIGTERM);
         let killed_rc = sh.run_line(&format!("wait {}", sleep_pid));
         assert_eq!(killed_rc, 128 + sys::SIGTERM);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_multiline_conditionals_multi_wait_and_signal_exit_status() {
+        let dir = env::temp_dir().join(format!("nilix-sh-r14-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Multiline `false &&\n echo ...` keeps the right-hand command guarded,
+        // including across intermediate `#` comments, and trailing `&&` at EOF fails with 2.
+        let guarded_out = dir.join("guarded.out");
+        let or_out = dir.join("or.out");
+        let pipe_out = dir.join("pipe.out");
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+        let script = format!(
+            "false &&\n\
+             # comment between operator and command\n\
+             echo should-not-run > {guarded}\n\
+             false ||\n\
+             echo ran-or > {or_out}\n\
+             /bin/echo piped-multiline |\n\
+             /bin/cat > {pipe_out}\n",
+            guarded = guarded_out.display(),
+            or_out = or_out.display(),
+            pipe_out = pipe_out.display(),
+        );
+        assert_eq!(run_script(&mut sh, &script), 0);
+        assert!(
+            !guarded_out.exists(),
+            "right-hand side of multiline `false &&` must not execute"
+        );
+        assert_eq!(fs::read_to_string(&or_out).unwrap(), "ran-or\n");
+        assert_eq!(fs::read_to_string(&pipe_out).unwrap(), "piped-multiline\n");
+
+        let mut sh_eof = Shell::new(vec!["nilix-sh".into()]);
+        let eof_marker = dir.join("eof_should_not_run");
+        assert_eq!(
+            run_script(
+                &mut sh_eof,
+                &format!("echo ran > {} &&\n", eof_marker.display())
+            ),
+            2
+        );
+        assert!(
+            !eof_marker.exists(),
+            "incomplete trailing `&&` at EOF must fail parse before executing left-hand side"
+        );
+
+        // 2. `wait` with multiple PIDs waits for every PID and returns the last operand's status;
+        // bare `wait` waits for all jobs and returns 0.
+        let mut sh_wait = Shell::new(vec!["nilix-sh".into()]);
+        assert_eq!(sh_wait.run_line("/bin/sh -c 'exit 11' &"), 0);
+        let fast_pid = sh_wait.last_bg_pid.unwrap();
+        let slow_done = dir.join("slow.done");
+        assert_eq!(
+            sh_wait.run_line(&format!(
+                "/bin/sh -c 'sleep 0.2; echo done > {}; exit 23' &",
+                slow_done.display()
+            )),
+            0
+        );
+        let slow_pid = sh_wait.last_bg_pid.unwrap();
+        assert_eq!(
+            sh_wait.run_line(&format!("wait {} {}", fast_pid, slow_pid)),
+            23
+        );
+        assert!(
+            slow_done.exists(),
+            "wait with multiple PIDs must wait for the second (slower) PID"
+        );
+        assert!(sh_wait.jobs.is_empty());
+
+        assert_eq!(sh_wait.run_line("/bin/sh -c 'exit 7' &"), 0);
+        assert_eq!(sh_wait.run_line("wait"), 0);
+
+        // 3. Foreground command and pipeline killed by SIGTERM report `128 + SIGTERM` (143).
+        let mut sh_sig = Shell::new(vec!["nilix-sh".into()]);
+        let rc_fg = sh_sig.run_line("/bin/sh -c 'kill -TERM $$'");
+        assert_eq!(rc_fg, 128 + sys::SIGTERM);
+        let rc_pipe = sh_sig.run_line("/bin/echo hi | /bin/sh -c 'kill -TERM $$'");
+        assert_eq!(rc_pipe, 128 + sys::SIGTERM);
+
+        // 4. Piped multi-line stdin with `read VAL &` must NOT feed subsequent script
+        // lines into the background builtin; background `read` must see EOF from `/dev/null`
+        // while the foreground REPL reads and executes the following line.
+        let bg_leaked = dir.join("bg_leaked.out");
+        let fg_next = dir.join("fg_next.out");
+        let (r_fd, w_fd) = sys::create_pipe().unwrap();
+        let piped_script = format!(
+            "read VAL && echo \"$VAL\" > {} &\necho NEXT-LINE-OK > {}\n",
+            bg_leaked.display(),
+            fg_next.display()
+        );
+        {
+            let mut w_file = unsafe { File::from_raw_fd(w_fd) };
+            w_file.write_all(piped_script.as_bytes()).unwrap();
+        }
+        match unsafe { sys::fork_process() }.unwrap() {
+            0 => {
+                if sys::dup2_raw(r_fd, 0).is_err() {
+                    sys::exit_now(99);
+                }
+                if r_fd != 0 {
+                    sys::close_raw(r_fd);
+                }
+                let mut child_sh = Shell::new(vec!["nilix-sh".into()]);
+                let mut pending = String::new();
+                loop {
+                    let mut line = String::new();
+                    match read_line_from_fd0(&mut line) {
+                        Ok(0) => {
+                            if !pending.is_empty() {
+                                child_sh.run_line(&pending);
+                            }
+                            break;
+                        }
+                        Ok(_) => {
+                            pending.push_str(&line);
+                            if needs_continuation(&pending) {
+                                continue;
+                            }
+                            child_sh.run_line(&pending);
+                            pending.clear();
+                        }
+                        Err(_) => sys::exit_now(98),
+                    }
+                }
+                let _ = child_sh.run_line("wait");
+                sys::exit_now(0);
+            }
+            child_pid => {
+                sys::close_raw(r_fd);
+                let (_, outcome) = sys::waitpid_blocking(child_pid).unwrap();
+                assert_eq!(outcome.exit_code(), 0);
+            }
+        }
+        assert!(
+            !bg_leaked.exists(),
+            "background `read` consumed buffered stdin instead of /dev/null"
+        );
+        assert_eq!(fs::read_to_string(&fg_next).unwrap(), "NEXT-LINE-OK\n");
 
         let _ = fs::remove_dir_all(&dir);
     }

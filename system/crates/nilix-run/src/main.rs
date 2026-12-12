@@ -18,8 +18,9 @@ use std::path::{Component, Path, PathBuf};
 use nilix_ipc::json::{parse_json, JsonValue};
 use nilix_ipc::sys::{
     self, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWUTS, LOCK_EX, LOCK_UN,
-    MNT_DETACH, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_PRIVATE, MS_REC, O_CREAT, O_RDWR, SIGCONT,
-    SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP, SIGUSR1, SIGUSR2,
+    MNT_DETACH, MS_BIND, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_PRIVATE, MS_REC, O_CREAT, O_RDWR,
+    SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP, SIGUSR1,
+    SIGUSR2,
 };
 
 pub const DEFAULT_STATE_ROOT: &str = "/run/nilix/containers";
@@ -994,12 +995,24 @@ fn collect_claimed_cgroup_dirs(
     Ok(claimed)
 }
 
+/// Returns `Ok(true)` if `path` exists, `Ok(false)` ONLY when `symlink_metadata`
+/// confirms `ErrorKind::NotFound`, and `Err(e)` on permission or I/O errors so
+/// recovery never treats an unreadable ancestor as a missing directory.
+fn path_exists_checked(path: &Path) -> Result<bool, io::Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Remove confirmed cgroup directories created by `nilix-run` in deepest-first
 /// order, verifying each directory's `(dev, ino)` identity before `rmdir` so an
 /// abandoned or stale record can never remove a directory recreated by another
 /// owner (even under a different `--root`). Any directory that returns busy
 /// (e.g. a parent shared with an overlapping container) is persisted into
-/// `<state_root>/.pending_cgroups` for retry.
+/// `<state_root>/.pending_cgroups` for retry, together with any unverified
+/// legacy path-only entries from a same-boot upgrade.
 ///
 /// Caller must hold `StateLock` on `state_root`.
 fn remove_created_cgroups_with_retry_under(
@@ -1008,11 +1021,12 @@ fn remove_created_cgroups_with_retry_under(
     current_boot_id: &str,
     exclude_id: Option<&str>,
     newly_done: &[TrackedCgroupDir],
+    extra_legacy_unverified: &[String],
 ) -> Result<(), String> {
     let pending_path = state_root.join(".pending_cgroups");
     let mut candidates: Vec<TrackedCgroupDir> = Vec::new();
-    // Preserve legacy string-only paths from an earlier journal format within
-    // the same boot without blindly removing them or breaking ordinary runs.
+    // Preserve legacy string-only paths from an earlier journal/state format
+    // within the same boot without blindly removing them or breaking runs.
     let mut legacy_unverified: Vec<String> = Vec::new();
     let mut pending_existed = false;
 
@@ -1040,9 +1054,10 @@ fn remove_created_cgroups_with_retry_under(
                     if let Some(tracked) = TrackedCgroupDir::from_json_value(item) {
                         candidates.push(tracked);
                     } else if let Some(legacy_path) = item.as_str() {
-                        if Path::new(legacy_path).exists()
-                            && !legacy_unverified.iter().any(|p| p == legacy_path)
-                        {
+                        // Drop a legacy path ONLY on confirmed NotFound; keep it on Ok(true) OR Err(_).
+                        let still_relevant =
+                            !matches!(path_exists_checked(Path::new(legacy_path)), Ok(false));
+                        if still_relevant && !legacy_unverified.iter().any(|p| p == legacy_path) {
                             legacy_unverified.push(legacy_path.to_string());
                         }
                     } else {
@@ -1060,13 +1075,22 @@ fn remove_created_cgroups_with_retry_under(
         }
     }
 
+    let mut added_legacy = false;
+    for legacy_path in extra_legacy_unverified {
+        let still_relevant = !matches!(path_exists_checked(Path::new(legacy_path)), Ok(false));
+        if still_relevant && !legacy_unverified.iter().any(|p| p == legacy_path) {
+            legacy_unverified.push(legacy_path.clone());
+            added_legacy = true;
+        }
+    }
+
     for d in newly_done {
         if !candidates.contains(d) {
             candidates.push(d.clone());
         }
     }
 
-    if candidates.is_empty() {
+    if candidates.is_empty() && !added_legacy {
         if pending_existed && legacy_unverified.is_empty() {
             match fs::remove_file(&pending_path) {
                 Ok(()) => {}
@@ -1077,48 +1101,51 @@ fn remove_created_cgroups_with_retry_under(
         return Ok(());
     }
 
-    // Sort deepest-first (by component count, then length) so child groups are
-    // removed before their parent groups.
-    candidates.sort_by(|a, b| {
-        let ca = Path::new(&a.path).components().count();
-        let cb = Path::new(&b.path).components().count();
-        cb.cmp(&ca)
-            .then_with(|| b.path.len().cmp(&a.path.len()))
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.dev.cmp(&b.dev))
-            .then_with(|| a.ino.cmp(&b.ino))
-    });
-    candidates.dedup();
-
-    let claimed_by_others = collect_claimed_cgroup_dirs(state_root, current_boot_id, exclude_id)?;
-
     let mut still_busy: Vec<TrackedCgroupDir> = Vec::new();
-    for entry in candidates {
-        let path = Path::new(&entry.path);
-        if !is_safe_cgroup_subpath(cgroup_root, path) {
-            continue;
-        }
-        if claimed_by_others.contains(&entry) {
-            continue;
-        }
-        // Verify exact `(dev, ino)` identity before removing so we never delete
-        // a directory created by another owner at the same path.
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if !meta.is_dir() || meta.dev() != entry.dev || meta.ino() != entry.ino {
+    if !candidates.is_empty() {
+        // Sort deepest-first (by component count, then length) so child groups are
+        // removed before their parent groups.
+        candidates.sort_by(|a, b| {
+            let ca = Path::new(&a.path).components().count();
+            let cb = Path::new(&b.path).components().count();
+            cb.cmp(&ca)
+                .then_with(|| b.path.len().cmp(&a.path.len()))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.dev.cmp(&b.dev))
+                .then_with(|| a.ino.cmp(&b.ino))
+        });
+        candidates.dedup();
+
+        let claimed_by_others =
+            collect_claimed_cgroup_dirs(state_root, current_boot_id, exclude_id)?;
+
+        for entry in candidates {
+            let path = Path::new(&entry.path);
+            if !is_safe_cgroup_subpath(cgroup_root, path) {
+                continue;
+            }
+            if claimed_by_others.contains(&entry) {
+                continue;
+            }
+            // Verify exact `(dev, ino)` identity before removing so we never delete
+            // a directory created by another owner at the same path.
+            match fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if !meta.is_dir() || meta.dev() != entry.dev || meta.ino() != entry.ino {
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    still_busy.push(entry);
                     continue;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                still_busy.push(entry);
-                continue;
+            match fs::remove_dir(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => still_busy.push(entry),
             }
-        }
-        match fs::remove_dir(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => still_busy.push(entry),
         }
     }
 
@@ -1182,6 +1209,7 @@ fn remove_created_cgroups_with_retry(
     current_boot_id: &str,
     exclude_id: Option<&str>,
     newly_done: &[TrackedCgroupDir],
+    extra_legacy_unverified: &[String],
 ) -> Result<(), String> {
     remove_created_cgroups_with_retry_under(
         state_root,
@@ -1189,6 +1217,7 @@ fn remove_created_cgroups_with_retry(
         current_boot_id,
         exclude_id,
         newly_done,
+        extra_legacy_unverified,
     )
 }
 
@@ -1316,7 +1345,7 @@ fn cleanup_container_dir(
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
     if let Err(e) =
-        remove_created_cgroups_with_retry(state_root, boot_id, Some(id), created_cgroups)
+        remove_created_cgroups_with_retry(state_root, boot_id, Some(id), created_cgroups, &[])
     {
         eprintln!(
             "nilix-run: retaining container state for cgroup cleanup retry: {}",
@@ -1500,7 +1529,13 @@ fn publish_initial_state_dir(
     Ok(final_dir)
 }
 
-fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<TrackedCgroupDir>, String> {
+#[derive(Debug, Default)]
+struct DeletableCgroups {
+    confirmed: Vec<TrackedCgroupDir>,
+    legacy_unverified: Vec<String>,
+}
+
+fn check_deletable_state(state_dir: &Path, id: &str) -> Result<DeletableCgroups, String> {
     let st_path = state_dir.join("state.json");
     let raw = fs::read_to_string(&st_path).map_err(|_| {
         format!(
@@ -1524,19 +1559,22 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<TrackedCgroup
         .and_then(JsonValue::as_i64)
         .unwrap_or(0) as i32;
     let launcher_start_time = parse_u64_field(&v, "launcherStartTime");
-    // Confirmed `createdCgroupDirs` (bound to `(dev, ino)`) are eligible for
-    // automatic removal. Unconfirmed `plannedCgroupDirs` from an interrupted
-    // creation whose paths still exist on disk represent unresolved ownership:
-    // never delete them blindly, and surface them so recovery info is retained.
-    let created_cgroups: Vec<TrackedCgroupDir> = v
-        .get("createdCgroupDirs")
-        .and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(TrackedCgroupDir::from_json_value)
-                .collect()
-        })
-        .unwrap_or_default();
+    // Confirmed `createdCgroupDirs` objects (bound to `(dev, ino)`) are eligible
+    // for automatic removal. Legacy string-only `createdCgroupDirs` from an
+    // earlier runtime release are retained as unverified recovery entries in
+    // `.pending_cgroups` before removing container state. Unconfirmed
+    // `plannedCgroupDirs` whose paths still exist (or fail lookup) retain state.
+    let mut created_cgroups: Vec<TrackedCgroupDir> = Vec::new();
+    let mut legacy_created_cgroups: Vec<String> = Vec::new();
+    if let Some(arr) = v.get("createdCgroupDirs").and_then(JsonValue::as_array) {
+        for item in arr {
+            if let Some(tracked) = TrackedCgroupDir::from_json_value(item) {
+                created_cgroups.push(tracked);
+            } else if let Some(s) = item.as_str() {
+                legacy_created_cgroups.push(s.to_string());
+            }
+        }
+    }
     let planned_cgroups: Vec<String> = v
         .get("plannedCgroupDirs")
         .and_then(JsonValue::as_array)
@@ -1563,7 +1601,10 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<TrackedCgroup
     // or authorizing cleanup — another PID namespace would see ESRCH for live
     // container processes.
     if !from_prior_boot {
-        if (!created_cgroups.is_empty() || !planned_cgroups.is_empty()) && current_boot_id.is_none()
+        if (!created_cgroups.is_empty()
+            || !legacy_created_cgroups.is_empty()
+            || !planned_cgroups.is_empty())
+            && current_boot_id.is_none()
         {
             return Err(format!(
                 "container '{}' has tracked cgroups but kernel boot_id is unreadable; refusing delete",
@@ -1589,22 +1630,34 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<TrackedCgroup
     // Only authorize cgroup directory removal when the record belongs to the
     // current boot; prior-boot records must never touch current-boot cgroups.
     let cgroups_to_remove = if boot_matches_current {
-        created_cgroups
+        DeletableCgroups {
+            confirmed: created_cgroups,
+            legacy_unverified: legacy_created_cgroups,
+        }
     } else {
-        Vec::new()
+        DeletableCgroups::default()
     };
 
     if boot_matches_current && !planned_cgroups.is_empty() {
-        let confirmed_paths: HashSet<&str> =
-            cgroups_to_remove.iter().map(|c| c.path.as_str()).collect();
-        let unresolved_existing: Vec<&str> = planned_cgroups
+        let confirmed_paths: HashSet<&str> = cgroups_to_remove
+            .confirmed
             .iter()
-            .map(String::as_str)
-            .filter(|p| !confirmed_paths.contains(p) && Path::new(p).exists())
+            .map(|c| c.path.as_str())
             .collect();
+        let mut unresolved_existing: Vec<String> = Vec::new();
+        for p in &planned_cgroups {
+            if confirmed_paths.contains(p.as_str()) {
+                continue;
+            }
+            match path_exists_checked(Path::new(p)) {
+                Ok(false) => {}
+                Ok(true) => unresolved_existing.push(p.clone()),
+                Err(e) => unresolved_existing.push(format!("{} ({})", p, e)),
+            }
+        }
         if !unresolved_existing.is_empty() {
             return Err(format!(
-                "container '{}' has unresolved planned cgroup dir(s) still present on disk without confirmed ownership ({}); retaining state for manual recovery",
+                "container '{}' has unresolved planned cgroup dir(s) without confirmed ownership ({}); retaining state for manual recovery",
                 id,
                 unresolved_existing.join(", ")
             ));
@@ -1653,6 +1706,43 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<TrackedCgroup
             id, other
         )),
     }
+}
+
+/// Provision the OCI Linux default devices (`/dev/null`, `/dev/zero`,
+/// `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`) inside a fresh
+/// container-private `tmpfs` mounted at `<rootfs>/dev` before `chroot`.
+/// Caller must have unshared `CLONE_NEWNS` and applied `MS_REC | MS_PRIVATE`.
+fn setup_container_default_devices(rootfs: &Path) -> Result<(), String> {
+    let dev_dir = rootfs.join("dev");
+    match fs::symlink_metadata(&dev_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("refusing to mount container /dev on symlink".to_string());
+            }
+            if !meta.is_dir() {
+                return Err("refusing to mount container /dev on non-directory".to_string());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(&dev_dir)
+                .map_err(|err| format!("mkdir {}: {}", dev_dir.display(), err))?;
+        }
+        Err(e) => return Err(format!("lstat {}: {}", dev_dir.display(), e)),
+    }
+    sys::mount_fs("tmpfs", &dev_dir, "tmpfs", MS_NOSUID | MS_NOEXEC, None)
+        .map_err(|e| format!("mount tmpfs on {}: {}", dev_dir.display(), e))?;
+    for dev_name in ["null", "zero", "full", "random", "urandom", "tty"] {
+        let host_dev = format!("/dev/{}", dev_name);
+        let ctr_dev = dev_dir.join(dev_name);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&ctr_dev)
+            .map_err(|e| format!("create device mount point {}: {}", ctr_dev.display(), e))?;
+        sys::mount_fs(&host_dev, &ctr_dev, "", MS_BIND, None)
+            .map_err(|e| format!("bind-mount {} -> {}: {}", host_dev, ctr_dev.display(), e))?;
+    }
+    Ok(())
 }
 
 fn mount_container_proc_if_real_dir() -> Result<(), String> {
@@ -1869,9 +1959,13 @@ fn cmd_run(
             }
             if (ns_flags & CLONE_NEWNS) != 0 {
                 // Break any shared peer propagation inherited from the launcher
-                // before mounting container-private filesystems such as `/proc`.
+                // before mounting container-private filesystems such as `/dev` and `/proc`.
                 if let Err(e) = sys::mount_fs("", Path::new("/"), "", MS_REC | MS_PRIVATE, None) {
                     eprintln!("nilix-run: make / rprivate failed: {}", e);
+                    sys::exit_now(125);
+                }
+                if let Err(e) = setup_container_default_devices(&effective_rootfs) {
+                    eprintln!("nilix-run: {}", e);
                     sys::exit_now(125);
                 }
             }
@@ -2126,6 +2220,7 @@ fn cmd_run(
                     &state.boot_id,
                     Some(id),
                     &state.created_cgroup_dirs,
+                    &[],
                 ) {
                     Ok(()) => {
                         let _ = fs::remove_dir_all(&state_dir);
@@ -2323,7 +2418,7 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
             let _ = sys::umount_fs(&merged, MNT_DETACH);
         }
     }
-    if !created_cgroups.is_empty() {
+    if !created_cgroups.confirmed.is_empty() || !created_cgroups.legacy_unverified.is_empty() {
         let current_boot_id = match read_boot_id() {
             Ok(b) => b,
             Err(e) => {
@@ -2338,7 +2433,8 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
             state_root,
             &current_boot_id,
             Some(id),
-            &created_cgroups,
+            &created_cgroups.confirmed,
+            &created_cgroups.legacy_unverified,
         ) {
             eprintln!(
                 "nilix-run: cannot clean up or persist busy cgroups (retaining state): {}",
@@ -2347,7 +2443,7 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
             return 1;
         }
     } else if let Ok(current_boot_id) = read_boot_id() {
-        let _ = remove_created_cgroups_with_retry(state_root, &current_boot_id, Some(id), &[]);
+        let _ = remove_created_cgroups_with_retry(state_root, &current_boot_id, Some(id), &[], &[]);
     }
     match fs::remove_dir_all(&dir) {
         Ok(()) => 0,
@@ -2779,7 +2875,7 @@ mod tests {
         write_state(&dir, &prior_boot).unwrap();
         let prior_cgroups = check_deletable_state(&dir, "ctr1").expect("prior boot deletable");
         assert!(
-            prior_cgroups.is_empty(),
+            prior_cgroups.confirmed.is_empty() && prior_cgroups.legacy_unverified.is_empty(),
             "prior-boot delete must not return cgroup paths to remove"
         );
 
@@ -2974,13 +3070,20 @@ mod tests {
         // `lost+found` must never block empty-candidate teardown or cgroup cleanup.
         let state_root = base.join("state");
         fs::create_dir_all(state_root.join("lost+found")).unwrap();
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[])
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[], &[])
             .expect("empty candidates must succeed even with lost+found in state_root");
 
         let (_, created_one) = create_cgroup_dirs_under(&base, "jobs/one").unwrap();
         let (_, created_two) = create_cgroup_dirs_under(&base, "jobs/two").unwrap();
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &created_one)
-            .unwrap();
+        remove_created_cgroups_with_retry_under(
+            &state_root,
+            &base,
+            "boot-A",
+            None,
+            &created_one,
+            &[],
+        )
+        .unwrap();
         assert!(!base.join("jobs/one").exists());
         assert!(
             base.join("jobs").is_dir(),
@@ -2989,14 +3092,29 @@ mod tests {
         assert!(state_root.join(".pending_cgroups").is_file());
 
         // Prior-boot pending entries must NOT remove current-boot directories.
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-B", None, &[]).unwrap();
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-B", None, &[], &[])
+            .unwrap();
         assert!(base.join("jobs").is_dir());
 
         // Re-record under boot-A, then finish jobs/two -> both jobs/two and jobs removed.
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &created_one)
-            .unwrap();
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &created_two)
-            .unwrap();
+        remove_created_cgroups_with_retry_under(
+            &state_root,
+            &base,
+            "boot-A",
+            None,
+            &created_one,
+            &[],
+        )
+        .unwrap();
+        remove_created_cgroups_with_retry_under(
+            &state_root,
+            &base,
+            "boot-A",
+            None,
+            &created_two,
+            &[],
+        )
+        .unwrap();
         assert!(!base.join("jobs/two").exists());
         assert!(!base.join("jobs").exists());
         assert!(!state_root.join(".pending_cgroups").exists());
@@ -3048,7 +3166,7 @@ mod tests {
         // B's host directory or A's recovery record until ownership is resolved.
         let real_boot = read_boot_id().expect("boot_id");
         let mut ctr_a_real_boot = ctr_a_state.clone();
-        ctr_a_real_boot.boot_id = real_boot;
+        ctr_a_real_boot.boot_id = real_boot.clone();
         write_state(&ctr_a_dir, &ctr_a_real_boot).unwrap();
         assert!(
             check_deletable_state(&ctr_a_dir, "ctr-a").is_err(),
@@ -3066,6 +3184,7 @@ mod tests {
             "boot-A",
             Some("ctr-a"),
             &stale_wrong_ino,
+            &[],
         )
         .unwrap();
         assert!(
@@ -3079,16 +3198,60 @@ mod tests {
             "boot-A",
             Some("ctr-b"),
             &created_b,
+            &[],
         )
         .unwrap();
         let _ = fs::remove_dir_all(&ctr_b_dir);
         assert!(!base.join("shared/g").exists());
         assert!(!base.join("shared").exists());
         // Once `shared/g` no longer exists, ctr-a's unconfirmed plan is resolved and deletable.
-        assert!(check_deletable_state(&ctr_a_dir, "ctr-a")
-            .unwrap()
-            .is_empty());
+        let a_final = check_deletable_state(&ctr_a_dir, "ctr-a").unwrap();
+        assert!(a_final.confirmed.is_empty() && a_final.legacy_unverified.is_empty());
         let _ = fs::remove_dir_all(&ctr_a_dir);
+
+        // Legacy string-only `createdCgroupDirs` inside a retained `--keep` state.json
+        // must be surfaced and persisted into `.pending_cgroups` before removing state.
+        let legacy_keep_dir = base.join("legacy_keep_cg");
+        fs::create_dir_all(&legacy_keep_dir).unwrap();
+        let legacy_ctr_dir = state_root.join("legacy-ctr");
+        fs::create_dir_all(&legacy_ctr_dir).unwrap();
+        fs::write(
+            legacy_ctr_dir.join("state.json"),
+            format!(
+                "{{\"ociVersion\":\"1.0.2\",\"id\":\"legacy-ctr\",\"status\":\"stopped\",\"bootId\":\"{}\",\"pidNs\":\"{}\",\"pid\":0,\"pidStartTime\":\"0\",\"launcherPid\":0,\"launcherStartTime\":\"0\",\"bundle\":\"/tmp\",\"hostname\":\"legacy-ctr\",\"createdCgroupDirs\":[\"{}\"]}}\n",
+                real_boot,
+                pid_ns,
+                legacy_keep_dir.display()
+            ),
+        )
+        .unwrap();
+        let legacy_del = check_deletable_state(&legacy_ctr_dir, "legacy-ctr").unwrap();
+        assert_eq!(
+            legacy_del.legacy_unverified,
+            vec![legacy_keep_dir.display().to_string()]
+        );
+        remove_created_cgroups_with_retry_under(
+            &state_root,
+            &base,
+            &real_boot,
+            Some("legacy-ctr"),
+            &legacy_del.confirmed,
+            &legacy_del.legacy_unverified,
+        )
+        .unwrap();
+        assert!(
+            legacy_keep_dir.is_dir(),
+            "legacy cgroup must not be blindly deleted"
+        );
+        assert!(
+            state_root.join(".pending_cgroups").is_file(),
+            "legacy state.json cgroup paths must be retained in .pending_cgroups"
+        );
+        let _ = fs::remove_dir_all(&legacy_ctr_dir);
+        let _ = fs::remove_dir(&legacy_keep_dir);
+        remove_created_cgroups_with_retry_under(&state_root, &base, &real_boot, None, &[], &[])
+            .unwrap();
+        assert!(!state_root.join(".pending_cgroups").exists());
 
         // Legacy string-only `.pending_cgroups` journal from a preceding release
         // within the same boot must be preserved without breaking ordinary runs.
@@ -3103,7 +3266,7 @@ mod tests {
             ),
         )
         .unwrap();
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[])
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[], &[])
             .expect("legacy string journal must not break ordinary runs");
         assert!(
             legacy_dir.is_dir(),
@@ -3111,7 +3274,8 @@ mod tests {
         );
         assert!(legacy_journal.is_file(), "legacy journal must be preserved");
         let _ = fs::remove_dir(&legacy_dir);
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[]).unwrap();
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[], &[])
+            .unwrap();
         assert!(
             !legacy_journal.exists(),
             "journal removed once legacy path no longer exists"
@@ -3121,8 +3285,15 @@ mod tests {
         let (_, created_three) = create_cgroup_dirs_under(&base, "busy/leaf").unwrap();
         let (_, _created_four) = create_cgroup_dirs_under(&base, "busy/other").unwrap();
         assert!(
-            remove_created_cgroups_with_retry_under(&state_root, &base, "", None, &created_three)
-                .is_err(),
+            remove_created_cgroups_with_retry_under(
+                &state_root,
+                &base,
+                "",
+                None,
+                &created_three,
+                &[],
+            )
+            .is_err(),
             "busy cgroup without valid boot_id must propagate Err"
         );
 
@@ -3131,7 +3302,7 @@ mod tests {
         let journal = state_root.join(".pending_cgroups");
         fs::write(&journal, "{not-valid-json").unwrap();
         assert!(
-            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[])
+            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[], &[])
                 .is_err(),
             "malformed pending journal must fail without unlinking"
         );
@@ -3143,7 +3314,7 @@ mod tests {
         // Simulate read failure by replacing journal path with a directory.
         fs::create_dir(&journal).unwrap();
         assert!(
-            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[])
+            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[], &[])
                 .is_err(),
             "unreadable pending journal must fail without unlinking"
         );

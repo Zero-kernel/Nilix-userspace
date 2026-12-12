@@ -488,6 +488,51 @@ struct BootSequencer {
     waiting_oneshot: Option<String>,
 }
 
+fn schedule_restart_if_eligible(svc: &mut ManagedService, reason: &str, code: i32) -> bool {
+    if svc.manually_stopped {
+        return false;
+    }
+    let should_restart = match svc.unit.restart {
+        RestartPolicy::No => false,
+        RestartPolicy::OnFailure => code != 0,
+        RestartPolicy::Always => svc.unit.service_type != ServiceType::Oneshot || code != 0,
+    };
+    if should_restart && svc.restarts < svc.unit.max_restarts {
+        svc.restarts += 1;
+        svc.state = ServiceState::Failed;
+        let backoff_ms = 200u64 * (1u64 << svc.restarts.min(4));
+        svc.next_restart_at = Some(Instant::now() + Duration::from_millis(backoff_ms));
+        println!(
+            "[nilix-init] service '{}' {}; scheduling restart {}/{}",
+            svc.unit.name, reason, svc.restarts, svc.unit.max_restarts
+        );
+        true
+    } else {
+        false
+    }
+}
+
+fn process_scheduled_restarts(
+    order: &[String],
+    services: &mut BTreeMap<String, ManagedService>,
+    now: Instant,
+) {
+    for name in order {
+        if let Some(svc) = services.get_mut(name) {
+            if let Some(at) = svc.next_restart_at {
+                if now >= at {
+                    svc.next_restart_at = None;
+                    if let Err(e) = start_service_nonblocking(svc) {
+                        eprintln!("[nilix-init] restart '{}' failed: {}", name, e);
+                        svc.state = ServiceState::Failed;
+                        let _ = schedule_restart_if_eligible(svc, "failed to spawn on retry", 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn is_oneshot_boot_pending(svc: &ManagedService) -> bool {
     svc.unit.service_type == ServiceType::Oneshot
         && !svc.manually_stopped
@@ -539,6 +584,12 @@ impl BootSequencer {
                     Err(e) => {
                         eprintln!("[nilix-init] failed to start '{}': {}", name, e);
                         svc.state = ServiceState::Failed;
+                        if schedule_restart_if_eligible(svc, "failed to spawn", 1)
+                            && svc.unit.service_type == ServiceType::Oneshot
+                        {
+                            self.waiting_oneshot = Some(name);
+                            return false;
+                        }
                     }
                 }
             }
@@ -860,42 +911,24 @@ fn on_child_reaped(
             svc.last_exit = Some(code);
             if svc.manually_stopped {
                 svc.state = ServiceState::Stopped;
-            } else {
-                let should_restart = match svc.unit.restart {
-                    RestartPolicy::No => false,
-                    RestartPolicy::OnFailure => code != 0,
-                    RestartPolicy::Always => {
-                        svc.unit.service_type != ServiceType::Oneshot || code != 0
-                    }
-                };
-                if svc.unit.service_type == ServiceType::Oneshot && code == 0 {
-                    svc.state = ServiceState::Exited;
-                    println!(
-                        "[nilix-init] oneshot '{}' completed (exit=0)",
-                        svc.unit.name
-                    );
-                } else if should_restart && svc.restarts < svc.unit.max_restarts {
-                    svc.restarts += 1;
-                    svc.state = ServiceState::Failed;
-                    let backoff_ms = 200u64 * (1u64 << svc.restarts.min(4));
-                    svc.next_restart_at = Some(Instant::now() + Duration::from_millis(backoff_ms));
-                    println!(
-                        "[nilix-init] service '{}' exited ({}); scheduling restart {}/{}",
-                        svc.unit.name, code, svc.restarts, svc.unit.max_restarts
-                    );
+            } else if svc.unit.service_type == ServiceType::Oneshot && code == 0 {
+                svc.state = ServiceState::Exited;
+                println!(
+                    "[nilix-init] oneshot '{}' completed (exit=0)",
+                    svc.unit.name
+                );
+            } else if !schedule_restart_if_eligible(svc, &format!("exited ({})", code), code) {
+                svc.state = if code == 0 {
+                    ServiceState::Exited
                 } else {
-                    svc.state = if code == 0 {
-                        ServiceState::Exited
-                    } else {
-                        if svc.unit.service_type == ServiceType::Oneshot {
-                            eprintln!(
-                                "[nilix-init] oneshot '{}' failed (exit={})",
-                                svc.unit.name, code
-                            );
-                        }
-                        ServiceState::Failed
-                    };
-                }
+                    if svc.unit.service_type == ServiceType::Oneshot {
+                        eprintln!(
+                            "[nilix-init] oneshot '{}' failed (exit={})",
+                            svc.unit.name, code
+                        );
+                    }
+                    ServiceState::Failed
+                };
             }
             return;
         }
@@ -1053,19 +1086,7 @@ fn main() {
         }
 
         // 3. Process scheduled service restarts.
-        let now = Instant::now();
-        for name in &order {
-            if let Some(svc) = services.get_mut(name) {
-                if let Some(at) = svc.next_restart_at {
-                    if now >= at {
-                        svc.next_restart_at = None;
-                        if let Err(e) = start_service_nonblocking(svc) {
-                            eprintln!("[nilix-init] restart '{}' failed: {}", name, e);
-                        }
-                    }
-                }
-            }
-        }
+        process_scheduled_restarts(&order, &mut services, Instant::now());
 
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             break;
@@ -1256,8 +1277,24 @@ mod tests {
             !retry_boot.advance(&mut services),
             "pending oneshot retry must block boot readiness and dependants"
         );
-        // Clearing pending retry (e.g. exhausted or stopped) allows boot to complete.
-        services.get_mut("flaky").unwrap().next_restart_at = None;
+        // Simulate a transient spawn failure during retry (missing exec binary):
+        // restart budget must continue counting down and keep boot waiting until exhausted.
+        services.get_mut("flaky").unwrap().unit.exec = vec!["/__nilix_transient_missing__".into()];
+        let due_now = Instant::now();
+        services.get_mut("flaky").unwrap().next_restart_at = Some(due_now);
+        process_scheduled_restarts(&["flaky".to_string()], &mut services, due_now);
+        assert_eq!(services["flaky"].restarts, 2);
+        assert!(
+            services["flaky"].next_restart_at.is_some(),
+            "spawn failure with remaining budget must schedule next retry"
+        );
+        assert!(!retry_boot.advance(&mut services));
+        // Next spawn failure exhausts max_restarts=2 -> no further retry, boot unblocks.
+        let due_again = Instant::now();
+        services.get_mut("flaky").unwrap().next_restart_at = Some(due_again);
+        process_scheduled_restarts(&["flaky".to_string()], &mut services, due_again);
+        assert_eq!(services["flaky"].restarts, 2);
+        assert!(services["flaky"].next_restart_at.is_none());
         assert!(retry_boot.advance(&mut services));
 
         // 3. Boot queue honors `stop` received before a unit's turn AND waits for
