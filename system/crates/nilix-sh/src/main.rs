@@ -72,11 +72,18 @@ struct ListEntry {
     pipeline: Pipeline,
 }
 
+struct Job {
+    id: u32,
+    desc: String,
+    children: Vec<Child>,
+    last_status: Option<i32>,
+}
+
 struct Shell {
     vars: HashMap<String, String>,
     last_status: i32,
     args: Vec<String>,
-    jobs: Vec<(u32, String, Child)>,
+    jobs: Vec<Job>,
     should_exit: Option<i32>,
     errexit: bool,
 }
@@ -228,8 +235,20 @@ impl Shell {
     }
 
     fn reap_finished_jobs(&mut self) {
-        self.jobs
-            .retain_mut(|(_, _, child)| matches!(child.try_wait(), Ok(None)));
+        self.jobs.retain_mut(|job| {
+            let last_pid = job.id;
+            job.children.retain_mut(|child| match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(status)) => {
+                    if child.id() == last_pid {
+                        job.last_status = Some(status.code().unwrap_or(1));
+                    }
+                    false
+                }
+                Err(_) => false,
+            });
+            !job.children.is_empty()
+        });
     }
 
     fn exec_pipeline(&mut self, pipeline: &Pipeline) -> i32 {
@@ -320,18 +339,23 @@ impl Shell {
             }
         }
 
+        drop(prev_stdout.take());
+
         if pipeline.background {
-            if let Some(last) = children.pop() {
+            if let Some(last) = children.last() {
                 let pid = last.id();
                 let desc = pipeline
                     .cmds
-                    .last()
+                    .iter()
                     .map(|c| c.argv.join(" "))
-                    .unwrap_or_default();
-                self.jobs.push((pid, desc, last));
-            }
-            for mut c in children {
-                let _ = c.wait();
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                self.jobs.push(Job {
+                    id: pid,
+                    desc,
+                    children,
+                    last_status: None,
+                });
             }
             return 0;
         }
@@ -563,21 +587,21 @@ impl Shell {
             }
             "jobs" => {
                 self.reap_finished_jobs();
-                for (i, (pid, desc, _)) in self.jobs.iter().enumerate() {
-                    write_out(&format!("[{}] {} Running {}\n", i + 1, pid, desc));
+                for (i, job) in self.jobs.iter().enumerate() {
+                    write_out(&format!("[{}] {} Running {}\n", i + 1, job.id, job.desc));
                 }
                 0
             }
             "wait" => {
                 let mut code = 0;
                 if let Some(pid_arg) = args.first().and_then(|s| s.parse::<u32>().ok()) {
-                    if let Some(pos) = self.jobs.iter().position(|(p, _, _)| *p == pid_arg) {
-                        let (_, _, mut child) = self.jobs.remove(pos);
-                        code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+                    if let Some(pos) = self.jobs.iter().position(|j| j.id == pid_arg) {
+                        let job = self.jobs.remove(pos);
+                        code = wait_job(job);
                     }
                 } else {
-                    for (_, _, mut child) in self.jobs.drain(..) {
-                        code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+                    for job in self.jobs.drain(..) {
+                        code = wait_job(job);
                     }
                 }
                 code
@@ -599,6 +623,18 @@ impl Shell {
             _ => 127,
         }
     }
+}
+
+fn wait_job(job: Job) -> i32 {
+    let mut last_code = job.last_status.unwrap_or(0);
+    for mut child in job.children {
+        let is_last = child.id() == job.id;
+        let rc = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+        if is_last {
+            last_code = rc;
+        }
+    }
+    last_code
 }
 
 fn is_builtin(name: &str) -> bool {
@@ -1082,5 +1118,36 @@ mod tests {
         let rc =
             sh.run_line("dd if=/dev/zero bs=1024 count=256 2>/dev/null | __nilix_no_such_cmd__");
         assert_eq!(rc, 127);
+    }
+
+    #[test]
+    fn test_background_pipeline_returns_immediately() {
+        let dir = env::temp_dir().join(format!("nilix-sh-bg-test-{}", sys::pid()));
+        let _ = fs::create_dir_all(&dir);
+        let out = dir.join("bg.txt");
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+
+        let start = std::time::Instant::now();
+        let line = format!(
+            "sh -c 'sleep 1; echo bg-pipe-ok' | cat > {} &",
+            out.display()
+        );
+        let rc = sh.run_line(&line);
+        let elapsed = start.elapsed();
+
+        assert_eq!(rc, 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "background pipeline blocked shell for {:?}",
+            elapsed
+        );
+        assert_eq!(sh.jobs.len(), 1);
+        assert_eq!(sh.jobs[0].children.len(), 2);
+
+        let wait_rc = sh.run_line("wait");
+        assert_eq!(wait_rc, 0);
+        assert!(sh.jobs.is_empty());
+        assert_eq!(fs::read_to_string(&out).unwrap(), "bg-pipe-ok\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

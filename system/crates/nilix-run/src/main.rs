@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use nilix_ipc::json::{parse_json, JsonValue};
 use nilix_ipc::sys::{
     self, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWUTS, MNT_DETACH,
-    MS_NODEV, MS_NOEXEC, MS_NOSUID, SIGKILL, SIGTERM,
+    MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_PRIVATE, MS_REC, SIGKILL, SIGTERM,
 };
 
 pub const DEFAULT_STATE_ROOT: &str = "/run/nilix/containers";
@@ -31,6 +31,7 @@ pub struct OciSpec {
     pub cwd: String,
     pub root_path: PathBuf,
     pub root_readonly: bool,
+    pub rootfs_propagation: Option<String>,
     pub namespaces: Vec<String>,
     pub cgroups_path: Option<String>,
 }
@@ -154,7 +155,26 @@ impl OciSpec {
 
         let mut namespaces = Vec::new();
         let mut cgroups_path = None;
+        let mut rootfs_propagation = None;
         if let Some(linux) = root.get("linux") {
+            if let Some(prop_val) = linux.get("rootfsPropagation") {
+                match prop_val {
+                    JsonValue::Null => {}
+                    JsonValue::String(s) if s.is_empty() => {}
+                    JsonValue::String(s) if s == "private" => {
+                        rootfs_propagation = Some(s.clone());
+                    }
+                    JsonValue::String(other) => {
+                        return Err(format!(
+                            "unsupported linux.rootfsPropagation='{}': nilix-run only supports 'private'",
+                            other
+                        ));
+                    }
+                    _ => {
+                        return Err("linux.rootfsPropagation must be a string".to_string());
+                    }
+                }
+            }
             if let Some(seccomp) = linux.get("seccomp") {
                 if !matches!(seccomp, JsonValue::Null) {
                     return Err(
@@ -245,6 +265,13 @@ impl OciSpec {
                 .map(ToString::to_string);
         }
 
+        if rootfs_propagation.is_some() && !namespaces.iter().any(|n| n == "mount") {
+            return Err(
+                "linux.rootfsPropagation requires a 'mount' namespace in linux.namespaces"
+                    .to_string(),
+            );
+        }
+
         Ok(OciSpec {
             oci_version,
             hostname,
@@ -253,6 +280,7 @@ impl OciSpec {
             cwd,
             root_path,
             root_readonly,
+            rootfs_propagation,
             namespaces,
             cgroups_path,
         })
@@ -426,10 +454,10 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<(), String> {
 
     match status {
         "stopped" => {
-            if child_alive {
+            if child_alive || launcher_alive {
                 return Err(format!(
-                    "container '{}' child pid {} is still alive",
-                    id, pid
+                    "container '{}' is still tearing down (pid={}, launcher_pid={})",
+                    id, pid, launcher_pid
                 ));
             }
             Ok(())
@@ -592,9 +620,9 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         }
     };
 
-    // Always isolate mount namespace when setting up container /proc so mounts
-    // inside the chroot cannot escape to the launcher's mount namespace.
-    let ns_flags = spec.unshare_flags() | CLONE_NEWNS;
+    // Honor the OCI spec's requested namespaces so bundles omitting `mount`
+    // inherit the launcher's mount namespace without altering it.
+    let ns_flags = spec.unshare_flags();
     let fork_res = unsafe { sys::fork_process() };
     let child_pid = match fork_res {
         Ok(0) => {
@@ -607,9 +635,19 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
                 sys::exit_now(125);
             }
 
-            if let Err(e) = sys::unshare_namespaces(ns_flags) {
-                eprintln!("nilix-run: unshare({:#x}) failed: {}", ns_flags, e);
-                sys::exit_now(125);
+            if ns_flags != 0 {
+                if let Err(e) = sys::unshare_namespaces(ns_flags) {
+                    eprintln!("nilix-run: unshare({:#x}) failed: {}", ns_flags, e);
+                    sys::exit_now(125);
+                }
+            }
+            if (ns_flags & CLONE_NEWNS) != 0 {
+                // Break any shared peer propagation inherited from the launcher
+                // before mounting container-private filesystems such as `/proc`.
+                if let Err(e) = sys::mount_fs("", Path::new("/"), "", MS_REC | MS_PRIVATE, None) {
+                    eprintln!("nilix-run: make / rprivate failed: {}", e);
+                    sys::exit_now(125);
+                }
             }
             if (ns_flags & CLONE_NEWUTS) != 0 {
                 if let Err(e) = sys::set_hostname(&hostname) {
@@ -625,10 +663,13 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
                 );
                 sys::exit_now(125);
             }
-            // Mount procfs strictly inside the chrooted container root & isolated mount namespace.
-            if let Err(e) = mount_container_proc_if_real_dir() {
-                eprintln!("nilix-run: {}", e);
-                sys::exit_now(125);
+            // Mount procfs only when the container has its own isolated, private
+            // mount namespace so mounts cannot leak into the launcher's namespace.
+            if (ns_flags & CLONE_NEWNS) != 0 {
+                if let Err(e) = mount_container_proc_if_real_dir() {
+                    eprintln!("nilix-run: {}", e);
+                    sys::exit_now(125);
+                }
             }
             if let Err(e) = env::set_current_dir(&spec.cwd) {
                 eprintln!("nilix-run: chdir({}) failed: {}", spec.cwd, e);
@@ -678,12 +719,31 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
 
     state.status = "running".to_string();
     state.pid = child_pid;
-    let _ = write_state(&state_dir, &state);
+    if let Err(e) = write_state(&state_dir, &state) {
+        eprintln!("nilix-run: failed to publish running state: {}", e);
+        sys::close_raw(sync_w);
+        let _ = sys::send_signal(child_pid, SIGKILL);
+        let _ = sys::waitpid_blocking(child_pid);
+        if let Some(ref m) = overlay_merged {
+            let _ = sys::umount_fs(m, MNT_DETACH);
+        }
+        let _ = fs::remove_dir_all(&state_dir);
+        return 1;
+    }
 
-    {
+    let handoff_res = {
         let mut sync_file = unsafe { fs::File::from_raw_fd(sync_w) };
-        let _ = sync_file.write_all(&[1u8]);
-        let _ = sync_file.flush();
+        sync_file.write_all(&[1u8]).and_then(|()| sync_file.flush())
+    };
+    if let Err(e) = handoff_res {
+        eprintln!("nilix-run: failed to release container child: {}", e);
+        let _ = sys::send_signal(child_pid, SIGKILL);
+        let _ = sys::waitpid_blocking(child_pid);
+        if let Some(ref m) = overlay_merged {
+            let _ = sys::umount_fs(m, MNT_DETACH);
+        }
+        let _ = fs::remove_dir_all(&state_dir);
+        return 1;
     }
 
     let exit_code = match sys::waitpid_blocking(child_pid) {
@@ -694,15 +754,20 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         }
     };
 
-    state.status = "stopped".to_string();
-    state.pid = 0;
-    state.launcher_pid = 0;
-    let _ = write_state(&state_dir, &state);
-
+    // Retain ownership of the container ID reservation (`launcher_pid` still set)
+    // until overlay teardown completes so a concurrent `delete` cannot free and
+    // reassign this ID while cleanup is in progress.
     if let Some(ref m) = overlay_merged {
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
-    if !keep_state {
+    if keep_state {
+        state.status = "stopped".to_string();
+        state.pid = 0;
+        state.launcher_pid = 0;
+        if let Err(e) = write_state(&state_dir, &state) {
+            eprintln!("nilix-run: failed to publish stopped state: {}", e);
+        }
+    } else {
         let _ = fs::remove_dir_all(&state_dir);
     }
 
@@ -803,13 +868,14 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
         eprintln!("nilix-run: {}", e);
         return 1;
     }
+    // Limit launcher cleanup strictly to the overlay mount the launcher created.
+    // Container `/proc` is mounted exclusively inside the child's private mount
+    // namespace and must never be unmounted from the launcher's namespace.
     let merged = dir.join("merged");
-    let merged_proc = merged.join("proc");
-    if merged_proc.exists() {
-        let _ = sys::umount_fs(&merged_proc, MNT_DETACH);
-    }
-    if merged.exists() {
-        let _ = sys::umount_fs(&merged, MNT_DETACH);
+    if let Ok(meta) = fs::symlink_metadata(&merged) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = sys::umount_fs(&merged, MNT_DETACH);
+        }
     }
     match fs::remove_dir_all(&dir) {
         Ok(()) => 0,
@@ -837,7 +903,9 @@ fn cmd_spec(out_path: &Path) -> i32 {
     "readonly": false
   },
   "linux": {
+    "rootfsPropagation": "private",
     "namespaces": [
+      { "type": "mount" },
       { "type": "uts" },
       { "type": "ipc" },
       { "type": "cgroup" }
@@ -1077,6 +1145,18 @@ mod tests {
                 "sysctl",
                 r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"sysctl":{"net.ipv4.ip_forward":"1"}}}"#,
             ),
+            (
+                "shared rootfsPropagation",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"rootfsPropagation":"shared","namespaces":[{"type":"mount"}]}}"#,
+            ),
+            (
+                "slave rootfsPropagation",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"rootfsPropagation":"slave","namespaces":[{"type":"mount"}]}}"#,
+            ),
+            (
+                "rootfsPropagation without mount namespace",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"rootfsPropagation":"private","namespaces":[{"type":"uts"}]}}"#,
+            ),
         ] {
             assert!(
                 OciSpec::parse(json).is_err(),
@@ -1084,6 +1164,18 @@ mod tests {
                 label
             );
         }
+
+        let private_prop_ok = r#"{
+            "process": { "args": ["/bin/sh"] },
+            "root": { "path": "rootfs" },
+            "linux": {
+                "rootfsPropagation": "private",
+                "namespaces": [ { "type": "mount" }, { "type": "uts" } ]
+            }
+        }"#;
+        let parsed = OciSpec::parse(private_prop_ok).unwrap();
+        assert_eq!(parsed.rootfs_propagation.as_deref(), Some("private"));
+        assert_eq!(parsed.unshare_flags(), CLONE_NEWNS | CLONE_NEWUTS);
     }
 
     #[test]

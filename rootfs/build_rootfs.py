@@ -14,9 +14,11 @@ Packages:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +31,7 @@ SYSTEM_DIR = USERSPACE_ROOT / "system"
 DEFAULT_BUILD_EPOCH = 1700000000
 DEFAULT_FS_UUID = "4e696c69-7852-4f6f-b466-733030303031"
 DEFAULT_HASH_SEED = "4e696c69-7848-4153-b830-303030303031"
+DEBUGFS_BANNER_RE = re.compile(r"^debugfs\s+\d+\.\d+(?:\.\d+)?\b")
 
 OCI_DEMO_CONFIG = {
     "ociVersion": "1.0.2",
@@ -43,6 +46,7 @@ OCI_DEMO_CONFIG = {
     },
     "root": {"path": "rootfs", "readonly": False},
     "linux": {
+        "rootfsPropagation": "private",
         "namespaces": [
             {"type": "mount"},
             {"type": "uts"},
@@ -168,6 +172,7 @@ def build_ext3_rootfs(
         )
 
         dirs_created: set[str] = set()
+        copied_files: list[tuple[Path, str]] = []
         cmds: list[str] = []
 
         def stamp_inode(path_str: str) -> None:
@@ -190,6 +195,7 @@ def build_ext3_rootfs(
             cmds.append(f"write {src} {dst}")
             cmds.append(f"set_inode_field {dst} mode {mode}")
             stamp_inode(dst)
+            copied_files.append((src, dst))
 
         def add_symlink(link_path: str, target: str) -> None:
             ensure_dir(str(Path(link_path).parent))
@@ -307,10 +313,59 @@ def build_ext3_rootfs(
             check=True,
             env=fs_env,
         )
-        if "File not found" in res.stderr or "EXT2FS" in res.stderr:
-            raise RuntimeError(f"debugfs reported errors:\n{res.stderr}")
+        unexpected_stderr = [
+            line
+            for line in res.stderr.splitlines()
+            if line.strip() and not DEBUGFS_BANNER_RE.match(line.strip())
+        ]
+        if unexpected_stderr:
+            raise RuntimeError(
+                "debugfs reported errors while populating rootfs:\n"
+                + "\n".join(unexpected_stderr)
+            )
 
         subprocess.run(["e2fsck", "-fn", str(tmp_img)], check=True, stdout=subprocess.DEVNULL)
+
+        # Verify every copied file byte-for-byte from the image so silent block
+        # allocation failures or sparse holes can never produce a corrupt rootfs.
+        verify_dir = td_path / "verify"
+        verify_dir.mkdir()
+        dump_cmds: list[str] = []
+        verify_pairs: list[tuple[Path, str, Path]] = []
+        for idx, (src, dst) in enumerate(copied_files):
+            dumped = verify_dir / f"file_{idx:04d}"
+            dump_cmds.append(f"dump {dst} {dumped}")
+            verify_pairs.append((src, dst, dumped))
+        dump_cmd_file = td_path / "verify.cmds"
+        dump_cmd_file.write_text("\n".join(dump_cmds) + "\n", encoding="utf-8")
+        vres = subprocess.run(
+            ["debugfs", "-f", str(dump_cmd_file), str(tmp_img)],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=fs_env,
+        )
+        verify_stderr = [
+            line
+            for line in vres.stderr.splitlines()
+            if line.strip() and not DEBUGFS_BANNER_RE.match(line.strip())
+        ]
+        if verify_stderr:
+            raise RuntimeError(
+                "debugfs reported errors while verifying copied files:\n"
+                + "\n".join(verify_stderr)
+            )
+        for src, dst, dumped in verify_pairs:
+            if not dumped.is_file():
+                raise RuntimeError(f"copied file missing from rootfs image: {dst}")
+            expected_digest = hashlib.sha256(src.read_bytes()).hexdigest()
+            actual_digest = hashlib.sha256(dumped.read_bytes()).hexdigest()
+            if actual_digest != expected_digest:
+                raise RuntimeError(
+                    f"copied file content mismatch for {dst}: "
+                    f"expected sha256={expected_digest}, got {actual_digest}"
+                )
+
         shutil.move(str(tmp_img), str(out_img))
 
 
