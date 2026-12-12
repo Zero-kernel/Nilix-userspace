@@ -170,9 +170,16 @@ impl<'a> Parser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err("short \\u escape".to_string());
         }
-        let slice = &self.src[self.pos..self.pos + 4];
-        let code =
-            u16::from_str_radix(slice, 16).map_err(|_| "invalid hex in \\u escape".to_string())?;
+        let mut code: u16 = 0;
+        for &b in &self.bytes[self.pos..self.pos + 4] {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err("invalid hex in \\u escape".to_string()),
+            };
+            code = (code << 4) | digit;
+        }
         self.pos += 4;
         Ok(code)
     }
@@ -393,6 +400,11 @@ mod tests {
         assert!(parse_json(r#""\uD83Dabc""#).is_err());
         assert!(parse_json(r#""\uD83D\u0041""#).is_err());
         assert!(parse_json(r#""\uDE00""#).is_err());
+
+        // Malformed \u escapes with multibyte UTF-8 inside the 4-byte window must error, not panic.
+        assert!(parse_json("\"\\u12€\"").is_err());
+        assert!(parse_json("\"\\u€123\"").is_err());
+        assert!(parse_json("\"\\u123中\"").is_err());
 
         // Large 128 KiB string parses linearly without quadratic UTF-8 rescans.
         let big = format!("\"{}\"", "a".repeat(131_072));

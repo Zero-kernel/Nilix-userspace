@@ -135,10 +135,28 @@ impl ControlResponse {
                 "control socket closed before response header",
             ));
         }
+        if !header.ends_with('\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "control socket closed mid-response header",
+            ));
+        }
         let header = header.trim_end_matches(['\r', '\n']);
         let (ok, summary) = if let Some(rest) = header.strip_prefix("OK") {
+            if !rest.is_empty() && !rest.starts_with(' ') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("malformed response header: {}", header),
+                ));
+            }
             (true, rest.trim().to_string())
         } else if let Some(rest) = header.strip_prefix("ERR") {
+            if !rest.is_empty() && !rest.starts_with(' ') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("malformed response header: {}", header),
+                ));
+            }
             (false, rest.trim().to_string())
         } else {
             return Err(io::Error::new(
@@ -152,7 +170,16 @@ impl ControlResponse {
             let mut line = String::new();
             let read = r.read_line(&mut line)?;
             if read == 0 {
-                break;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control socket closed before END delimiter",
+                ));
+            }
+            if !line.ends_with('\n') {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control socket closed mid-response line",
+                ));
             }
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed == "END" {
@@ -201,5 +228,16 @@ mod tests {
         resp.write_to(&mut buf).unwrap();
         let parsed = ControlResponse::read_from(&mut Cursor::new(buf)).unwrap();
         assert_eq!(parsed, resp);
+
+        // Truncated responses missing newline or END delimiter must fail.
+        for truncated in [
+            b"OK partial".as_slice(),
+            b"OK partial\nline1\n".as_slice(),
+            b"OK partial\nEND".as_slice(),
+        ] {
+            let err = ControlResponse::read_from(&mut Cursor::new(truncated))
+                .expect_err("truncated response must fail");
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
     }
 }

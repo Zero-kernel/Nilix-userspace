@@ -351,6 +351,8 @@ enum StartOutcome {
 const MAX_PENDING_ONESHOTS: usize = 16;
 const MAX_CONTROL_FRAME_BYTES: usize = 4096;
 const CONTROL_REQUEST_DEADLINE: Duration = Duration::from_secs(2);
+const MAX_CONTROL_CLIENTS_PER_PASS: usize = 8;
+const CONTROL_DRAIN_BUDGET: Duration = Duration::from_millis(100);
 
 struct PendingOneshot {
     service_name: String,
@@ -384,7 +386,7 @@ fn read_bounded_request_line(
                 if buf.is_empty() {
                     return Err("empty control request".to_string());
                 }
-                break;
+                return Err("truncated control request missing trailing newline".to_string());
             }
             Ok(_) => {
                 buf.push(byte[0]);
@@ -733,6 +735,30 @@ fn find_shell(override_shell: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+fn drain_control_clients(
+    listener: &UnixListener,
+    services: &mut BTreeMap<String, ManagedService>,
+    order: &[String],
+    shutdown_action: &mut ShutdownAction,
+    pending_oneshots: &mut Vec<PendingOneshot>,
+    max_clients: usize,
+    budget: Duration,
+) -> bool {
+    let deadline = Instant::now() + budget;
+    let mut handled = 0usize;
+    while handled < max_clients && Instant::now() < deadline {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                handled += 1;
+                handle_client(stream, services, order, shutdown_action, pending_oneshots);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn spawn_session_child(
     boot_script: Option<&Path>,
     shell_override: Option<&Path>,
@@ -955,24 +981,21 @@ fn main() {
     let mut pending_oneshots: Vec<PendingOneshot> = Vec::new();
 
     while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
-        // 1. Drain control socket connections.
-        if let Some(ref l) = listener {
-            loop {
-                match l.accept() {
-                    Ok((stream, _)) => {
-                        handle_client(
-                            stream,
-                            &mut services,
-                            &order,
-                            &mut shutdown_action,
-                            &mut pending_oneshots,
-                        );
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
-                }
-            }
-        }
+        // 1. Drain a bounded batch of control socket connections per pass so
+        // continuous client traffic cannot starve child reaping or restarts.
+        let hit_client_budget = if let Some(ref l) = listener {
+            drain_control_clients(
+                l,
+                &mut services,
+                &order,
+                &mut shutdown_action,
+                &mut pending_oneshots,
+                MAX_CONTROL_CLIENTS_PER_PASS,
+                CONTROL_DRAIN_BUDGET,
+            )
+        } else {
+            false
+        };
 
         // 2. Reap any exited children (supervised services, session child, or orphans).
         CHLD_RECEIVED.store(false, Ordering::SeqCst);
@@ -1023,7 +1046,9 @@ fn main() {
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        if !hit_client_budget {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     for mut waiter in pending_oneshots.drain(..) {
@@ -1287,5 +1312,84 @@ mod tests {
         );
         drop(srv2);
         let _ = writer2.join();
+
+        // 3. Truncated request reaching EOF before '\n' must be rejected, never dispatched.
+        let (mut srv3, mut cli3) = UnixStream::pair().unwrap();
+        cli3.write_all(b"STOP heart").unwrap();
+        drop(cli3);
+        let err3 = read_bounded_request_line(&mut srv3, 1024, Duration::from_secs(1)).unwrap_err();
+        assert!(
+            err3.contains("truncated") || err3.contains("newline"),
+            "expected truncated newline error, got: {}",
+            err3
+        );
+    }
+
+    #[test]
+    fn test_drain_control_clients_respects_per_pass_limit() {
+        use std::io::{BufReader, Write};
+        let dir = env::temp_dir().join(format!("nilix-init-drain-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("init.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let mut services = BTreeMap::new();
+        let order = Vec::new();
+        let mut shutdown_action = ShutdownAction::None;
+        let mut pending = Vec::new();
+
+        // Queue 5 clients while setting max_clients=2 so supervision runs between batches.
+        let mut clients = Vec::new();
+        for _ in 0..5 {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            s.write_all(b"PING\n").unwrap();
+            s.flush().unwrap();
+            clients.push(s);
+        }
+
+        let hit1 = drain_control_clients(
+            &listener,
+            &mut services,
+            &order,
+            &mut shutdown_action,
+            &mut pending,
+            2,
+            Duration::from_secs(1),
+        );
+        assert!(hit1, "first pass must stop at per-pass client limit");
+
+        // Drain the remaining 3 across subsequent passes.
+        let hit2 = drain_control_clients(
+            &listener,
+            &mut services,
+            &order,
+            &mut shutdown_action,
+            &mut pending,
+            2,
+            Duration::from_secs(1),
+        );
+        assert!(hit2);
+        let hit3 = drain_control_clients(
+            &listener,
+            &mut services,
+            &order,
+            &mut shutdown_action,
+            &mut pending,
+            2,
+            Duration::from_secs(1),
+        );
+        assert!(
+            !hit3,
+            "final pass should drain remaining client and hit WouldBlock"
+        );
+
+        for s in clients {
+            let mut reader = BufReader::new(s);
+            let resp = ControlResponse::read_from(&mut reader).unwrap();
+            assert!(resp.ok);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

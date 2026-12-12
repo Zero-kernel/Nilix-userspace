@@ -11,10 +11,11 @@
 //!   `test`/`[`, `which`, `jobs`, `wait`, `help`)
 //! - Seamless PATH execution of both Rust core tools and dynamic musl Linux binaries.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -89,6 +90,7 @@ const MAX_COMPLETED_JOBS: usize = 256;
 
 struct Shell {
     vars: HashMap<String, String>,
+    exported: HashSet<String>,
     last_status: i32,
     last_bg_pid: Option<u32>,
     args: Vec<String>,
@@ -100,8 +102,15 @@ struct Shell {
 
 impl Shell {
     fn new(args: Vec<String>) -> Self {
+        let mut vars = HashMap::new();
+        let mut exported = HashSet::new();
+        for (k, v) in env::vars() {
+            exported.insert(k.clone());
+            vars.insert(k, v);
+        }
         Self {
-            vars: HashMap::new(),
+            vars,
+            exported,
             last_status: 0,
             last_bg_pid: None,
             args,
@@ -139,7 +148,7 @@ impl Shell {
                 if let Some(v) = self.vars.get(name) {
                     return v.clone();
                 }
-                env::var(name).unwrap_or_default()
+                String::new()
             }
         }
     }
@@ -319,47 +328,7 @@ impl Shell {
 
         for (idx, raw_cmd) in pipeline.cmds.iter().enumerate() {
             let expanded = self.expand_cmd(raw_cmd);
-            if expanded.argv.is_empty() {
-                drop(prev_stdin.take());
-                continue;
-            }
             let is_last = idx + 1 == count;
-            let eff_path = self.effective_path(&expanded.assignments);
-            let prog_path = match self.resolve_command_for_pipeline(&expanded.argv[0], &eff_path) {
-                Some(p) => p,
-                None => {
-                    eprintln!("nilix-sh: {}: command not found", expanded.argv[0]);
-                    // Close unused pipe read ends before waiting so upstream producers
-                    // receive SIGPIPE/EPIPE instead of blocking on a full pipe buffer.
-                    drop(prev_stdin.take());
-                    for mut c in children {
-                        let _ = c.wait();
-                    }
-                    return 127;
-                }
-            };
-
-            let mut cmd = Command::new(&prog_path);
-            if prog_path.file_name().and_then(|s| s.to_str()) == Some("nilix-sh")
-                && expanded.argv[0] != "nilix-sh"
-            {
-                // Execute shell builtin in subshell inside pipeline
-                cmd.arg("-c").arg(shell_quote_argv(&expanded.argv));
-            } else if expanded.argv.len() > 1 {
-                cmd.args(&expanded.argv[1..]);
-            }
-
-            for (k, v) in &self.vars {
-                cmd.env(k, v);
-            }
-            for (k, v) in &expanded.assignments {
-                cmd.env(k, v);
-            }
-
-            if let Some(prev) = prev_stdin.take() {
-                cmd.stdin(Stdio::from(prev));
-            }
-
             let (pipe_out, next_in) = if !is_last {
                 match sys::create_pipe_cloexec() {
                     Ok((r_fd, w_fd)) => {
@@ -369,7 +338,7 @@ impl Shell {
                     }
                     Err(e) => {
                         eprintln!("nilix-sh: pipe error: {}", e);
-                        drop(cmd);
+                        drop(prev_stdin.take());
                         for mut c in children {
                             let _ = c.wait();
                         }
@@ -380,31 +349,44 @@ impl Shell {
                 (None, None)
             };
 
-            if let Err((msg, mut err_target)) =
-                apply_redirs_to_command(&mut cmd, pipe_out, &expanded.redirs)
-            {
-                write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
-                drop(cmd);
-                drop(next_in);
-                for mut c in children {
-                    let _ = c.wait();
-                }
-                return 1;
-            }
-
-            match cmd.spawn() {
-                Ok(child) => {
-                    prev_stdin = next_in;
-                    children.push(child);
-                }
-                Err(e) => {
-                    eprintln!("nilix-sh: {}: {}", expanded.argv[0], e);
-                    drop(cmd);
+            let mut resolved = match open_redirs(prev_stdin.take(), pipe_out, &expanded.redirs) {
+                Ok(r) => r,
+                Err((msg, mut err_target)) => {
+                    write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
                     drop(next_in);
                     for mut c in children {
                         let _ = c.wait();
                     }
-                    return 126;
+                    return 1;
+                }
+            };
+
+            if expanded.argv.is_empty() {
+                drop(resolved);
+                prev_stdin = next_in;
+                continue;
+            }
+
+            let eff_path = self.effective_path(&expanded.assignments);
+            match self.spawn_external_with_redirs(
+                &expanded.argv,
+                &eff_path,
+                &expanded.assignments,
+                &mut resolved,
+                true,
+            ) {
+                Ok(child) => {
+                    drop(resolved);
+                    prev_stdin = next_in;
+                    children.push(child);
+                }
+                Err(code) => {
+                    drop(resolved);
+                    drop(next_in);
+                    for mut c in children {
+                        let _ = c.wait();
+                    }
+                    return code;
                 }
             }
         }
@@ -468,19 +450,143 @@ impl Shell {
         if let Some(val) = self.vars.get("PATH") {
             return val.clone();
         }
-        env::var("PATH").unwrap_or_else(|_| {
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
-        })
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
     }
 
-    fn resolve_command_for_pipeline(&self, name: &str, path_var: &str) -> Option<PathBuf> {
-        if let Some(p) = resolve_in_path_with(name, path_var) {
-            return Some(p);
+    fn apply_child_env(&self, cmd: &mut Command, assignments: &[(String, String)]) {
+        cmd.env_clear();
+        for k in &self.exported {
+            if let Some(v) = self.vars.get(k) {
+                cmd.env(k, v);
+            }
         }
-        if is_builtin(name) {
-            return env::current_exe().ok();
+        for (k, v) in assignments {
+            cmd.env(k, v);
         }
-        None
+    }
+
+    fn spawn_candidate(
+        &self,
+        prog: &Path,
+        args: &[String],
+        assignments: &[(String, String)],
+        resolved: &ResolvedRedirs,
+    ) -> io::Result<Child> {
+        let mut proc_cmd = Command::new(prog);
+        if !args.is_empty() {
+            proc_cmd.args(args);
+        }
+        self.apply_child_env(&mut proc_cmd, assignments);
+        if let Some(ref f) = resolved.stdin {
+            proc_cmd.stdin(Stdio::from(f.try_clone()?));
+        }
+        if let Some(ref f) = resolved.stdout {
+            proc_cmd.stdout(Stdio::from(f.try_clone()?));
+        }
+        if let Some(ref f) = resolved.stderr {
+            proc_cmd.stderr(Stdio::from(f.try_clone()?));
+        }
+        proc_cmd.spawn()
+    }
+
+    fn spawn_external_with_redirs(
+        &self,
+        argv: &[String],
+        path_var: &str,
+        assignments: &[(String, String)],
+        resolved: &mut ResolvedRedirs,
+        allow_builtin_subshell: bool,
+    ) -> Result<Child, i32> {
+        let name = argv[0].as_str();
+        let mut saw_denied = false;
+        let mut last_err: Option<String> = None;
+
+        if name.contains('/') {
+            match self.spawn_candidate(Path::new(name), &argv[1..], assignments, resolved) {
+                Ok(child) => return Ok(child),
+                Err(e) => {
+                    let code = if e.kind() == io::ErrorKind::NotFound {
+                        127
+                    } else {
+                        126
+                    };
+                    write_diag(
+                        &mut resolved.stderr,
+                        &format!("nilix-sh: {}: {}\n", name, e),
+                    );
+                    return Err(code);
+                }
+            }
+        }
+
+        for dir in path_var.split(':') {
+            let base = if dir.is_empty() { "." } else { dir };
+            let candidate = Path::new(base).join(name);
+            let Ok(meta) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if (meta.permissions().mode() & 0o111) == 0 {
+                saw_denied = true;
+                last_err = Some("Permission denied".to_string());
+                continue;
+            }
+            match self.spawn_candidate(&candidate, &argv[1..], assignments, resolved) {
+                Ok(child) => return Ok(child),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    saw_denied = true;
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    write_diag(
+                        &mut resolved.stderr,
+                        &format!("nilix-sh: {}: {}\n", name, e),
+                    );
+                    return Err(126);
+                }
+            }
+        }
+
+        if allow_builtin_subshell && is_builtin(name) {
+            if let Ok(self_exe) = env::current_exe() {
+                let sub_args = vec!["-c".to_string(), shell_quote_argv(argv)];
+                match self.spawn_candidate(&self_exe, &sub_args, assignments, resolved) {
+                    Ok(child) => return Ok(child),
+                    Err(e) => {
+                        write_diag(
+                            &mut resolved.stderr,
+                            &format!("nilix-sh: {}: {}\n", name, e),
+                        );
+                        return Err(126);
+                    }
+                }
+            }
+        }
+
+        if saw_denied {
+            let msg = last_err.as_deref().unwrap_or("Permission denied");
+            write_diag(
+                &mut resolved.stderr,
+                &format!("nilix-sh: {}: {}\n", name, msg),
+            );
+            Err(126)
+        } else if let Some(msg) = last_err {
+            write_diag(
+                &mut resolved.stderr,
+                &format!("nilix-sh: {}: {}\n", name, msg),
+            );
+            Err(126)
+        } else {
+            write_diag(
+                &mut resolved.stderr,
+                &format!("nilix-sh: {}: command not found\n", name),
+            );
+            Err(127)
+        }
     }
 
     fn exec_single_cmd(&mut self, raw: &SimpleCmd) -> i32 {
@@ -489,38 +595,48 @@ impl Shell {
             for (k, v) in cmd.assignments {
                 self.vars.insert(k, v);
             }
+            if !cmd.redirs.is_empty() {
+                if let Err((msg, mut err_target)) = open_redirs(None, None, &cmd.redirs) {
+                    write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
+                    return 1;
+                }
+            }
             return 0;
         }
 
         let name = cmd.argv[0].as_str();
         let eff_path = self.effective_path(&cmd.assignments);
         if is_builtin(name) {
-            return self.exec_builtin(name, &cmd.argv[1..], &cmd.redirs, &eff_path);
+            return self.exec_builtin(
+                name,
+                &cmd.argv[1..],
+                &cmd.assignments,
+                &cmd.redirs,
+                &eff_path,
+            );
         }
 
-        let Some(prog_path) = resolve_in_path_with(name, &eff_path) else {
-            eprintln!("nilix-sh: {}: command not found", name);
-            return 127;
+        let mut resolved = match open_redirs(None, None, &cmd.redirs) {
+            Ok(r) => r,
+            Err((msg, mut err_target)) => {
+                write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
+                return 1;
+            }
         };
 
-        let mut proc_cmd = Command::new(&prog_path);
-        if cmd.argv.len() > 1 {
-            proc_cmd.args(&cmd.argv[1..]);
-        }
-        for (k, v) in &self.vars {
-            proc_cmd.env(k, v);
-        }
-        for (k, v) in &cmd.assignments {
-            proc_cmd.env(k, v);
-        }
-        if let Err((msg, mut err_target)) =
-            apply_redirs_to_command(&mut proc_cmd, None, &cmd.redirs)
-        {
-            write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
-            return 1;
-        }
+        let mut child = match self.spawn_external_with_redirs(
+            &cmd.argv,
+            &eff_path,
+            &cmd.assignments,
+            &mut resolved,
+            false,
+        ) {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        drop(resolved);
 
-        match proc_cmd.status() {
+        match child.wait() {
             Ok(st) => st.code().unwrap_or(1),
             Err(e) => {
                 eprintln!("nilix-sh: {}: {}", name, e);
@@ -533,77 +649,24 @@ impl Shell {
         &mut self,
         name: &str,
         args: &[String],
+        assignments: &[(String, String)],
         redirs: &[Redir],
         eff_path: &str,
     ) -> i32 {
         // Apply input, stdout, and stderr redirections in strict left-to-right order
         // (including `2>`, `2>>`, and `2>&1`) for foreground builtins, routing any
         // setup diagnostic through the stderr destination selected so far.
-        let mut in_file: Option<File> = None;
-        let mut out_file: Option<File> = None;
-        let mut err_file: Option<File> = None;
-        for r in redirs {
-            match r {
-                Redir::Stdin(p) => match File::open(p) {
-                    Ok(f) => in_file = Some(f),
-                    Err(e) => {
-                        write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
-                        return 1;
-                    }
-                },
-                Redir::StdoutTrunc(p) => match File::create(p) {
-                    Ok(f) => out_file = Some(f),
-                    Err(e) => {
-                        write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
-                        return 1;
-                    }
-                },
-                Redir::StdoutAppend(p) => {
-                    match OpenOptions::new().create(true).append(true).open(p) {
-                        Ok(f) => out_file = Some(f),
-                        Err(e) => {
-                            write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
-                            return 1;
-                        }
-                    }
-                }
-                Redir::StderrTrunc(p) => match File::create(p) {
-                    Ok(f) => err_file = Some(f),
-                    Err(e) => {
-                        write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
-                        return 1;
-                    }
-                },
-                Redir::StderrAppend(p) => {
-                    match OpenOptions::new().create(true).append(true).open(p) {
-                        Ok(f) => err_file = Some(f),
-                        Err(e) => {
-                            write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
-                            return 1;
-                        }
-                    }
-                }
-                Redir::StderrToStdout => {
-                    if let Some(ref f) = out_file {
-                        match f.try_clone() {
-                            Ok(cloned) => err_file = Some(cloned),
-                            Err(e) => {
-                                write_diag(&mut err_file, &format!("nilix-sh: 2>&1: {}\n", e));
-                                return 1;
-                            }
-                        }
-                    } else {
-                        match sys::dup_cloexec(1) {
-                            Ok(fd) => err_file = Some(unsafe { File::from_raw_fd(fd) }),
-                            Err(e) => {
-                                write_diag(&mut err_file, &format!("nilix-sh: 2>&1: {}\n", e));
-                                return 1;
-                            }
-                        }
-                    }
-                }
+        let ResolvedRedirs {
+            stdin: in_file,
+            stdout: mut out_file,
+            stderr: mut err_file,
+        } = match open_redirs(None, None, redirs) {
+            Ok(r) => r,
+            Err((msg, mut err_target)) => {
+                write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
+                return 1;
             }
-        }
+        };
 
         let mut write_err = |s: &str| {
             if let Some(ref mut f) = err_file {
@@ -646,7 +709,7 @@ impl Shell {
                 let target = args
                     .first()
                     .cloned()
-                    .or_else(|| env::var("HOME").ok())
+                    .or_else(|| self.vars.get("HOME").cloned())
                     .unwrap_or_else(|| "/".to_string());
                 match env::set_current_dir(&target) {
                     Ok(()) => 0,
@@ -677,25 +740,48 @@ impl Shell {
                 }
             }
             "export" => {
+                if args.is_empty() {
+                    let mut pairs: Vec<(&String, &String)> = self
+                        .exported
+                        .iter()
+                        .filter_map(|k| self.vars.get(k).map(|v| (k, v)))
+                        .collect();
+                    pairs.sort_by(|a, b| a.0.cmp(b.0));
+                    for (k, v) in pairs {
+                        if let Err(e) = write_out(&format!("export {}={}\n", k, v)) {
+                            write_err(&format!("export: write error: {}\n", e));
+                            return 1;
+                        }
+                    }
+                    return 0;
+                }
                 for a in args {
                     if let Some((k, v)) = a.split_once('=') {
-                        env::set_var(k, v);
                         self.vars.insert(k.to_string(), v.to_string());
-                    } else if let Some(v) = self.vars.get(a) {
-                        env::set_var(a, v);
+                        self.exported.insert(k.to_string());
+                    } else {
+                        self.exported.insert(a.to_string());
                     }
                 }
                 0
             }
             "unset" => {
                 for a in args {
-                    env::remove_var(a);
                     self.vars.remove(a);
+                    self.exported.remove(a);
                 }
                 0
             }
             "env" => {
-                let mut pairs: Vec<(String, String)> = env::vars().collect();
+                let mut map: HashMap<String, String> = self
+                    .exported
+                    .iter()
+                    .filter_map(|k| self.vars.get(k).map(|v| (k.clone(), v.clone())))
+                    .collect();
+                for (k, v) in assignments {
+                    map.insert(k.clone(), v.clone());
+                }
+                let mut pairs: Vec<(String, String)> = map.into_iter().collect();
                 pairs.sort_by(|a, b| a.0.cmp(&b.0));
                 for (k, v) in pairs {
                     if let Err(e) = write_out(&format!("{}={}\n", k, v)) {
@@ -931,15 +1017,25 @@ fn write_diag(err_file: &mut Option<File>, msg: &str) {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
 fn resolve_in_path_with(cmd: &str, path_var: &str) -> Option<PathBuf> {
     if cmd.contains('/') {
         let p = PathBuf::from(cmd);
-        return if p.is_file() { Some(p) } else { None };
+        return if is_executable_file(&p) {
+            Some(p)
+        } else {
+            None
+        };
     }
     for dir in path_var.split(':') {
         let base = if dir.is_empty() { "." } else { dir };
         let candidate = Path::new(base).join(cmd);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -953,20 +1049,25 @@ fn shell_quote_argv(argv: &[String]) -> String {
         .join(" ")
 }
 
-fn apply_redirs_to_command(
-    cmd: &mut Command,
+struct ResolvedRedirs {
+    stdin: Option<File>,
+    stdout: Option<File>,
+    stderr: Option<File>,
+}
+
+fn open_redirs(
+    initial_stdin: Option<File>,
     initial_stdout: Option<File>,
     redirs: &[Redir],
-) -> Result<(), (String, Option<File>)> {
+) -> Result<ResolvedRedirs, (String, Option<File>)> {
+    let mut cur_stdin: Option<File> = initial_stdin;
     let mut cur_stdout: Option<File> = initial_stdout;
     let mut cur_stderr: Option<File> = None;
 
     for r in redirs {
         match r {
             Redir::Stdin(p) => match File::open(p) {
-                Ok(f) => {
-                    cmd.stdin(Stdio::from(f));
-                }
+                Ok(f) => cur_stdin = Some(f),
                 Err(e) => return Err((format!("{}: {}", p, e), cur_stderr)),
             },
             Redir::StdoutTrunc(p) => match File::create(p) {
@@ -1001,13 +1102,11 @@ fn apply_redirs_to_command(
         }
     }
 
-    if let Some(out_f) = cur_stdout {
-        cmd.stdout(Stdio::from(out_f));
-    }
-    if let Some(err_f) = cur_stderr {
-        cmd.stderr(Stdio::from(err_f));
-    }
-    Ok(())
+    Ok(ResolvedRedirs {
+        stdin: cur_stdin,
+        stdout: cur_stdout,
+        stderr: cur_stderr,
+    })
 }
 
 fn tokenize(input: &str) -> Result<Vec<Token>, String> {
@@ -1188,7 +1287,7 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<ListEntry>, String> {
                     idx += 1;
                 }
                 Token::Pipe => {
-                    if cur.argv.is_empty() && cur.assignments.is_empty() {
+                    if cur.argv.is_empty() && cur.assignments.is_empty() && cur.redirs.is_empty() {
                         return Err("unexpected '|'".to_string());
                     }
                     cmds.push(cur);
@@ -1209,7 +1308,8 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<ListEntry>, String> {
                         _ => ListOp::Always,
                     };
                     idx += 1;
-                    if !cur.argv.is_empty() || !cur.assignments.is_empty() {
+                    if !cur.argv.is_empty() || !cur.assignments.is_empty() || !cur.redirs.is_empty()
+                    {
                         cmds.push(cur);
                     }
                     if !cmds.is_empty() {
@@ -1230,7 +1330,7 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<ListEntry>, String> {
                 }
             }
         }
-        if !cur.argv.is_empty() || !cur.assignments.is_empty() {
+        if !cur.argv.is_empty() || !cur.assignments.is_empty() || !cur.redirs.is_empty() {
             cmds.push(cur);
         }
         if !cmds.is_empty() {
@@ -1648,6 +1748,108 @@ mod tests {
             "external setup error missing from redirected stderr: {}",
             e_diag
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_unexported_vars_nonexec_path_shadowing_and_empty_or_missing_redirs() {
+        let dir = env::temp_dir().join(format!("nilix-sh-posix-edge-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        let dir_noexec = dir.join("noexec_bin");
+        let dir_exec = dir.join("exec_bin");
+        fs::create_dir_all(&dir_noexec).unwrap();
+        fs::create_dir_all(&dir_exec).unwrap();
+
+        // 1. Unexported shell variable (via assignment or `read`) must NOT leak to external commands.
+        let secret_in = dir.join("secret.in");
+        fs::write(&secret_in, "top-secret\n").unwrap();
+        let env_out = dir.join("env.out");
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+        assert_eq!(sh.run_line("PRIVATE_ASSIGN=hidden"), 0);
+        assert_eq!(
+            sh.run_line(&format!("read PRIVATE_READ < {}", secret_in.display())),
+            0
+        );
+        assert_eq!(sh.run_line("export PUBLIC_EXPORT=visible"), 0);
+        assert_eq!(
+            sh.run_line(&format!(
+                "SCOPED_ONLY=once /bin/sh -c 'echo \"$PRIVATE_ASSIGN|$PRIVATE_READ|$PUBLIC_EXPORT|$SCOPED_ONLY\"' > {}",
+                env_out.display()
+            )),
+            0
+        );
+        assert_eq!(fs::read_to_string(&env_out).unwrap(), "||visible|once\n");
+        // Prefix assignment must not persist into subsequent commands.
+        assert_eq!(
+            sh.run_line(&format!(
+                "/bin/sh -c 'echo \"$SCOPED_ONLY\"' > {}",
+                env_out.display()
+            )),
+            0
+        );
+        assert_eq!(fs::read_to_string(&env_out).unwrap(), "\n");
+
+        // 2. Non-executable regular file in earlier PATH dir must NOT shadow executable in later dir.
+        let shadowed = dir_noexec.join("dup_tool");
+        let real_bin = dir_exec.join("dup_tool");
+        let only_denied = dir_noexec.join("denied_only");
+        fs::write(&shadowed, "#!/bin/sh\necho wrong\n").unwrap();
+        fs::set_permissions(&shadowed, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&real_bin, "#!/bin/sh\necho real-exec-ok\n").unwrap();
+        fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&only_denied, "#!/bin/sh\necho denied\n").unwrap();
+        fs::set_permissions(&only_denied, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let tool_out = dir.join("dup.out");
+        let rc_ok = sh.run_line(&format!(
+            "PATH={}:{} dup_tool > {}",
+            dir_noexec.display(),
+            dir_exec.display(),
+            tool_out.display()
+        ));
+        assert_eq!(rc_ok, 0);
+        assert_eq!(fs::read_to_string(&tool_out).unwrap(), "real-exec-ok\n");
+
+        // When all matching PATH candidates are denied, status must be 126 and diag routed to `2>`.
+        let denied_err = dir.join("denied.err");
+        let rc_denied = sh.run_line(&format!(
+            "PATH={}:{} denied_only 2>{}",
+            dir_noexec.display(),
+            dir_exec.display(),
+            denied_err.display()
+        ));
+        assert_eq!(rc_denied, 126);
+        assert!(fs::read_to_string(&denied_err)
+            .unwrap()
+            .contains("denied_only"));
+
+        // 3. Redirection-only command `>log` truncates existing file; `missing 2>err` captures 127 diag.
+        let trunc_log = dir.join("trunc.log");
+        fs::write(&trunc_log, "stale-content\n").unwrap();
+        assert_eq!(sh.run_line(&format!("> {}", trunc_log.display())), 0);
+        assert_eq!(fs::read_to_string(&trunc_log).unwrap(), "");
+
+        let missing_err = dir.join("missing.err");
+        let rc_missing = sh.run_line(&format!(
+            "__nilix_missing_tool__ 2>{}",
+            missing_err.display()
+        ));
+        assert_eq!(rc_missing, 127);
+        assert!(fs::read_to_string(&missing_err)
+            .unwrap()
+            .contains("command not found"));
+
+        // Pipeline missing stage must also route its 127 diagnostic to its `2>` file.
+        let pipe_missing_err = dir.join("pipe_missing.err");
+        let rc_pipe_missing = sh.run_line(&format!(
+            "/bin/echo hi | __nilix_missing_pipe_tool__ 2>{}",
+            pipe_missing_err.display()
+        ));
+        assert_eq!(rc_pipe_missing, 127);
+        assert!(fs::read_to_string(&pipe_missing_err)
+            .unwrap()
+            .contains("command not found"));
 
         let _ = fs::remove_dir_all(&dir);
     }

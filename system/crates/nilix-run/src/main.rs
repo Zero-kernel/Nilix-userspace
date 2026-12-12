@@ -762,19 +762,39 @@ fn remove_created_cgroups_with_retry_under(
 ) -> Result<(), String> {
     let pending_path = state_root.join(".pending_cgroups");
     let mut candidates: Vec<String> = Vec::new();
+    let mut pending_existed = false;
 
-    if let Ok(raw) = fs::read_to_string(&pending_path) {
-        if let Ok(v) = parse_json(&raw) {
-            let recorded_boot = v.get("bootId").and_then(JsonValue::as_str).unwrap_or("");
+    match fs::read_to_string(&pending_path) {
+        Ok(raw) => {
+            pending_existed = true;
+            let v =
+                parse_json(&raw).map_err(|e| format!("parse {}: {}", pending_path.display(), e))?;
+            let recorded_boot = v
+                .get("bootId")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| format!("missing bootId in {}", pending_path.display()))?;
+            let arr = v
+                .get("dirs")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| format!("missing dirs array in {}", pending_path.display()))?;
+            if current_boot_id.is_empty() {
+                return Err(format!(
+                    "cannot reconcile {} without a valid current bootId",
+                    pending_path.display()
+                ));
+            }
             if !recorded_boot.is_empty() && recorded_boot == current_boot_id {
-                if let Some(arr) = v.get("dirs").and_then(JsonValue::as_array) {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            candidates.push(s.to_string());
-                        }
-                    }
+                for item in arr {
+                    let s = item.as_str().ok_or_else(|| {
+                        format!("non-string entry in {} dirs", pending_path.display())
+                    })?;
+                    candidates.push(s.to_string());
                 }
             }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("read {}: {}", pending_path.display(), e));
         }
     }
 
@@ -809,7 +829,13 @@ fn remove_created_cgroups_with_retry_under(
     }
 
     if still_busy.is_empty() {
-        let _ = fs::remove_file(&pending_path);
+        if pending_existed {
+            match fs::remove_file(&pending_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("remove {}: {}", pending_path.display(), e)),
+            }
+        }
         return Ok(());
     }
     if current_boot_id.is_empty() {
@@ -866,6 +892,35 @@ fn remove_created_cgroups_with_retry(
     )
 }
 
+fn plan_cgroup_dirs_under(cgroup_root: &Path, rel: &str) -> Result<Vec<String>, String> {
+    let mut cur = cgroup_root.to_path_buf();
+    let mut planned_shallow_to_deep: Vec<PathBuf> = Vec::new();
+    for part in rel.split('/') {
+        cur.push(part);
+        match fs::metadata(&cur) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "cgroup path {} exists and is not a directory",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                planned_shallow_to_deep.push(cur.clone());
+            }
+            Err(e) => {
+                return Err(format!("stat cgroup dir {}: {}", cur.display(), e));
+            }
+        }
+    }
+    Ok(planned_shallow_to_deep
+        .into_iter()
+        .rev()
+        .map(|p| p.display().to_string())
+        .collect())
+}
+
 fn create_cgroup_dirs_under(
     cgroup_root: &Path,
     rel: &str,
@@ -910,7 +965,16 @@ fn cleanup_container_dir(
     boot_id: &str,
     created_cgroups: &[String],
 ) {
-    let _state_lock = StateLock::acquire(state_root).ok();
+    let _state_lock = match StateLock::acquire(state_root) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "nilix-run: retaining container state because state lock failed: {}",
+                e
+            );
+            return;
+        }
+    };
     if let Some(m) = overlay_merged {
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
@@ -1423,9 +1487,11 @@ fn cmd_run(
 
     // Place child into its configured cgroup in the launcher's namespace and
     // verify membership before signaling the child to unshare and exec.
-    // Hold `StateLock` across directory creation + PID placement so an exiting
-    // sibling sharing the same `cgroupsPath` cannot remove the empty directory
-    // before our child joins it.
+    // Hold `StateLock` across planning, persisting ownership in `state.json`,
+    // directory creation, and PID placement so (a) an exiting sibling sharing
+    // the same `cgroupsPath` cannot remove the empty directory before our child
+    // joins it, and (b) if the launcher exits before publishing `running`,
+    // same-boot recovery already knows every cgroup directory to clean up.
     if let Some(ref cg) = spec.cgroups_path {
         let placement_res = {
             let _state_lock = match StateLock::acquire(state_root) {
@@ -1445,7 +1511,41 @@ fn cmd_run(
                     return 1;
                 }
             };
-            setup_cgroup(cg, child_pid)
+            let rel = cg.trim_start_matches('/');
+            if rel.is_empty()
+                || rel
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                Err((format!("invalid cgroupsPath '{}'", cg), Vec::new()))
+            } else {
+                match plan_cgroup_dirs_under(Path::new(CGROUP_FS_ROOT), rel) {
+                    Ok(planned_dirs) => {
+                        if !planned_dirs.is_empty() {
+                            state.created_cgroup_dirs = planned_dirs;
+                            if let Err(e) = write_state(&state_dir, &state) {
+                                state.created_cgroup_dirs.clear();
+                                Err((
+                                    format!("persist planned cgroup ownership: {}", e),
+                                    Vec::new(),
+                                ))
+                            } else {
+                                let res = setup_cgroup(cg, child_pid);
+                                if let Ok((_, ref created_dirs)) = res {
+                                    if *created_dirs != state.created_cgroup_dirs {
+                                        state.created_cgroup_dirs = created_dirs.clone();
+                                        let _ = write_state(&state_dir, &state);
+                                    }
+                                }
+                                res
+                            }
+                        } else {
+                            setup_cgroup(cg, child_pid)
+                        }
+                    }
+                    Err(e) => Err((e, Vec::new())),
+                }
+            }
         };
         match placement_res {
             Ok((host_cg, created_dirs)) => {
@@ -1552,49 +1652,60 @@ fn cmd_run(
     };
 
     // Retain ownership of the container ID reservation (`launcher_pid` still set)
-    // and hold the state-root lock throughout teardown so a concurrent `delete` or
-    // `run` cannot race with overlay unmount, cgroup cleanup, or directory removal.
-    {
-        let _state_lock = StateLock::acquire(state_root).ok();
-        if let Some(ref m) = overlay_merged {
-            let _ = sys::umount_fs(m, MNT_DETACH);
-        }
-        if keep_state {
-            state.status = "stopped".to_string();
-            state.pid = 0;
-            state.pid_start_time = 0;
-            state.launcher_pid = 0;
-            state.launcher_start_time = 0;
-            if let Err(e) = write_state(&state_dir, &state) {
-                eprintln!("nilix-run: failed to publish stopped state: {}", e);
-                if exit_code == 0 {
-                    exit_code = 1;
-                }
+    // and require the state-root lock throughout teardown so a concurrent
+    // `delete` or `run` cannot race with overlay unmount, `.pending_cgroups`
+    // updates, or directory removal.
+    match StateLock::acquire(state_root) {
+        Ok(_state_lock) => {
+            if let Some(ref m) = overlay_merged {
+                let _ = sys::umount_fs(m, MNT_DETACH);
             }
-        } else {
-            match remove_created_cgroups_with_retry(
-                state_root,
-                &state.boot_id,
-                &state.created_cgroup_dirs,
-            ) {
-                Ok(()) => {
-                    let _ = fs::remove_dir_all(&state_dir);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "nilix-run: failed to persist pending cgroup cleanup (retaining state for retry): {}",
-                        e
-                    );
-                    state.status = "stopped".to_string();
-                    state.pid = 0;
-                    state.pid_start_time = 0;
-                    state.launcher_pid = 0;
-                    state.launcher_start_time = 0;
-                    let _ = write_state(&state_dir, &state);
+            if keep_state {
+                state.status = "stopped".to_string();
+                state.pid = 0;
+                state.pid_start_time = 0;
+                state.launcher_pid = 0;
+                state.launcher_start_time = 0;
+                if let Err(e) = write_state(&state_dir, &state) {
+                    eprintln!("nilix-run: failed to publish stopped state: {}", e);
                     if exit_code == 0 {
                         exit_code = 1;
                     }
                 }
+            } else {
+                match remove_created_cgroups_with_retry(
+                    state_root,
+                    &state.boot_id,
+                    &state.created_cgroup_dirs,
+                ) {
+                    Ok(()) => {
+                        let _ = fs::remove_dir_all(&state_dir);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "nilix-run: failed to persist pending cgroup cleanup (retaining state for retry): {}",
+                            e
+                        );
+                        state.status = "stopped".to_string();
+                        state.pid = 0;
+                        state.pid_start_time = 0;
+                        state.launcher_pid = 0;
+                        state.launcher_start_time = 0;
+                        let _ = write_state(&state_dir, &state);
+                        if exit_code == 0 {
+                            exit_code = 1;
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "nilix-run: failed to acquire state lock during teardown (retaining state for recovery): {}",
+                e
+            );
+            if exit_code == 0 {
+                exit_code = 1;
             }
         }
     }
@@ -2344,7 +2455,9 @@ mod tests {
         let existing_parent = base.join("preexisting");
         fs::create_dir_all(&existing_parent).unwrap();
 
+        let planned = plan_cgroup_dirs_under(&base, "preexisting/sub/ctr").unwrap();
         let (leaf, created) = create_cgroup_dirs_under(&base, "preexisting/sub/ctr").unwrap();
+        assert_eq!(planned, created);
         assert_eq!(leaf, base.join("preexisting/sub/ctr"));
         assert_eq!(
             created,
@@ -2396,6 +2509,30 @@ mod tests {
             remove_created_cgroups_with_retry_under(&state_root, &base, "", &created_three)
                 .is_err(),
             "busy cgroup without valid boot_id must propagate Err"
+        );
+
+        // Unreadable or malformed `.pending_cgroups` journal MUST propagate Err
+        // and leave the journal file intact (never unlink it).
+        let journal = state_root.join(".pending_cgroups");
+        fs::write(&journal, "{not-valid-json").unwrap();
+        assert!(
+            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &[]).is_err(),
+            "malformed pending journal must fail without unlinking"
+        );
+        assert!(
+            journal.is_file(),
+            "malformed pending journal must be preserved"
+        );
+        let _ = fs::remove_file(&journal);
+        // Simulate read failure by replacing journal path with a directory.
+        fs::create_dir(&journal).unwrap();
+        assert!(
+            remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &[]).is_err(),
+            "unreadable pending journal must fail without unlinking"
+        );
+        assert!(
+            journal.is_dir(),
+            "unreadable pending journal entry must remain untouched"
         );
 
         let _ = fs::remove_dir_all(&base);
