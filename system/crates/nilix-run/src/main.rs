@@ -295,7 +295,8 @@ fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<(), String> {
         .write(true)
         .open(&procs_path)
         .map_err(|e| format!("open {}: {}", procs_path.display(), e))?;
-    writeln!(f, "{}", pid)
+    let payload = format!("{}\n", pid);
+    f.write_all(payload.as_bytes())
         .map_err(|e| format!("write pid {} to {}: {}", pid, procs_path.display(), e))?;
     f.flush()
         .map_err(|e| format!("flush {}: {}", procs_path.display(), e))?;
