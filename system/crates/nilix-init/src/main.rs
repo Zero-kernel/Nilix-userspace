@@ -488,6 +488,12 @@ struct BootSequencer {
     waiting_oneshot: Option<String>,
 }
 
+fn is_oneshot_boot_pending(svc: &ManagedService) -> bool {
+    svc.unit.service_type == ServiceType::Oneshot
+        && !svc.manually_stopped
+        && (svc.state == ServiceState::Running || svc.next_restart_at.is_some())
+}
+
 impl BootSequencer {
     fn new(order: &[String], services: &BTreeMap<String, ManagedService>) -> Self {
         let queue = order
@@ -503,13 +509,11 @@ impl BootSequencer {
 
     /// Advance enabled boot-time units in topological order without blocking
     /// PID 1's control/reaping/signal loop. Returns `true` once all enabled
-    /// boot units have started and every boot-time oneshot has completed.
+    /// boot units have started and every boot-time oneshot has completed (or
+    /// exhausted retries / been stopped).
     fn advance(&mut self, services: &mut BTreeMap<String, ManagedService>) -> bool {
         if let Some(ref waiting) = self.waiting_oneshot {
-            let still_running = services
-                .get(waiting)
-                .is_some_and(|s| s.state == ServiceState::Running);
-            if still_running {
+            if services.get(waiting).is_some_and(is_oneshot_boot_pending) {
                 return false;
             }
             self.waiting_oneshot = None;
@@ -519,12 +523,9 @@ impl BootSequencer {
                 if svc.manually_stopped {
                     continue;
                 }
-                if svc.state == ServiceState::Running {
-                    if svc.unit.service_type == ServiceType::Oneshot {
-                        self.waiting_oneshot = Some(name);
-                        return false;
-                    }
-                    continue;
+                if is_oneshot_boot_pending(svc) {
+                    self.waiting_oneshot = Some(name);
+                    return false;
                 }
                 if svc.state != ServiceState::Stopped {
                     continue;
@@ -1246,6 +1247,18 @@ mod tests {
             services["flaky"].next_restart_at.is_some(),
             "failed oneshot with restart=on-failure must schedule retry"
         );
+        // BootSequencer must keep waiting while `flaky` has a pending retry.
+        let mut retry_boot = BootSequencer {
+            queue: std::collections::VecDeque::from(vec!["flaky".to_string()]),
+            waiting_oneshot: None,
+        };
+        assert!(
+            !retry_boot.advance(&mut services),
+            "pending oneshot retry must block boot readiness and dependants"
+        );
+        // Clearing pending retry (e.g. exhausted or stopped) allows boot to complete.
+        services.get_mut("flaky").unwrap().next_restart_at = None;
+        assert!(retry_boot.advance(&mut services));
 
         // 3. Boot queue honors `stop` received before a unit's turn AND waits for
         // a later oneshot that was started early via control socket.

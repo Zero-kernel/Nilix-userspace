@@ -69,18 +69,20 @@ impl OciSpec {
                 if user_val.as_object().is_none() {
                     return Err("process.user must be an object".to_string());
                 }
-                let uid = match user_val.get("uid") {
-                    None | Some(JsonValue::Null) => 0u32,
-                    Some(v) => v.as_u32_exact().ok_or_else(|| {
-                        "process.user.uid must be an integer in 0..=4294967295".to_string()
-                    })?,
-                };
-                let gid = match user_val.get("gid") {
-                    None | Some(JsonValue::Null) => 0u32,
-                    Some(v) => v.as_u32_exact().ok_or_else(|| {
-                        "process.user.gid must be an integer in 0..=4294967295".to_string()
-                    })?,
-                };
+                let uid = user_val
+                    .get("uid")
+                    .and_then(JsonValue::as_u32_exact)
+                    .ok_or_else(|| {
+                        "process.user.uid is required and must be an integer in 0..=4294967295"
+                            .to_string()
+                    })?;
+                let gid = user_val
+                    .get("gid")
+                    .and_then(JsonValue::as_u32_exact)
+                    .ok_or_else(|| {
+                        "process.user.gid is required and must be an integer in 0..=4294967295"
+                            .to_string()
+                    })?;
                 let mut extra_gids_vec = Vec::new();
                 if let Some(v) = user_val.get("additionalGids") {
                     if !matches!(v, JsonValue::Null) {
@@ -1009,6 +1011,9 @@ fn remove_created_cgroups_with_retry_under(
 ) -> Result<(), String> {
     let pending_path = state_root.join(".pending_cgroups");
     let mut candidates: Vec<TrackedCgroupDir> = Vec::new();
+    // Preserve legacy string-only paths from an earlier journal format within
+    // the same boot without blindly removing them or breaking ordinary runs.
+    let mut legacy_unverified: Vec<String> = Vec::new();
     let mut pending_existed = false;
 
     match fs::read_to_string(&pending_path) {
@@ -1032,13 +1037,20 @@ fn remove_created_cgroups_with_retry_under(
             }
             if !recorded_boot.is_empty() && recorded_boot == current_boot_id {
                 for item in arr {
-                    let tracked = TrackedCgroupDir::from_json_value(item).ok_or_else(|| {
-                        format!(
+                    if let Some(tracked) = TrackedCgroupDir::from_json_value(item) {
+                        candidates.push(tracked);
+                    } else if let Some(legacy_path) = item.as_str() {
+                        if Path::new(legacy_path).exists()
+                            && !legacy_unverified.iter().any(|p| p == legacy_path)
+                        {
+                            legacy_unverified.push(legacy_path.to_string());
+                        }
+                    } else {
+                        return Err(format!(
                             "malformed tracked cgroup entry in {} dirs",
                             pending_path.display()
-                        )
-                    })?;
-                    candidates.push(tracked);
+                        ));
+                    }
                 }
             }
         }
@@ -1055,7 +1067,7 @@ fn remove_created_cgroups_with_retry_under(
     }
 
     if candidates.is_empty() {
-        if pending_existed {
+        if pending_existed && legacy_unverified.is_empty() {
             match fs::remove_file(&pending_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1110,7 +1122,7 @@ fn remove_created_cgroups_with_retry_under(
         }
     }
 
-    if still_busy.is_empty() {
+    if still_busy.is_empty() && legacy_unverified.is_empty() {
         if pending_existed {
             match fs::remove_file(&pending_path) {
                 Ok(()) => {}
@@ -1127,20 +1139,19 @@ fn remove_created_cgroups_with_retry_under(
         ));
     }
 
+    let mut dirs_json: Vec<JsonValue> = still_busy
+        .iter()
+        .map(TrackedCgroupDir::to_json_value)
+        .collect();
+    for legacy in legacy_unverified {
+        dirs_json.push(JsonValue::String(legacy));
+    }
     let mut map = BTreeMap::new();
     map.insert(
         "bootId".into(),
         JsonValue::String(current_boot_id.to_string()),
     );
-    map.insert(
-        "dirs".into(),
-        JsonValue::Array(
-            still_busy
-                .iter()
-                .map(TrackedCgroupDir::to_json_value)
-                .collect(),
-        ),
-    );
+    map.insert("dirs".into(), JsonValue::Array(dirs_json));
     let tmp = state_root.join(format!(".pending_cgroups.tmp.{}", sys::pid()));
     let payload = format!("{}\n", JsonValue::Object(map).to_json_string());
     {
@@ -1417,30 +1428,35 @@ fn setup_cgroup(
 }
 
 /// Apply the OCI `process.user` credentials (`uid`, `gid`, `additionalGids`)
-/// before `execve` and verify that the resulting process credentials match
-/// exactly so the container never inherits mismatched primary or supplementary
-/// groups from the launcher.
+/// before `execve` only when the current credentials differ (avoiding
+/// unnecessary `CAP_SETGID`/`CAP_SETUID` syscalls when credentials already
+/// match), and verify the final credentials unconditionally.
 fn apply_container_credentials(uid: u32, gid: u32, additional_gids: &[u32]) -> Result<(), String> {
-    if sys::euid() == 0 {
+    let cur_groups = sys::get_groups().map_err(|e| format!("getgroups() failed: {}", e))?;
+    if cur_groups != additional_gids {
         sys::set_groups(additional_gids)
             .map_err(|e| format!("setgroups({:?}) failed: {}", additional_gids, e))?;
+    }
+    if sys::gid() != gid || sys::egid() != gid {
         sys::set_gid(gid).map_err(|e| format!("setgid({}) failed: {}", gid, e))?;
+    }
+    if sys::uid() != uid || sys::euid() != uid {
         sys::set_uid(uid).map_err(|e| format!("setuid({}) failed: {}", uid, e))?;
     }
-    let cur_uid = sys::uid();
-    let cur_euid = sys::euid();
-    let cur_gid = sys::gid();
-    let cur_egid = sys::egid();
-    let cur_groups = sys::get_groups().map_err(|e| format!("getgroups() failed: {}", e))?;
-    if cur_uid != uid
-        || cur_euid != uid
-        || cur_gid != gid
-        || cur_egid != gid
-        || cur_groups != additional_gids
+    let final_uid = sys::uid();
+    let final_euid = sys::euid();
+    let final_gid = sys::gid();
+    let final_egid = sys::egid();
+    let final_groups = sys::get_groups().map_err(|e| format!("getgroups() failed: {}", e))?;
+    if final_uid != uid
+        || final_euid != uid
+        || final_gid != gid
+        || final_egid != gid
+        || final_groups != additional_gids
     {
         return Err(format!(
             "container credentials mismatch: requested uid={} gid={} groups={:?}, effective uid={}/{} gid={}/{} groups={:?}",
-            uid, gid, additional_gids, cur_uid, cur_euid, cur_gid, cur_egid, cur_groups
+            uid, gid, additional_gids, final_uid, final_euid, final_gid, final_egid, final_groups
         ));
     }
     Ok(())
@@ -1508,14 +1524,26 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<TrackedCgroup
         .and_then(JsonValue::as_i64)
         .unwrap_or(0) as i32;
     let launcher_start_time = parse_u64_field(&v, "launcherStartTime");
-    // Only confirmed `createdCgroupDirs` (each bound to `(dev, ino)`) are
-    // eligible for cleanup; unconfirmed `plannedCgroupDirs` are never removed.
+    // Confirmed `createdCgroupDirs` (bound to `(dev, ino)`) are eligible for
+    // automatic removal. Unconfirmed `plannedCgroupDirs` from an interrupted
+    // creation whose paths still exist on disk represent unresolved ownership:
+    // never delete them blindly, and surface them so recovery info is retained.
     let created_cgroups: Vec<TrackedCgroupDir> = v
         .get("createdCgroupDirs")
         .and_then(JsonValue::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(TrackedCgroupDir::from_json_value)
+                .collect()
+        })
+        .unwrap_or_default();
+    let planned_cgroups: Vec<String> = v
+        .get("plannedCgroupDirs")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(ToString::to_string)
                 .collect()
         })
         .unwrap_or_default();
@@ -1535,7 +1563,8 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<TrackedCgroup
     // or authorizing cleanup — another PID namespace would see ESRCH for live
     // container processes.
     if !from_prior_boot {
-        if !created_cgroups.is_empty() && current_boot_id.is_none() {
+        if (!created_cgroups.is_empty() || !planned_cgroups.is_empty()) && current_boot_id.is_none()
+        {
             return Err(format!(
                 "container '{}' has tracked cgroups but kernel boot_id is unreadable; refusing delete",
                 id
@@ -1564,6 +1593,23 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<TrackedCgroup
     } else {
         Vec::new()
     };
+
+    if boot_matches_current && !planned_cgroups.is_empty() {
+        let confirmed_paths: HashSet<&str> =
+            cgroups_to_remove.iter().map(|c| c.path.as_str()).collect();
+        let unresolved_existing: Vec<&str> = planned_cgroups
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !confirmed_paths.contains(p) && Path::new(p).exists())
+            .collect();
+        if !unresolved_existing.is_empty() {
+            return Err(format!(
+                "container '{}' has unresolved planned cgroup dir(s) still present on disk without confirmed ownership ({}); retaining state for manual recovery",
+                id,
+                unresolved_existing.join(", ")
+            ));
+        }
+    }
 
     let (child_alive, launcher_alive) = if from_prior_boot {
         (false, false)
@@ -2633,6 +2679,18 @@ mod tests {
                 "mistyped user object",
                 r#"{"process":{"args":["/bin/sh"],"user":"nobody"},"root":{"path":"rootfs"}}"#,
             ),
+            (
+                "null uid in explicit user object",
+                r#"{"process":{"args":["/bin/sh"],"user":{"uid":null,"gid":0}},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "missing uid in explicit user object",
+                r#"{"process":{"args":["/bin/sh"],"user":{"gid":0}},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "missing gid in explicit user object",
+                r#"{"process":{"args":["/bin/sh"],"user":{"uid":0}},"root":{"path":"rootfs"}}"#,
+            ),
         ] {
             assert!(
                 OciSpec::parse(json).is_err(),
@@ -2985,9 +3043,17 @@ mod tests {
             created_cgroup_dirs: created_b.clone(),
         };
         let ctr_b_dir = publish_initial_state_dir(&state_root_b, "ctr-b", &ctr_b_state).unwrap();
-        // A's `check_deletable_state` returns ONLY confirmed `created_cgroup_dirs` (empty).
-        let a_deletable = check_deletable_state(&ctr_a_dir, "ctr-a").unwrap();
-        assert!(a_deletable.is_empty());
+        // Because `shared/g` now exists on disk while A only has unconfirmed
+        // `plannedCgroupDirs`, A's same-boot recovery refuses to delete either
+        // B's host directory or A's recovery record until ownership is resolved.
+        let real_boot = read_boot_id().expect("boot_id");
+        let mut ctr_a_real_boot = ctr_a_state.clone();
+        ctr_a_real_boot.boot_id = real_boot;
+        write_state(&ctr_a_dir, &ctr_a_real_boot).unwrap();
+        assert!(
+            check_deletable_state(&ctr_a_dir, "ctr-a").is_err(),
+            "unresolved existing planned cgroup dirs must retain state and surface error"
+        );
         // Even a stale confirmed record with a mismatched inode MUST NOT delete B's dir.
         let stale_wrong_ino = vec![TrackedCgroupDir {
             path: created_b[0].path.clone(),
@@ -3006,7 +3072,6 @@ mod tests {
             base.join("shared/g").is_dir(),
             "stale/mismatched inode record must preserve ctr-b's cgroup across state roots"
         );
-        let _ = fs::remove_dir_all(&ctr_a_dir);
         // Deleting ctr-b removes `shared/g` and `shared` once B cleans up its confirmed inodes.
         remove_created_cgroups_with_retry_under(
             &state_root_b,
@@ -3019,6 +3084,38 @@ mod tests {
         let _ = fs::remove_dir_all(&ctr_b_dir);
         assert!(!base.join("shared/g").exists());
         assert!(!base.join("shared").exists());
+        // Once `shared/g` no longer exists, ctr-a's unconfirmed plan is resolved and deletable.
+        assert!(check_deletable_state(&ctr_a_dir, "ctr-a")
+            .unwrap()
+            .is_empty());
+        let _ = fs::remove_dir_all(&ctr_a_dir);
+
+        // Legacy string-only `.pending_cgroups` journal from a preceding release
+        // within the same boot must be preserved without breaking ordinary runs.
+        let legacy_dir = base.join("legacy_busy");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_journal = state_root.join(".pending_cgroups");
+        fs::write(
+            &legacy_journal,
+            format!(
+                "{{\"bootId\":\"boot-A\",\"dirs\":[\"{}\"]}}\n",
+                legacy_dir.display()
+            ),
+        )
+        .unwrap();
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[])
+            .expect("legacy string journal must not break ordinary runs");
+        assert!(
+            legacy_dir.is_dir(),
+            "unverified legacy dir must not be deleted"
+        );
+        assert!(legacy_journal.is_file(), "legacy journal must be preserved");
+        let _ = fs::remove_dir(&legacy_dir);
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", None, &[]).unwrap();
+        assert!(
+            !legacy_journal.exists(),
+            "journal removed once legacy path no longer exists"
+        );
 
         // Failing to persist busy cgroups (e.g. missing boot_id) MUST return Err.
         let (_, created_three) = create_cgroup_dirs_under(&base, "busy/leaf").unwrap();

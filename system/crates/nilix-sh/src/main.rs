@@ -17,7 +17,8 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -59,7 +60,6 @@ struct SimpleCmd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pipeline {
     cmds: Vec<SimpleCmd>,
-    background: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +73,12 @@ enum ListOp {
 struct ListEntry {
     op: ListOp,
     pipeline: Pipeline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AndOrList {
+    entries: Vec<ListEntry>,
+    background: bool,
 }
 
 enum TrackedChild {
@@ -313,7 +319,26 @@ impl Shell {
             }
         };
 
-        for (idx, entry) in list.iter().enumerate() {
+        for and_or in &list {
+            if and_or.background {
+                self.last_status = self.exec_background_and_or(and_or);
+                if self.errexit && self.last_status != 0 {
+                    self.should_exit = Some(self.last_status);
+                    break;
+                }
+            } else {
+                self.exec_and_or_fg(&and_or.entries);
+                if self.should_exit.is_some() {
+                    break;
+                }
+            }
+        }
+        self.reap_finished_jobs();
+        self.last_status
+    }
+
+    fn exec_and_or_fg(&mut self, entries: &[ListEntry]) -> i32 {
+        for (idx, entry) in entries.iter().enumerate() {
             let should_run = match entry.op {
                 ListOp::Always => true,
                 ListOp::And => self.last_status == 0,
@@ -328,7 +353,7 @@ impl Shell {
             }
             // POSIX `set -e` ignores failures of commands guarded by a following `&&` or `||`,
             // while still exiting if the final command in an AND/OR list fails.
-            let guarded_by_and_or = list
+            let guarded_by_and_or = entries
                 .get(idx + 1)
                 .is_some_and(|next| matches!(next.op, ListOp::And | ListOp::Or));
             if self.errexit && self.last_status != 0 && !guarded_by_and_or {
@@ -336,8 +361,175 @@ impl Shell {
                 break;
             }
         }
-        self.reap_finished_jobs();
         self.last_status
+    }
+
+    fn exec_external_in_place(&self, cmd: &SimpleCmd) -> ! {
+        let mut resolved = match open_redirs(None, None, &cmd.redirs) {
+            Ok(r) => r,
+            Err((msg, mut err_target)) => {
+                write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
+                sys::exit_now(1);
+            }
+        };
+        if let Some(ref f) = resolved.stdin {
+            if let Err(e) = sys::dup2_raw(f.as_raw_fd(), 0) {
+                write_diag(
+                    &mut resolved.stderr,
+                    &format!("nilix-sh: dup2 stdin: {}\n", e),
+                );
+                sys::exit_now(1);
+            }
+        }
+        if let Some(ref f) = resolved.stdout {
+            if let Err(e) = sys::dup2_raw(f.as_raw_fd(), 1) {
+                write_diag(
+                    &mut resolved.stderr,
+                    &format!("nilix-sh: dup2 stdout: {}\n", e),
+                );
+                sys::exit_now(1);
+            }
+        }
+        if let Some(ref f) = resolved.stderr {
+            if let Err(e) = sys::dup2_raw(f.as_raw_fd(), 2) {
+                let _ =
+                    io::stderr().write_all(format!("nilix-sh: dup2 stderr: {}\n", e).as_bytes());
+                sys::exit_now(1);
+            }
+        }
+        drop(resolved);
+
+        let name = cmd.argv[0].as_str();
+        let eff_path = self.effective_path(&cmd.assignments);
+        let mut saw_denied = false;
+        let mut last_err: Option<String> = None;
+
+        if name.contains('/') {
+            let mut proc_cmd = Command::new(name);
+            if cmd.argv.len() > 1 {
+                proc_cmd.args(&cmd.argv[1..]);
+            }
+            self.apply_child_env(&mut proc_cmd, &cmd.assignments);
+            let err = proc_cmd.exec();
+            let code = if err.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            };
+            let _ = io::stderr().write_all(format!("nilix-sh: {}: {}\n", name, err).as_bytes());
+            let _ = io::stderr().flush();
+            sys::exit_now(code);
+        }
+
+        for dir in eff_path.split(':') {
+            let base = if dir.is_empty() { "." } else { dir };
+            let candidate = Path::new(base).join(name);
+            let Ok(meta) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if (meta.permissions().mode() & 0o111) == 0 {
+                saw_denied = true;
+                last_err = Some("Permission denied".to_string());
+                continue;
+            }
+            let mut proc_cmd = Command::new(&candidate);
+            if cmd.argv.len() > 1 {
+                proc_cmd.args(&cmd.argv[1..]);
+            }
+            self.apply_child_env(&mut proc_cmd, &cmd.assignments);
+            let err = proc_cmd.exec();
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                saw_denied = true;
+                last_err = Some(err.to_string());
+                continue;
+            }
+            if err.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
+            let _ = io::stderr().write_all(format!("nilix-sh: {}: {}\n", name, err).as_bytes());
+            let _ = io::stderr().flush();
+            sys::exit_now(126);
+        }
+
+        if saw_denied {
+            let msg = last_err.as_deref().unwrap_or("Permission denied");
+            let _ = io::stderr().write_all(format!("nilix-sh: {}: {}\n", name, msg).as_bytes());
+            let _ = io::stderr().flush();
+            sys::exit_now(126);
+        } else if let Some(msg) = last_err {
+            let _ = io::stderr().write_all(format!("nilix-sh: {}: {}\n", name, msg).as_bytes());
+            let _ = io::stderr().flush();
+            sys::exit_now(126);
+        } else {
+            let _ = io::stderr()
+                .write_all(format!("nilix-sh: {}: command not found\n", name).as_bytes());
+            let _ = io::stderr().flush();
+            sys::exit_now(127);
+        }
+    }
+
+    fn exec_background_and_or(&mut self, and_or: &AndOrList) -> i32 {
+        if and_or.entries.is_empty() {
+            return 0;
+        }
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        match unsafe { sys::fork_process() } {
+            Ok(0) => {
+                // POSIX asynchronous list with job control disabled: connect
+                // stdin to `/dev/null` before applying any explicit redirection
+                // so unredirected background jobs never consume foreground input.
+                if let Ok(devnull) = File::open("/dev/null") {
+                    let fd = devnull.as_raw_fd();
+                    if fd != 0 {
+                        let _ = sys::dup2_raw(fd, 0);
+                    }
+                }
+                // For a single external background command (e.g. `sleep 60 &`),
+                // exec in place so `$!` IS the executable's own PID.
+                if and_or.entries.len() == 1 && and_or.entries[0].pipeline.cmds.len() == 1 {
+                    let expanded = self.expand_cmd(&and_or.entries[0].pipeline.cmds[0]);
+                    if !expanded.argv.is_empty() && !is_builtin(&expanded.argv[0]) {
+                        self.exec_external_in_place(&expanded);
+                    }
+                }
+                let code = self.exec_and_or_fg(&and_or.entries);
+                let _ = io::stdout().flush();
+                let _ = io::stderr().flush();
+                sys::exit_now(code);
+            }
+            Ok(bg_pid) => {
+                let pid = bg_pid as u32;
+                let desc = and_or
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        e.pipeline
+                            .cmds
+                            .iter()
+                            .map(|c| c.argv.join(" "))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                self.register_background_job(
+                    pid,
+                    Some(pid),
+                    None,
+                    desc,
+                    vec![TrackedChild::Forked(bg_pid)],
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("nilix-sh: fork failed: {}", e);
+                1
+            }
+        }
     }
 
     fn register_background_job(
@@ -399,48 +591,6 @@ impl Shell {
     fn exec_pipeline(&mut self, pipeline: &Pipeline) -> i32 {
         if pipeline.cmds.is_empty() {
             return 0;
-        }
-
-        // Launch background pipelines in a dedicated waitable child BEFORE
-        // opening any redirections (e.g. `cat <fifo &`) or performing command
-        // lookup, so blocking opens cannot stall the parent shell and `$!`
-        // always tracks a fresh waitable PID even when lookup fails.
-        if pipeline.background {
-            let _ = io::stdout().flush();
-            let _ = io::stderr().flush();
-            match unsafe { sys::fork_process() } {
-                Ok(0) => {
-                    let fg = Pipeline {
-                        cmds: pipeline.cmds.clone(),
-                        background: false,
-                    };
-                    let code = self.exec_pipeline(&fg);
-                    let _ = io::stdout().flush();
-                    let _ = io::stderr().flush();
-                    sys::exit_now(code);
-                }
-                Ok(bg_pid) => {
-                    let pid = bg_pid as u32;
-                    let desc = pipeline
-                        .cmds
-                        .iter()
-                        .map(|c| c.argv.join(" "))
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    self.register_background_job(
-                        pid,
-                        Some(pid),
-                        None,
-                        desc,
-                        vec![TrackedChild::Forked(bg_pid)],
-                    );
-                    return 0;
-                }
-                Err(e) => {
-                    eprintln!("nilix-sh: fork failed: {}", e);
-                    return 1;
-                }
-            }
         }
 
         // Fast path: single foreground command can run built-ins in-process.
@@ -1368,7 +1518,8 @@ fn is_valid_assignment(word: &str) -> Option<(String, String)> {
     Some((k.to_string(), v.to_string()))
 }
 
-fn parse_list(tokens: &[Token]) -> Result<Vec<ListEntry>, String> {
+fn parse_list(tokens: &[Token]) -> Result<Vec<AndOrList>, String> {
+    let mut lists = Vec::new();
     let mut entries = Vec::new();
     let mut idx = 0;
     let mut next_op = ListOp::Always;
@@ -1380,7 +1531,6 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<ListEntry>, String> {
             argv: Vec::new(),
             redirs: Vec::new(),
         };
-        let mut background = false;
 
         while idx < tokens.len() {
             match &tokens[idx] {
@@ -1432,14 +1582,11 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<ListEntry>, String> {
                     };
                     idx += 1;
                 }
-                Token::Semi | Token::AndIf | Token::OrIf | Token::Amp => {
-                    if tokens[idx] == Token::Amp {
-                        background = true;
-                    }
+                Token::AndIf | Token::OrIf => {
                     let op_after = match tokens[idx] {
                         Token::AndIf => ListOp::And,
                         Token::OrIf => ListOp::Or,
-                        _ => ListOp::Always,
+                        _ => unreachable!(),
                     };
                     idx += 1;
                     if !cur.argv.is_empty() || !cur.assignments.is_empty() || !cur.redirs.is_empty()
@@ -1449,7 +1596,7 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<ListEntry>, String> {
                     if !cmds.is_empty() {
                         entries.push(ListEntry {
                             op: next_op,
-                            pipeline: Pipeline { cmds, background },
+                            pipeline: Pipeline { cmds },
                         });
                     }
                     next_op = op_after;
@@ -1459,7 +1606,34 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<ListEntry>, String> {
                         argv: Vec::new(),
                         redirs: Vec::new(),
                     };
-                    background = false;
+                    break;
+                }
+                Token::Semi | Token::Amp => {
+                    let background = tokens[idx] == Token::Amp;
+                    idx += 1;
+                    if !cur.argv.is_empty() || !cur.assignments.is_empty() || !cur.redirs.is_empty()
+                    {
+                        cmds.push(cur);
+                    }
+                    if !cmds.is_empty() {
+                        entries.push(ListEntry {
+                            op: next_op,
+                            pipeline: Pipeline { cmds },
+                        });
+                    }
+                    if !entries.is_empty() {
+                        lists.push(AndOrList {
+                            entries: std::mem::take(&mut entries),
+                            background,
+                        });
+                    }
+                    next_op = ListOp::Always;
+                    cmds = Vec::new();
+                    cur = SimpleCmd {
+                        assignments: Vec::new(),
+                        argv: Vec::new(),
+                        redirs: Vec::new(),
+                    };
                     break;
                 }
             }
@@ -1470,12 +1644,18 @@ fn parse_list(tokens: &[Token]) -> Result<Vec<ListEntry>, String> {
         if !cmds.is_empty() {
             entries.push(ListEntry {
                 op: next_op,
-                pipeline: Pipeline { cmds, background },
+                pipeline: Pipeline { cmds },
             });
             next_op = ListOp::Always;
         }
     }
-    Ok(entries)
+    if !entries.is_empty() {
+        lists.push(AndOrList {
+            entries,
+            background: false,
+        });
+    }
+    Ok(lists)
 }
 
 fn run_script(shell: &mut Shell, content: &str) -> i32 {
@@ -1569,9 +1749,17 @@ mod tests {
     fn test_tokenize_and_parse_pipeline() {
         let toks = tokenize("echo \"hello world\" | tr a-z A-Z > /tmp/out.txt && echo ok").unwrap();
         let list = parse_list(&toks).unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].pipeline.cmds.len(), 2);
-        assert_eq!(list[1].op, ListOp::And);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].background);
+        assert_eq!(list[0].entries.len(), 2);
+        assert_eq!(list[0].entries[0].pipeline.cmds.len(), 2);
+        assert_eq!(list[0].entries[1].op, ListOp::And);
+
+        let bg_toks = tokenize("cd /tmp && true &").unwrap();
+        let bg_list = parse_list(&bg_toks).unwrap();
+        assert_eq!(bg_list.len(), 1);
+        assert!(bg_list[0].background);
+        assert_eq!(bg_list[0].entries.len(), 2);
     }
 
     #[test]
@@ -2136,6 +2324,53 @@ mod tests {
             false,
             false
         ));
+
+        // 6. Whole `&&` conditional list runs in the background without mutating parent cwd,
+        // and unredirected background `read` gets EOF from `/dev/null` immediately.
+        let orig_cwd = env::current_dir().unwrap();
+        let bg_and_out = dir.join("bg_and.out");
+        let start_and = std::time::Instant::now();
+        assert_eq!(
+            sh.run_line(&format!(
+                "cd {} && /bin/pwd > {} &",
+                dir.display(),
+                bg_and_out.display()
+            )),
+            0
+        );
+        assert!(start_and.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(
+            env::current_dir().unwrap(),
+            orig_cwd,
+            "background `cd && ... &` must not change parent shell cwd"
+        );
+        let and_pid = sh.last_bg_pid.expect("bg and-or pid");
+        assert_eq!(sh.run_line(&format!("wait {}", and_pid)), 0);
+        assert_eq!(
+            fs::read_to_string(&bg_and_out).unwrap().trim(),
+            dir.canonicalize().unwrap().display().to_string()
+        );
+
+        // Background `read` with no explicit redirection must receive EOF from `/dev/null` (exit 1).
+        assert_eq!(sh.run_line("read IGNORED &"), 0);
+        let read_pid = sh.last_bg_pid.expect("bg read pid");
+        assert_eq!(sh.run_line(&format!("wait {}", read_pid)), 1);
+
+        // Simple external background command execs in place so `$!` IS that executable's PID.
+        assert_eq!(sh.run_line("/bin/sleep 30 &"), 0);
+        let sleep_pid = sh.last_bg_pid.expect("bg sleep pid");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Verify `/proc/<sleep_pid>/comm` is `sleep` (exec'd in place, not a wrapper shell).
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", sleep_pid)) {
+            assert_eq!(
+                comm.trim(),
+                "sleep",
+                "$! must be the actual exec'd process, not a wrapper shell"
+            );
+        }
+        let _ = sys::send_signal(sleep_pid as i32, sys::SIGTERM);
+        let killed_rc = sh.run_line(&format!("wait {}", sleep_pid));
+        assert_eq!(killed_rc, 128 + sys::SIGTERM);
 
         let _ = fs::remove_dir_all(&dir);
     }
