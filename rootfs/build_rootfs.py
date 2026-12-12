@@ -52,7 +52,8 @@ OCI_DEMO_CONFIG = {
         ],
         "cwd": "/",
     },
-    "root": {"path": "rootfs", "readonly": False},
+    "root": {"path": "lower", "readonly": False},
+    "annotations": {"org.nilix.rootfs.overlay": "true"},
     "linux": {
         "rootfsPropagation": "private",
         "namespaces": [

@@ -11,7 +11,7 @@
 //!   `test`/`[`, `which`, `jobs`, `wait`, `help`)
 //! - Seamless PATH execution of both Rust core tools and dynamic musl Linux binaries.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
@@ -80,13 +80,15 @@ struct Job {
     last_status: Option<i32>,
 }
 
+const MAX_COMPLETED_JOBS: usize = 256;
+
 struct Shell {
     vars: HashMap<String, String>,
     last_status: i32,
     last_bg_pid: Option<u32>,
     args: Vec<String>,
     jobs: Vec<Job>,
-    completed_jobs: Vec<(u32, i32)>,
+    completed_jobs: VecDeque<(u32, i32)>,
     should_exit: Option<i32>,
     errexit: bool,
 }
@@ -99,9 +101,17 @@ impl Shell {
             last_bg_pid: None,
             args,
             jobs: Vec::new(),
-            completed_jobs: Vec::new(),
+            completed_jobs: VecDeque::new(),
             should_exit: None,
             errexit: false,
+        }
+    }
+
+    fn record_completed_job(&mut self, pid: u32, status: i32) {
+        self.completed_jobs.retain(|(p, _)| *p != pid);
+        self.completed_jobs.push_back((pid, status));
+        while self.completed_jobs.len() > MAX_COMPLETED_JOBS {
+            self.completed_jobs.pop_front();
         }
     }
 
@@ -261,7 +271,9 @@ impl Shell {
                 true
             }
         });
-        self.completed_jobs.extend(completed);
+        for (pid, status) in completed {
+            self.record_completed_job(pid, status);
+        }
     }
 
     fn exec_pipeline(&mut self, pipeline: &Pipeline) -> i32 {
@@ -372,6 +384,8 @@ impl Shell {
         if pipeline.background {
             if let Some(last) = children.last() {
                 let pid = last.id();
+                // Discard any stale unwaited status from an earlier job whose PID was reused.
+                self.completed_jobs.retain(|(p, _)| *p != pid);
                 self.last_bg_pid = Some(pid);
                 let desc = pipeline
                     .cmds
@@ -634,7 +648,10 @@ impl Shell {
                     } else if let Some(pos) =
                         self.completed_jobs.iter().position(|(p, _)| *p == pid_arg)
                     {
-                        self.completed_jobs.remove(pos).1
+                        self.completed_jobs
+                            .remove(pos)
+                            .map(|(_, s)| s)
+                            .unwrap_or(127)
                     } else {
                         eprintln!(
                             "nilix-sh: wait: pid {} is not a child of this shell",
@@ -1265,5 +1282,27 @@ mod tests {
         );
         assert_eq!(sh.expand_word(r"\中\文"), "中文");
         assert_eq!(sh.expand_word(r"\éa"), "éa");
+    }
+
+    #[test]
+    fn test_completed_job_history_invalidates_pid_reuse_and_is_bounded() {
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+        sh.record_completed_job(555, 11);
+        sh.record_completed_job(555, 22);
+        assert_eq!(sh.completed_jobs.len(), 1);
+        assert_eq!(sh.run_line("wait 555"), 22);
+        assert_eq!(sh.run_line("wait 555"), 127);
+
+        for pid in 1..=(MAX_COMPLETED_JOBS as u32 + 50) {
+            sh.record_completed_job(pid, (pid % 100) as i32);
+        }
+        assert_eq!(sh.completed_jobs.len(), MAX_COMPLETED_JOBS);
+        // Oldest entries were evicted while newest entries remain waitable.
+        assert_eq!(sh.run_line("wait 1"), 127);
+        let newest = MAX_COMPLETED_JOBS as u32 + 50;
+        assert_eq!(
+            sh.run_line(&format!("wait {}", newest)),
+            (newest % 100) as i32
+        );
     }
 }

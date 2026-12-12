@@ -10,7 +10,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,7 @@ pub struct OciSpec {
     pub cwd: String,
     pub root_path: PathBuf,
     pub root_readonly: bool,
+    pub use_overlay: bool,
     pub rootfs_propagation: Option<String>,
     pub namespaces: Vec<String>,
     pub cgroups_path: Option<String>,
@@ -266,6 +268,13 @@ impl OciSpec {
                 .map(ToString::to_string);
         }
 
+        let use_overlay = root
+            .get("annotations")
+            .and_then(|a| a.get("org.nilix.rootfs.overlay"))
+            .and_then(JsonValue::as_str)
+            .map(|v| matches!(v, "true" | "1" | "yes"))
+            .unwrap_or(false);
+
         if rootfs_propagation.is_some() && !namespaces.iter().any(|n| n == "mount") {
             return Err(
                 "linux.rootfsPropagation requires a 'mount' namespace in linux.namespaces"
@@ -281,6 +290,7 @@ impl OciSpec {
             cwd,
             root_path,
             root_readonly,
+            use_overlay,
             rootfs_propagation,
             namespaces,
             cgroups_path,
@@ -344,19 +354,18 @@ impl ContainerState {
     }
 }
 
-/// Exclusive per-container-ID file lock stored outside `<state_root>/<id>` so
-/// concurrent `delete` and `run` reservations never race over directory removal
-/// or container ID reuse.
-struct IdLock {
+/// Stable state-root exclusive lock stored in a single `.state.lock` file so
+/// concurrent `run` reservation, cleanup, and `delete` calls are serialized
+/// while bounding lock storage to one inode regardless of container ID churn.
+struct StateLock {
     fd: RawFd,
 }
 
-impl IdLock {
-    fn acquire(state_root: &Path, id: &str) -> Result<Self, String> {
-        let locks_dir = state_root.join(".locks");
-        fs::create_dir_all(&locks_dir)
-            .map_err(|e| format!("mkdir {}: {}", locks_dir.display(), e))?;
-        let lock_path = locks_dir.join(format!("{}.lock", id));
+impl StateLock {
+    fn acquire(state_root: &Path) -> Result<Self, String> {
+        fs::create_dir_all(state_root)
+            .map_err(|e| format!("mkdir {}: {}", state_root.display(), e))?;
+        let lock_path = state_root.join(".state.lock");
         let fd = sys::open_raw(&lock_path, O_RDWR | O_CREAT, 0o600)
             .map_err(|e| format!("open lock {}: {}", lock_path.display(), e))?;
         if let Err(e) = sys::flock_raw(fd, LOCK_EX) {
@@ -367,33 +376,43 @@ impl IdLock {
     }
 }
 
-impl Drop for IdLock {
+impl Drop for StateLock {
     fn drop(&mut self) {
         let _ = sys::flock_raw(self.fd, LOCK_UN);
         sys::close_raw(self.fd);
     }
 }
 
-/// Parse `(ppid, starttime)` from `/proc/<pid>/stat` (fields 4 and 22).
-fn read_proc_stat_identity(pid: i32) -> Result<(i32, u64), String> {
+const ERRNO_EPERM: i32 = 1;
+const ERRNO_ESRCH: i32 = 3;
+
+/// Parse proc(5) field 22 (`starttime`) from `/proc/<pid>/stat`.
+/// On Linux this is the monotonic boot tick; on Nilix this is the monotonic
+/// non-zero kernel process generation. Both remain invariant across reparenting
+/// and strictly distinct across PID reuse.
+fn read_proc_stat_starttime(pid: i32) -> io::Result<u64> {
     let path = format!("/proc/{}/stat", pid);
-    let raw = fs::read_to_string(&path).map_err(|e| format!("read {}: {}", path, e))?;
-    let rparen = raw
-        .rfind(')')
-        .ok_or_else(|| format!("malformed {} (missing closing paren)", path))?;
+    let raw = fs::read_to_string(&path)?;
+    let rparen = raw.rfind(')').ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed {} (missing closing paren)", path),
+        )
+    })?;
     let fields: Vec<&str> = raw[rparen + 1..].split_whitespace().collect();
-    // After `)`, index 0 is field 3 (state), index 1 is field 4 (ppid),
-    // and index 19 is field 22 (starttime).
+    // After `)`, index 0 is field 3 (state) and index 19 is field 22 (starttime).
     if fields.len() < 20 {
-        return Err(format!("malformed {} (too few fields)", path));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed {} (too few fields)", path),
+        ));
     }
-    let ppid = fields[1]
-        .parse::<i32>()
-        .map_err(|_| format!("invalid ppid in {}", path))?;
-    let starttime = fields[19]
-        .parse::<u64>()
-        .map_err(|_| format!("invalid starttime in {}", path))?;
-    Ok((ppid, starttime))
+    fields[19].parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid starttime in {}", path),
+        )
+    })
 }
 
 fn parse_u64_field(v: &JsonValue, key: &str) -> Option<u64> {
@@ -404,72 +423,116 @@ fn parse_u64_field(v: &JsonValue, key: &str) -> Option<u64> {
     }
 }
 
-/// Check whether the exact process incarnation `(pid, recorded_start_time)` is
-/// still alive, using a race-safe `pidfd` handle.
-fn is_process_identity_alive(pid: i32, recorded_start_time: Option<u64>) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    let Ok(pfd) = sys::pidfd_open(pid, 0) else {
-        return false;
+fn classify_pidfd_liveness(
+    open_res: io::Result<RawFd>,
+    pid: i32,
+    recorded_start_time: Option<u64>,
+) -> Result<bool, String> {
+    let pfd = match open_res {
+        Ok(fd) => fd,
+        Err(e) if e.raw_os_error() == Some(ERRNO_ESRCH) => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "cannot verify liveness of pid {} (pidfd_open failed: {}); refusing cleanup",
+                pid, e
+            ));
+        }
     };
-    let alive = (|| {
+    let res = (|| {
         if let Some(expected_start) = recorded_start_time {
             if expected_start > 0 {
-                let Ok((_, observed_start)) = read_proc_stat_identity(pid) else {
-                    return false;
-                };
-                if observed_start != expected_start {
-                    return false;
+                match read_proc_stat_starttime(pid) {
+                    Ok(observed_start) if observed_start != expected_start => return Ok(false),
+                    Ok(_) => {}
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            || e.raw_os_error() == Some(ERRNO_ESRCH) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "cannot inspect /proc/{}/stat ({}); refusing cleanup",
+                            pid, e
+                        ));
+                    }
                 }
             }
         }
-        sys::pidfd_send_signal(pfd, 0).is_ok()
+        match sys::pidfd_send_signal(pfd, 0) {
+            Ok(()) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(ERRNO_ESRCH) => Ok(false),
+            Err(e) if e.raw_os_error() == Some(ERRNO_EPERM) => Ok(true),
+            Err(e) => Err(format!(
+                "cannot probe pid {} via pidfd ({}); refusing cleanup",
+                pid, e
+            )),
+        }
     })();
     sys::close_raw(pfd);
-    alive
+    res
 }
 
-/// Bind to `pid` via `pidfd_open`, validate it matches the recorded process
-/// identity, and deliver `sig` via `pidfd_send_signal` so PID recycling can
-/// never redirect a container signal to an unrelated process.
-fn signal_verified_process(
-    pid: i32,
-    recorded_start_time: u64,
-    launcher_pid: i32,
-    recorded_launcher_start_time: Option<u64>,
-    sig: i32,
-) -> Result<(), String> {
+/// Check whether the exact process incarnation `(pid, recorded_start_time)` is
+/// still alive using a race-safe `pidfd`. Propagates inspection errors (such as
+/// `EMFILE`) so callers fail closed instead of mistaking errors for exit.
+fn is_process_identity_alive(pid: i32, recorded_start_time: Option<u64>) -> Result<bool, String> {
+    if pid <= 0 {
+        return Ok(false);
+    }
+    classify_pidfd_liveness(sys::pidfd_open(pid, 0), pid, recorded_start_time)
+}
+
+/// Bind to `pid` via `pidfd_open`, verify its kernel-backed `starttime` matches
+/// the non-zero identity recorded at launch (which survives reparenting and
+/// distinguishes PID reuse), and deliver `sig` via `pidfd_send_signal`.
+fn signal_verified_process(pid: i32, recorded_start_time: u64, sig: i32) -> Result<(), String> {
+    if recorded_start_time == 0 {
+        return Err(format!(
+            "container pid {} has zero recorded starttime; refusing to signal unverified process",
+            pid
+        ));
+    }
     let pfd = sys::pidfd_open(pid, 0)
         .map_err(|e| format!("pidfd_open({}): {} (stale or exited container)", pid, e))?;
     let res = (|| {
-        let (observed_ppid, observed_start) = read_proc_stat_identity(pid)
+        let observed_start = read_proc_stat_starttime(pid)
             .map_err(|e| format!("cannot verify process identity for pid {}: {}", pid, e))?;
-        if observed_start != recorded_start_time {
+        if observed_start == 0 || observed_start != recorded_start_time {
             return Err(format!(
                 "stale container pid {}: starttime mismatch (expected {}, observed {})",
                 pid, recorded_start_time, observed_start
             ));
-        }
-        if recorded_start_time == 0 {
-            // When the kernel does not populate `/proc/<pid>/stat` starttime,
-            // require the original launcher to still be alive and the direct
-            // parent of `pid` so the PID cannot have been reaped and recycled.
-            if launcher_pid <= 0
-                || observed_ppid != launcher_pid
-                || !is_process_identity_alive(launcher_pid, recorded_launcher_start_time)
-            {
-                return Err(format!(
-                    "stale container pid {}: launcher {} is no longer its live parent",
-                    pid, launcher_pid
-                ));
-            }
         }
         sys::pidfd_send_signal(pfd, sig)
             .map_err(|e| format!("pidfd_send_signal(pid={}, sig={}): {}", pid, sig, e))
     })();
     sys::close_raw(pfd);
     res
+}
+
+fn resolve_container_executable(arg0: &str, env_list: &[String]) -> Option<PathBuf> {
+    if arg0.is_empty() {
+        return None;
+    }
+    if arg0.contains('/') {
+        return Some(PathBuf::from(arg0));
+    }
+    let path_val = env_list
+        .iter()
+        .rev()
+        .find_map(|e| e.strip_prefix("PATH="))
+        .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    for dir in path_val.split(':') {
+        let base = if dir.is_empty() { "." } else { dir };
+        let candidate = Path::new(base).join(arg0);
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn parse_signal(sig_str: Option<&str>) -> Result<i32, String> {
@@ -504,13 +567,8 @@ fn parse_signal(sig_str: Option<&str>) -> Result<i32, String> {
     }
 }
 
-fn cleanup_container_dir(
-    state_root: &Path,
-    id: &str,
-    state_dir: &Path,
-    overlay_merged: Option<&Path>,
-) {
-    let _id_lock = IdLock::acquire(state_root, id).ok();
+fn cleanup_container_dir(state_root: &Path, state_dir: &Path, overlay_merged: Option<&Path>) {
+    let _state_lock = StateLock::acquire(state_root).ok();
     if let Some(m) = overlay_merged {
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
@@ -635,8 +693,8 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<(), String> {
         .unwrap_or(0) as i32;
     let launcher_start_time = parse_u64_field(&v, "launcherStartTime");
 
-    let child_alive = is_process_identity_alive(pid, pid_start_time);
-    let launcher_alive = is_process_identity_alive(launcher_pid, launcher_start_time);
+    let child_alive = is_process_identity_alive(pid, pid_start_time)?;
+    let launcher_alive = is_process_identity_alive(launcher_pid, launcher_start_time)?;
 
     match status {
         "stopped" => {
@@ -696,7 +754,13 @@ fn mount_container_proc_if_real_dir() -> Result<(), String> {
     .map_err(|e| format!("mount proc on /proc: {}", e))
 }
 
-fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 {
+fn cmd_run(
+    state_root: &Path,
+    bundle: &Path,
+    id: &str,
+    keep_state: bool,
+    force_overlay: bool,
+) -> i32 {
     if let Err(e) = validate_container_id(id) {
         eprintln!("nilix-run: {}", e);
         return 2;
@@ -720,8 +784,15 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
     };
 
     let launcher_pid = sys::pid();
-    let launcher_start_time = match read_proc_stat_identity(launcher_pid) {
-        Ok((_, st)) => st,
+    let launcher_start_time = match read_proc_stat_starttime(launcher_pid) {
+        Ok(st) if st > 0 => st,
+        Ok(_) => {
+            eprintln!(
+                "nilix-run: /proc/{}/stat reported zero starttime; kernel process identity unavailable",
+                launcher_pid
+            );
+            return 1;
+        }
         Err(e) => {
             eprintln!("nilix-run: cannot read launcher process identity: {}", e);
             return 1;
@@ -741,7 +812,7 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         hostname: hostname.clone(),
     };
     let state_dir = {
-        let _id_lock = match IdLock::acquire(state_root, id) {
+        let _state_lock = match StateLock::acquire(state_root) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("nilix-run: {}", e);
@@ -763,49 +834,52 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         dir
     };
 
-    // Determine effective rootfs: if `<bundle>/lower` exists, mount overlayfs
-    // onto `<state_dir>/merged` with dedicated upper/work directories so writes
-    // inside the container never mutate the shared lower image.
-    let lower_dir = bundle_abs.join("lower");
+    // Always resolve `root.path` from `config.json` first. When overlayfs
+    // layering is requested (via `--overlay` or `org.nilix.rootfs.overlay`),
+    // mount that configured root tree as `lowerdir` with per-container
+    // upper/work layers so writes never mutate the shared base image.
+    let configured_root = if spec.root_path.is_absolute() {
+        spec.root_path.clone()
+    } else {
+        bundle_abs.join(&spec.root_path)
+    };
+    if !configured_root.is_dir() {
+        eprintln!(
+            "nilix-run: configured root.path '{}' does not exist",
+            configured_root.display()
+        );
+        cleanup_container_dir(state_root, &state_dir, None);
+        return 1;
+    }
+
     let mut overlay_merged: Option<PathBuf> = None;
-    let effective_rootfs = if lower_dir.is_dir() {
+    let effective_rootfs = if force_overlay || spec.use_overlay {
         let upper = state_dir.join("upper");
         let work = state_dir.join("work");
         let merged = state_dir.join("merged");
         for d in [&upper, &work, &merged] {
             if let Err(e) = fs::create_dir_all(d) {
                 eprintln!("nilix-run: mkdir {}: {}", d.display(), e);
-                cleanup_container_dir(state_root, id, &state_dir, None);
+                cleanup_container_dir(state_root, &state_dir, None);
                 return 1;
             }
         }
         let opts = format!(
             "lowerdir={},upperdir={},workdir={}",
-            lower_dir.display(),
+            configured_root.display(),
             upper.display(),
             work.display()
         );
         if let Err(e) = sys::mount_fs("overlay", &merged, "overlay", 0, Some(&opts)) {
             eprintln!("nilix-run: overlayfs mount failed: {}", e);
-            cleanup_container_dir(state_root, id, &state_dir, None);
+            cleanup_container_dir(state_root, &state_dir, None);
             return 1;
         }
         overlay_merged = Some(merged.clone());
         merged
-    } else if spec.root_path.is_absolute() {
-        spec.root_path.clone()
     } else {
-        bundle_abs.join(&spec.root_path)
+        configured_root
     };
-
-    if !effective_rootfs.is_dir() {
-        eprintln!(
-            "nilix-run: rootfs directory '{}' does not exist",
-            effective_rootfs.display()
-        );
-        cleanup_container_dir(state_root, id, &state_dir, overlay_merged.as_deref());
-        return 1;
-    }
 
     // Create a synchronization pipe so the launcher places the child into its
     // configured cgroup BEFORE the child calls `unshare(CLONE_NEWCGROUP)`. That
@@ -815,7 +889,7 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         Ok(fds) => fds,
         Err(e) => {
             eprintln!("nilix-run: pipe failed: {}", e);
-            cleanup_container_dir(state_root, id, &state_dir, overlay_merged.as_deref());
+            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
             return 1;
         }
     };
@@ -875,8 +949,14 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
                 eprintln!("nilix-run: chdir({}) failed: {}", spec.cwd, e);
                 sys::exit_now(125);
             }
-            let prog = Path::new(&spec.args[0]);
-            let err = sys::exec_program(prog, &spec.args, &spec.env);
+            let Some(prog) = resolve_container_executable(&spec.args[0], &spec.env) else {
+                eprintln!(
+                    "nilix-run: executable '{}' not found in container PATH",
+                    spec.args[0]
+                );
+                sys::exit_now(127);
+            };
+            let err = sys::exec_program(&prog, &spec.args, &spec.env);
             eprintln!("nilix-run: execve({}) failed: {}", prog.display(), err);
             sys::exit_now(127);
         }
@@ -888,7 +968,7 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
             sys::close_raw(sync_r);
             sys::close_raw(sync_w);
             eprintln!("nilix-run: fork failed: {}", e);
-            cleanup_container_dir(state_root, id, &state_dir, overlay_merged.as_deref());
+            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
             return 1;
         }
     };
@@ -905,14 +985,25 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
                 sys::close_raw(sync_w);
                 let _ = sys::send_signal(child_pid, SIGKILL);
                 let _ = sys::waitpid_blocking(child_pid);
-                cleanup_container_dir(state_root, id, &state_dir, overlay_merged.as_deref());
+                cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
                 return 1;
             }
         }
     }
 
-    let child_start_time = match read_proc_stat_identity(child_pid) {
-        Ok((_, st)) => st,
+    let child_start_time = match read_proc_stat_starttime(child_pid) {
+        Ok(st) if st > 0 => st,
+        Ok(_) => {
+            eprintln!(
+                "nilix-run: /proc/{}/stat reported zero starttime; refusing unverified launch",
+                child_pid
+            );
+            sys::close_raw(sync_w);
+            let _ = sys::send_signal(child_pid, SIGKILL);
+            let _ = sys::waitpid_blocking(child_pid);
+            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
+            return 1;
+        }
         Err(e) => {
             eprintln!(
                 "nilix-run: failed to record child process identity for pid {}: {}",
@@ -921,7 +1012,7 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
             sys::close_raw(sync_w);
             let _ = sys::send_signal(child_pid, SIGKILL);
             let _ = sys::waitpid_blocking(child_pid);
-            cleanup_container_dir(state_root, id, &state_dir, overlay_merged.as_deref());
+            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
             return 1;
         }
     };
@@ -934,7 +1025,7 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         sys::close_raw(sync_w);
         let _ = sys::send_signal(child_pid, SIGKILL);
         let _ = sys::waitpid_blocking(child_pid);
-        cleanup_container_dir(state_root, id, &state_dir, overlay_merged.as_deref());
+        cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
         return 1;
     }
 
@@ -946,7 +1037,7 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         eprintln!("nilix-run: failed to release container child: {}", e);
         let _ = sys::send_signal(child_pid, SIGKILL);
         let _ = sys::waitpid_blocking(child_pid);
-        cleanup_container_dir(state_root, id, &state_dir, overlay_merged.as_deref());
+        cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
         return 1;
     }
 
@@ -959,10 +1050,10 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
     };
 
     // Retain ownership of the container ID reservation (`launcher_pid` still set)
-    // and hold the per-ID lock throughout teardown so a concurrent `delete` or
+    // and hold the state-root lock throughout teardown so a concurrent `delete` or
     // `run` cannot race with overlay unmount or directory removal.
     {
-        let _id_lock = IdLock::acquire(state_root, id).ok();
+        let _state_lock = StateLock::acquire(state_root).ok();
         if let Some(ref m) = overlay_merged {
             let _ = sys::umount_fs(m, MNT_DETACH);
         }
@@ -1078,12 +1169,7 @@ fn cmd_kill(state_root: &Path, id: &str, sig_str: Option<&str>) -> i32 {
         );
         return 1;
     };
-    let launcher_pid = v
-        .get("launcherPid")
-        .and_then(JsonValue::as_i64)
-        .unwrap_or(0) as i32;
-    let launcher_start_time = parse_u64_field(&v, "launcherStartTime");
-    match signal_verified_process(pid, pid_start_time, launcher_pid, launcher_start_time, sig) {
+    match signal_verified_process(pid, pid_start_time, sig) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("nilix-run: {}", e);
@@ -1097,7 +1183,7 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
         eprintln!("nilix-run: {}", e);
         return 2;
     }
-    let _id_lock = match IdLock::acquire(state_root, id) {
+    let _state_lock = match StateLock::acquire(state_root) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("nilix-run: {}", e);
@@ -1176,7 +1262,7 @@ fn print_usage() {
         "Usage: nilix-run [--root STATE_DIR] <command> [args]\n\
          \n\
          Commands:\n\
-           run --bundle DIR [--keep] <id>   Run an OCI bundle container\n\
+           run --bundle DIR [--keep] [--overlay] <id>  Run an OCI bundle container\n\
            state <id>                       Print OCI state.json for a container\n\
            list                             List tracked containers\n\
            kill <id> [SIGNAL]               Send a signal to a running container\n\
@@ -1219,6 +1305,7 @@ fn main() {
         "run" => {
             let mut bundle = PathBuf::from(".");
             let mut keep = false;
+            let mut overlay = false;
             let mut id: Option<String> = None;
             let mut i = idx + 1;
             while i < args.len() {
@@ -1233,12 +1320,13 @@ fn main() {
                         }
                     }
                     "--keep" => keep = true,
+                    "--overlay" => overlay = true,
                     other => id = Some(other.to_string()),
                 }
                 i += 1;
             }
             match id {
-                Some(cid) => cmd_run(&state_root, &bundle, &cid, keep),
+                Some(cid) => cmd_run(&state_root, &bundle, &cid, keep, overlay),
                 None => {
                     eprintln!("nilix-run: run requires <id>");
                     2
@@ -1441,7 +1529,8 @@ mod tests {
         assert!(check_deletable_state(&dir, "ctr1").is_err());
 
         // Active running state pointing at our own live PID must block delete.
-        let (_, my_start) = read_proc_stat_identity(sys::pid()).expect("read self stat");
+        let my_start = read_proc_stat_starttime(sys::pid()).expect("read self stat");
+        assert!(my_start > 0);
         let active = ContainerState {
             oci_version: "1.0.2".into(),
             id: "ctr1".into(),
@@ -1478,13 +1567,29 @@ mod tests {
         write_state(&dir, &stopped).unwrap();
         assert!(check_deletable_state(&dir, "ctr1").is_ok());
 
-        // Delete succeeds while holding the per-ID lock and cleans up the directory.
+        // Delete succeeds using the bounded state-root lock and cleans up the directory.
         assert_eq!(cmd_delete(&base, "ctr1"), 0);
         assert!(!dir.exists());
-        // Second delete fails cleanly.
+        assert!(base.join(".state.lock").is_file());
+        assert!(!base.join(".locks").exists());
+        // Second delete fails cleanly without creating any new per-ID lock files.
         assert_eq!(cmd_delete(&base, "ctr1"), 1);
+        assert_eq!(cmd_delete(&base, "never-existed"), 1);
+        let entries: Vec<_> = fs::read_dir(&base).unwrap().collect();
+        assert_eq!(entries.len(), 1, "only .state.lock should exist");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pidfd_inspection_error_fails_closed() {
+        // EMFILE (24) from pidfd_open must return Err (fail closed), NOT Ok(false).
+        let emfile = Err(io::Error::from_raw_os_error(24));
+        assert!(classify_pidfd_liveness(emfile, 1234, Some(99)).is_err());
+
+        // ESRCH (3) from pidfd_open confirms the process exited -> Ok(false).
+        let esrch = Err(io::Error::from_raw_os_error(ERRNO_ESRCH));
+        assert!(!classify_pidfd_liveness(esrch, 1234, Some(99)).unwrap());
     }
 
     #[test]
@@ -1506,18 +1611,49 @@ mod tests {
     #[test]
     fn test_signal_verified_process_rejects_stale_pid_identity() {
         let my_pid = sys::pid();
-        let (_, my_start) = read_proc_stat_identity(my_pid).expect("read self stat");
+        let my_start = read_proc_stat_starttime(my_pid).expect("read self stat");
+        assert!(my_start > 0);
         // Matching identity accepts signal 0 via pidfd_send_signal.
-        assert!(signal_verified_process(my_pid, my_start, sys::ppid(), None, 0).is_ok());
+        assert!(signal_verified_process(my_pid, my_start, 0).is_ok());
         // Mismatched starttime (simulating PID reuse) MUST be rejected before signaling.
-        assert!(signal_verified_process(
-            my_pid,
-            my_start.wrapping_add(1),
-            sys::ppid(),
-            None,
-            SIGTERM
-        )
-        .is_err());
+        assert!(signal_verified_process(my_pid, my_start.wrapping_add(1), SIGTERM).is_err());
+        // Zero starttime MUST be rejected.
+        assert!(signal_verified_process(my_pid, 0, SIGTERM).is_err());
+    }
+
+    #[test]
+    fn test_resolve_container_executable_in_path() {
+        let dir = env::temp_dir().join(format!("nilix-run-path-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        let d1 = dir.join("d1");
+        let d2 = dir.join("d2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+
+        // Non-executable file in d1 must be skipped in favor of executable in d2.
+        let non_exec = d1.join("tool");
+        fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec_bin = d2.join("tool");
+        fs::write(&exec_bin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env_list = vec![format!("PATH={}:{}", d1.display(), d2.display())];
+        assert_eq!(
+            resolve_container_executable("tool", &env_list),
+            Some(exec_bin)
+        );
+        assert_eq!(
+            resolve_container_executable("/bin/sh", &env_list),
+            Some(PathBuf::from("/bin/sh"))
+        );
+        assert_eq!(
+            resolve_container_executable("missing-tool", &env_list),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

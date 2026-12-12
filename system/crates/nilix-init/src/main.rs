@@ -344,10 +344,30 @@ fn spawn_service_process(svc: &ManagedService) -> Result<i32, String> {
     Ok(child.id() as i32)
 }
 
-fn start_service(svc: &mut ManagedService) -> Result<String, String> {
+enum StartOutcome {
+    Immediate(String),
+    PendingOneshot { service_name: String, pid: i32 },
+}
+
+struct PendingOneshot {
+    service_name: String,
+    pid: i32,
+    writer: UnixStream,
+}
+
+fn start_service_nonblocking(svc: &mut ManagedService) -> Result<StartOutcome, String> {
     if svc.state == ServiceState::Running {
         if let Some(pid) = svc.pid {
-            return Ok(format!("{} already running (pid {})", svc.unit.name, pid));
+            if svc.unit.service_type == ServiceType::Oneshot {
+                return Ok(StartOutcome::PendingOneshot {
+                    service_name: svc.unit.name.clone(),
+                    pid,
+                });
+            }
+            return Ok(StartOutcome::Immediate(format!(
+                "{} already running (pid {})",
+                svc.unit.name, pid
+            )));
         }
     }
     svc.manually_stopped = false;
@@ -361,7 +381,56 @@ fn start_service(svc: &mut ManagedService) -> Result<String, String> {
     );
 
     if svc.unit.service_type == ServiceType::Oneshot {
-        match sys::waitpid_blocking(pid) {
+        Ok(StartOutcome::PendingOneshot {
+            service_name: svc.unit.name.clone(),
+            pid,
+        })
+    } else {
+        Ok(StartOutcome::Immediate(format!(
+            "{} started (pid {})",
+            svc.unit.name, pid
+        )))
+    }
+}
+
+fn finish_pending_oneshots_for_pid(pending: &mut Vec<PendingOneshot>, reaped_pid: i32, code: i32) {
+    let mut remaining = Vec::with_capacity(pending.len());
+    for mut waiter in pending.drain(..) {
+        if waiter.pid == reaped_pid {
+            let resp = if code == 0 {
+                ControlResponse::ok(format!("{} exited 0", waiter.service_name), Vec::new())
+            } else {
+                ControlResponse::err(format!("{} failed (exit {})", waiter.service_name, code))
+            };
+            let _ = resp.write_to(&mut waiter.writer);
+        } else {
+            remaining.push(waiter);
+        }
+    }
+    *pending = remaining;
+}
+
+fn fail_pending_oneshots_for_service(
+    pending: &mut Vec<PendingOneshot>,
+    service_name: &str,
+    reason: &str,
+) {
+    let mut remaining = Vec::with_capacity(pending.len());
+    for mut waiter in pending.drain(..) {
+        if waiter.service_name == service_name {
+            let _ = ControlResponse::err(format!("{} {}", waiter.service_name, reason))
+                .write_to(&mut waiter.writer);
+        } else {
+            remaining.push(waiter);
+        }
+    }
+    *pending = remaining;
+}
+
+fn start_service(svc: &mut ManagedService) -> Result<String, String> {
+    match start_service_nonblocking(svc)? {
+        StartOutcome::Immediate(msg) => Ok(msg),
+        StartOutcome::PendingOneshot { pid, .. } => match sys::waitpid_blocking(pid) {
             Ok((_, outcome)) => {
                 let code = outcome.exit_code();
                 svc.pid = None;
@@ -387,9 +456,7 @@ fn start_service(svc: &mut ManagedService) -> Result<String, String> {
                 svc.state = ServiceState::Failed;
                 Err(format!("waitpid({}): {}", pid, e))
             }
-        }
-    } else {
-        Ok(format!("{} started (pid {})", svc.unit.name, pid))
+        },
     }
 }
 
@@ -433,6 +500,7 @@ fn handle_client(
     services: &mut BTreeMap<String, ManagedService>,
     order: &[String],
     shutdown_action: &mut ShutdownAction,
+    pending_oneshots: &mut Vec<PendingOneshot>,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -465,24 +533,52 @@ fn handle_client(
             None => ControlResponse::err(format!("service '{}' not found", name)),
         },
         Ok(ControlRequest::Start(name)) => match services.get_mut(&name) {
-            Some(svc) => match start_service(svc) {
-                Ok(msg) => ControlResponse::ok(msg, Vec::new()),
+            Some(svc) => match start_service_nonblocking(svc) {
+                Ok(StartOutcome::Immediate(msg)) => ControlResponse::ok(msg, Vec::new()),
+                Ok(StartOutcome::PendingOneshot { service_name, pid }) => {
+                    pending_oneshots.push(PendingOneshot {
+                        service_name,
+                        pid,
+                        writer,
+                    });
+                    return;
+                }
                 Err(e) => ControlResponse::err(e),
             },
             None => ControlResponse::err(format!("service '{}' not found", name)),
         },
         Ok(ControlRequest::Stop(name)) => match services.get_mut(&name) {
-            Some(svc) => match stop_service(svc) {
-                Ok(msg) => ControlResponse::ok(msg, Vec::new()),
-                Err(e) => ControlResponse::err(e),
-            },
+            Some(svc) => {
+                fail_pending_oneshots_for_service(
+                    pending_oneshots,
+                    &name,
+                    "stopped while starting",
+                );
+                match stop_service(svc) {
+                    Ok(msg) => ControlResponse::ok(msg, Vec::new()),
+                    Err(e) => ControlResponse::err(e),
+                }
+            }
             None => ControlResponse::err(format!("service '{}' not found", name)),
         },
         Ok(ControlRequest::Restart(name)) => match services.get_mut(&name) {
             Some(svc) => {
+                fail_pending_oneshots_for_service(
+                    pending_oneshots,
+                    &name,
+                    "restarted while starting",
+                );
                 let _ = stop_service(svc);
-                match start_service(svc) {
-                    Ok(msg) => ControlResponse::ok(msg, Vec::new()),
+                match start_service_nonblocking(svc) {
+                    Ok(StartOutcome::Immediate(msg)) => ControlResponse::ok(msg, Vec::new()),
+                    Ok(StartOutcome::PendingOneshot { service_name, pid }) => {
+                        pending_oneshots.push(PendingOneshot {
+                            service_name,
+                            pid,
+                            writer,
+                        });
+                        return;
+                    }
                     Err(e) => ControlResponse::err(e),
                 }
             }
@@ -586,14 +682,30 @@ fn on_child_reaped(
     reaped_pid: i32,
     outcome: WaitOutcome,
     services: &mut BTreeMap<String, ManagedService>,
+    pending_oneshots: &mut Vec<PendingOneshot>,
 ) {
     let code = outcome.exit_code();
+    finish_pending_oneshots_for_pid(pending_oneshots, reaped_pid, code);
     for svc in services.values_mut() {
         if svc.pid == Some(reaped_pid) {
             svc.pid = None;
             svc.last_exit = Some(code);
             if svc.manually_stopped {
                 svc.state = ServiceState::Stopped;
+            } else if svc.unit.service_type == ServiceType::Oneshot {
+                if code == 0 {
+                    svc.state = ServiceState::Exited;
+                    println!(
+                        "[nilix-init] oneshot '{}' completed (exit=0)",
+                        svc.unit.name
+                    );
+                } else {
+                    svc.state = ServiceState::Failed;
+                    eprintln!(
+                        "[nilix-init] oneshot '{}' failed (exit={})",
+                        svc.unit.name, code
+                    );
+                }
             } else {
                 let should_restart = match svc.unit.restart {
                     RestartPolicy::No => false,
@@ -727,6 +839,7 @@ fn main() {
     }
 
     let mut shutdown_action = ShutdownAction::None;
+    let mut pending_oneshots: Vec<PendingOneshot> = Vec::new();
 
     while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
         // 1. Drain control socket connections.
@@ -734,7 +847,13 @@ fn main() {
             loop {
                 match l.accept() {
                     Ok((stream, _)) => {
-                        handle_client(stream, &mut services, &order, &mut shutdown_action);
+                        handle_client(
+                            stream,
+                            &mut services,
+                            &order,
+                            &mut shutdown_action,
+                            &mut pending_oneshots,
+                        );
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
@@ -770,7 +889,7 @@ fn main() {
                     continue;
                 }
             }
-            on_child_reaped(reaped_pid, outcome, &mut services);
+            on_child_reaped(reaped_pid, outcome, &mut services, &mut pending_oneshots);
         }
 
         // 3. Process scheduled service restarts.
@@ -780,7 +899,7 @@ fn main() {
                 if let Some(at) = svc.next_restart_at {
                     if now >= at {
                         svc.next_restart_at = None;
-                        if let Err(e) = start_service(svc) {
+                        if let Err(e) = start_service_nonblocking(svc) {
                             eprintln!("[nilix-init] restart '{}' failed: {}", name, e);
                         }
                     }
@@ -792,6 +911,10 @@ fn main() {
             break;
         }
         thread::sleep(Duration::from_millis(20));
+    }
+
+    for mut waiter in pending_oneshots.drain(..) {
+        let _ = ControlResponse::err("init shutting down").write_to(&mut waiter.writer);
     }
 
     // Orderly shutdown: stop all services in reverse dependency order.
@@ -839,5 +962,81 @@ mod tests {
         assert_eq!(svc.state, ServiceState::Failed);
         assert_eq!(svc.last_exit, Some(7));
         let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn test_oneshot_start_keeps_control_loop_responsive() {
+        use std::io::Write;
+        let dir = env::temp_dir().join(format!("nilix-init-async-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("init.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let unit = ServiceUnit::parse(
+            "name = slow\ntype = oneshot\nexec = /bin/sh -c 'sleep 0.3; exit 0'",
+            "slow",
+        )
+        .unwrap();
+        let mut services = BTreeMap::new();
+        services.insert("slow".to_string(), ManagedService::new(unit, &dir));
+        let order = vec!["slow".to_string()];
+        let mut shutdown = ShutdownAction::None;
+        let mut pending = Vec::new();
+
+        // Client 1 requests `START slow` in a background thread.
+        let sock_c1 = sock.clone();
+        let c1 = thread::spawn(move || {
+            let mut s = UnixStream::connect(&sock_c1).unwrap();
+            s.write_all(b"START slow\n").unwrap();
+            let mut r = BufReader::new(s);
+            ControlResponse::read_from(&mut r).unwrap()
+        });
+
+        // Wait until the server accepts Client 1 and puts the oneshot in `pending`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pending.is_empty() && Instant::now() < deadline {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_client(stream, &mut services, &order, &mut shutdown, &mut pending);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(
+            pending.len(),
+            1,
+            "oneshot start must not block handle_client"
+        );
+
+        // While the oneshot is still running, Client 2 must immediately receive a PING reply.
+        let sock_c2 = sock.clone();
+        let c2 = thread::spawn(move || {
+            let mut s = UnixStream::connect(&sock_c2).unwrap();
+            s.write_all(b"PING\n").unwrap();
+            let mut r = BufReader::new(s);
+            ControlResponse::read_from(&mut r).unwrap()
+        });
+
+        let mut c2_handled = false;
+        while (!pending.is_empty() || !c2_handled) && Instant::now() < deadline {
+            while let Ok((stream, _)) = listener.accept() {
+                handle_client(stream, &mut services, &order, &mut shutdown, &mut pending);
+                c2_handled = true;
+            }
+            while let Ok(Some((pid, outcome))) = sys::waitpid_nohang(-1) {
+                on_child_reaped(pid, outcome, &mut services, &mut pending);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let ping_resp = c2.join().unwrap();
+        assert!(ping_resp.ok, "PING must succeed while oneshot runs");
+        assert_eq!(ping_resp.summary, "PONG");
+
+        let start_resp = c1.join().unwrap();
+        assert!(start_resp.ok, "oneshot START must succeed once child exits");
+        assert_eq!(services["slow"].state, ServiceState::Exited);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
