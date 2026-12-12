@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
+use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -82,8 +83,10 @@ struct Job {
 struct Shell {
     vars: HashMap<String, String>,
     last_status: i32,
+    last_bg_pid: Option<u32>,
     args: Vec<String>,
     jobs: Vec<Job>,
+    completed_jobs: Vec<(u32, i32)>,
     should_exit: Option<i32>,
     errexit: bool,
 }
@@ -93,8 +96,10 @@ impl Shell {
         Self {
             vars: HashMap::new(),
             last_status: 0,
+            last_bg_pid: None,
             args,
             jobs: Vec::new(),
+            completed_jobs: Vec::new(),
             should_exit: None,
             errexit: false,
         }
@@ -103,6 +108,7 @@ impl Shell {
     fn lookup_var(&self, name: &str) -> String {
         match name {
             "?" => self.last_status.to_string(),
+            "!" => self.last_bg_pid.map(|p| p.to_string()).unwrap_or_default(),
             "$" => sys::pid().to_string(),
             "0" => self
                 .args
@@ -143,10 +149,10 @@ impl Shell {
                 continue;
             }
             if b == b'\\' && !in_single && i + 1 < bytes.len() {
-                let next = bytes[i + 1];
-                if !in_double || matches!(next, b'"' | b'\\' | b'$' | b'`') {
-                    out.push(next as char);
-                    i += 2;
+                let next_ch = raw[i + 1..].chars().next().unwrap();
+                if !in_double || matches!(next_ch, '"' | '\\' | '$' | '`') {
+                    out.push(next_ch);
+                    i += 1 + next_ch.len_utf8();
                     continue;
                 }
             }
@@ -159,7 +165,7 @@ impl Shell {
                         i = i + 2 + end_rel + 1;
                         continue;
                     }
-                } else if matches!(next, b'?' | b'$' | b'0'..=b'9') {
+                } else if matches!(next, b'?' | b'!' | b'$' | b'0'..=b'9') {
                     let name = &raw[i + 1..i + 2];
                     out.push_str(&self.lookup_var(name));
                     i += 2;
@@ -235,6 +241,7 @@ impl Shell {
     }
 
     fn reap_finished_jobs(&mut self) {
+        let mut completed = Vec::new();
         self.jobs.retain_mut(|job| {
             let last_pid = job.id;
             job.children.retain_mut(|child| match child.try_wait() {
@@ -247,8 +254,14 @@ impl Shell {
                 }
                 Err(_) => false,
             });
-            !job.children.is_empty()
+            if job.children.is_empty() {
+                completed.push((job.id, job.last_status.unwrap_or(0)));
+                false
+            } else {
+                true
+            }
         });
+        self.completed_jobs.extend(completed);
     }
 
     fn exec_pipeline(&mut self, pipeline: &Pipeline) -> i32 {
@@ -263,12 +276,12 @@ impl Shell {
 
         let count = pipeline.cmds.len();
         let mut children: Vec<Child> = Vec::with_capacity(count);
-        let mut prev_stdout: Option<std::process::ChildStdout> = None;
+        let mut prev_stdin: Option<File> = None;
 
         for (idx, raw_cmd) in pipeline.cmds.iter().enumerate() {
             let expanded = self.expand_cmd(raw_cmd);
             if expanded.argv.is_empty() {
-                drop(prev_stdout.take());
+                drop(prev_stdin.take());
                 continue;
             }
             let is_last = idx + 1 == count;
@@ -278,7 +291,7 @@ impl Shell {
                     eprintln!("nilix-sh: {}: command not found", expanded.argv[0]);
                     // Close unused pipe read ends before waiting so upstream producers
                     // receive SIGPIPE/EPIPE instead of blocking on a full pipe buffer.
-                    drop(prev_stdout.take());
+                    drop(prev_stdin.take());
                     for mut c in children {
                         let _ = c.wait();
                     }
@@ -303,17 +316,34 @@ impl Shell {
                 cmd.env(k, v);
             }
 
-            if let Some(prev) = prev_stdout.take() {
+            if let Some(prev) = prev_stdin.take() {
                 cmd.stdin(Stdio::from(prev));
             }
-            if !is_last {
-                cmd.stdout(Stdio::piped());
-            }
 
-            if let Err(e) = apply_redirs_to_command(&mut cmd, &expanded.redirs) {
+            let (pipe_out, next_in) = if !is_last {
+                match sys::create_pipe_cloexec() {
+                    Ok((r_fd, w_fd)) => {
+                        let r_file = unsafe { File::from_raw_fd(r_fd) };
+                        let w_file = unsafe { File::from_raw_fd(w_fd) };
+                        (Some(w_file), Some(r_file))
+                    }
+                    Err(e) => {
+                        eprintln!("nilix-sh: pipe error: {}", e);
+                        drop(cmd);
+                        for mut c in children {
+                            let _ = c.wait();
+                        }
+                        return 1;
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+            if let Err(e) = apply_redirs_to_command(&mut cmd, pipe_out, &expanded.redirs) {
                 eprintln!("nilix-sh: redirection error: {}", e);
                 drop(cmd);
-                drop(prev_stdout.take());
+                drop(next_in);
                 for mut c in children {
                     let _ = c.wait();
                 }
@@ -321,16 +351,14 @@ impl Shell {
             }
 
             match cmd.spawn() {
-                Ok(mut child) => {
-                    if !is_last {
-                        prev_stdout = child.stdout.take();
-                    }
+                Ok(child) => {
+                    prev_stdin = next_in;
                     children.push(child);
                 }
                 Err(e) => {
                     eprintln!("nilix-sh: {}: {}", expanded.argv[0], e);
                     drop(cmd);
-                    drop(prev_stdout.take());
+                    drop(next_in);
                     for mut c in children {
                         let _ = c.wait();
                     }
@@ -339,11 +367,12 @@ impl Shell {
             }
         }
 
-        drop(prev_stdout.take());
+        drop(prev_stdin.take());
 
         if pipeline.background {
             if let Some(last) = children.last() {
                 let pid = last.id();
+                self.last_bg_pid = Some(pid);
                 let desc = pipeline
                     .cmds
                     .iter()
@@ -435,7 +464,7 @@ impl Shell {
         for (k, v) in &cmd.assignments {
             proc_cmd.env(k, v);
         }
-        if let Err(e) = apply_redirs_to_command(&mut proc_cmd, &cmd.redirs) {
+        if let Err(e) = apply_redirs_to_command(&mut proc_cmd, None, &cmd.redirs) {
             eprintln!("nilix-sh: redirection error: {}", e);
             return 1;
         }
@@ -593,18 +622,36 @@ impl Shell {
                 0
             }
             "wait" => {
-                let mut code = 0;
-                if let Some(pid_arg) = args.first().and_then(|s| s.parse::<u32>().ok()) {
+                self.reap_finished_jobs();
+                if let Some(raw_arg) = args.first() {
+                    let Ok(pid_arg) = raw_arg.parse::<u32>() else {
+                        eprintln!("nilix-sh: wait: invalid pid '{}'", raw_arg);
+                        return 2;
+                    };
                     if let Some(pos) = self.jobs.iter().position(|j| j.id == pid_arg) {
                         let job = self.jobs.remove(pos);
-                        code = wait_job(job);
+                        wait_job(job)
+                    } else if let Some(pos) =
+                        self.completed_jobs.iter().position(|(p, _)| *p == pid_arg)
+                    {
+                        self.completed_jobs.remove(pos).1
+                    } else {
+                        eprintln!(
+                            "nilix-sh: wait: pid {} is not a child of this shell",
+                            pid_arg
+                        );
+                        127
                     }
                 } else {
+                    let mut code = 0;
+                    for (_, status) in self.completed_jobs.drain(..) {
+                        code = status;
+                    }
                     for job in self.jobs.drain(..) {
                         code = wait_job(job);
                     }
+                    code
                 }
-                code
             }
             "exit" => {
                 let code = args
@@ -721,8 +768,14 @@ fn shell_quote_argv(argv: &[String]) -> String {
         .join(" ")
 }
 
-fn apply_redirs_to_command(cmd: &mut Command, redirs: &[Redir]) -> io::Result<()> {
-    let mut last_stdout_file: Option<File> = None;
+fn apply_redirs_to_command(
+    cmd: &mut Command,
+    initial_stdout: Option<File>,
+    redirs: &[Redir],
+) -> io::Result<()> {
+    let mut cur_stdout: Option<File> = initial_stdout;
+    let mut cur_stderr: Option<File> = None;
+
     for r in redirs {
         match r {
             Redir::Stdin(p) => {
@@ -730,29 +783,33 @@ fn apply_redirs_to_command(cmd: &mut Command, redirs: &[Redir]) -> io::Result<()
                 cmd.stdin(Stdio::from(f));
             }
             Redir::StdoutTrunc(p) => {
-                let f = File::create(p)?;
-                last_stdout_file = f.try_clone().ok();
-                cmd.stdout(Stdio::from(f));
+                cur_stdout = Some(File::create(p)?);
             }
             Redir::StdoutAppend(p) => {
-                let f = OpenOptions::new().create(true).append(true).open(p)?;
-                last_stdout_file = f.try_clone().ok();
-                cmd.stdout(Stdio::from(f));
+                cur_stdout = Some(OpenOptions::new().create(true).append(true).open(p)?);
             }
             Redir::StderrTrunc(p) => {
-                let f = File::create(p)?;
-                cmd.stderr(Stdio::from(f));
+                cur_stderr = Some(File::create(p)?);
             }
             Redir::StderrAppend(p) => {
-                let f = OpenOptions::new().create(true).append(true).open(p)?;
-                cmd.stderr(Stdio::from(f));
+                cur_stderr = Some(OpenOptions::new().create(true).append(true).open(p)?);
             }
             Redir::StderrToStdout => {
-                if let Some(ref out_f) = last_stdout_file {
-                    cmd.stderr(Stdio::from(out_f.try_clone()?));
+                if let Some(ref out_f) = cur_stdout {
+                    cur_stderr = Some(out_f.try_clone()?);
+                } else {
+                    let dup_fd = sys::dup_cloexec(1)?;
+                    cur_stderr = Some(unsafe { File::from_raw_fd(dup_fd) });
                 }
             }
         }
+    }
+
+    if let Some(out_f) = cur_stdout {
+        cmd.stdout(Stdio::from(out_f));
+    }
+    if let Some(err_f) = cur_stderr {
+        cmd.stderr(Stdio::from(err_f));
     }
     Ok(())
 }
@@ -846,7 +903,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             } else if c == b'\\' && !in_single {
                 i += 1;
                 if i < bytes.len() {
-                    i += 1;
+                    let ch = input[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
                 }
             } else if !in_single
                 && !in_double
@@ -1149,5 +1207,63 @@ mod tests {
         assert!(sh.jobs.is_empty());
         assert_eq!(fs::read_to_string(&out).unwrap(), "bg-pipe-ok\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wait_preserves_completed_job_status_and_rejects_unknown_pid() {
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+        assert_eq!(sh.run_line("sh -c 'exit 42' &"), 0);
+        let bg_pid = sh.last_bg_pid.expect("last_bg_pid recorded");
+        // Allow background job to exit and be reaped during a subsequent foreground command.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(sh.run_line("true"), 0);
+        assert!(sh.jobs.is_empty());
+        // `wait <pid>` must still observe the preserved exit status 42.
+        assert_eq!(sh.run_line(&format!("wait {}", bg_pid)), 42);
+        // Once consumed, waiting on the same PID again (or an unknown PID) must fail with 127.
+        assert_eq!(sh.run_line(&format!("wait {}", bg_pid)), 127);
+        assert_eq!(sh.run_line("wait 999999"), 127);
+        assert_eq!(sh.run_line("wait notapid"), 2);
+    }
+
+    #[test]
+    fn test_stderr_to_stdout_into_pipe_and_redir_order() {
+        let dir = env::temp_dir().join(format!("nilix-sh-redir-test-{}", sys::pid()));
+        let _ = fs::create_dir_all(&dir);
+        let pipe_out = dir.join("pipe.txt");
+        let file_out = dir.join("file.txt");
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+
+        // `2>&1 | cat` must forward producer stderr into the pipeline.
+        let rc1 = sh.run_line(&format!(
+            "sh -c 'echo from-err >&2' 2>&1 | cat > {}",
+            pipe_out.display()
+        ));
+        assert_eq!(rc1, 0);
+        assert_eq!(fs::read_to_string(&pipe_out).unwrap(), "from-err\n");
+
+        // `2>&1 > file | cat` must send stderr to the pipe and stdout to `file`.
+        let rc2 = sh.run_line(&format!(
+            "sh -c 'echo to-file; echo to-pipe >&2' 2>&1 > {} | cat > {}",
+            file_out.display(),
+            pipe_out.display()
+        ));
+        assert_eq!(rc2, 0);
+        assert_eq!(fs::read_to_string(&file_out).unwrap(), "to-file\n");
+        assert_eq!(fs::read_to_string(&pipe_out).unwrap(), "to-pipe\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_utf8_backslash_escape_in_tokenize_and_expand() {
+        let sh = Shell::new(vec!["nilix-sh".into()]);
+        let toks = tokenize(r"echo \中\文").expect("tokenize escaped UTF-8");
+        assert_eq!(
+            toks,
+            vec![Token::Word("echo".into()), Token::Word(r"\中\文".into()),]
+        );
+        assert_eq!(sh.expand_word(r"\中\文"), "中文");
+        assert_eq!(sh.expand_word(r"\éa"), "éa");
     }
 }

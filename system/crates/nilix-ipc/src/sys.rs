@@ -70,7 +70,7 @@ const IFF_RUNNING: i16 = 0x40;
 const RTF_UP: u16 = 0x0001;
 const RTF_GATEWAY: u16 = 0x0002;
 
-// Open / fcntl constants
+// Open / fcntl / flock constants
 pub const O_RDONLY: i32 = 0;
 pub const O_WRONLY: i32 = 1;
 pub const O_RDWR: i32 = 2;
@@ -78,11 +78,19 @@ pub const O_CREAT: i32 = 0x40;
 pub const O_TRUNC: i32 = 0x200;
 pub const O_APPEND: i32 = 0x400;
 pub const O_NONBLOCK: i32 = 0x800;
+pub const LOCK_EX: i32 = 2;
+pub const LOCK_NB: i32 = 4;
+pub const LOCK_UN: i32 = 8;
+const F_SETFD: i32 = 2;
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
+const F_DUPFD_CLOEXEC: i32 = 1030;
+const FD_CLOEXEC: i32 = 1;
 
 // Raw syscall numbers (x86_64)
 const SYS_PIVOT_ROOT: i64 = 155;
+const SYS_PIDFD_SEND_SIGNAL: i64 = 424;
+const SYS_PIDFD_OPEN: i64 = 434;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -196,7 +204,9 @@ extern "C" {
     fn sysinfo(info: *mut SysInfoRaw) -> i32;
     fn open(path: *const i8, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
+    fn dup(oldfd: i32) -> i32;
     fn dup2(oldfd: i32, newfd: i32) -> i32;
+    fn flock(fd: i32, operation: i32) -> i32;
     fn pipe(fds: *mut i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
@@ -559,6 +569,81 @@ pub fn create_pipe() -> io::Result<(RawFd, RawFd)> {
     }
 }
 
+pub fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    let rc = unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub fn create_pipe_cloexec() -> io::Result<(RawFd, RawFd)> {
+    let (r, w) = create_pipe()?;
+    if let Err(e) = set_cloexec(r).and_then(|()| set_cloexec(w)) {
+        close_raw(r);
+        close_raw(w);
+        return Err(e);
+    }
+    Ok((r, w))
+}
+
+pub fn dup_cloexec(oldfd: RawFd) -> io::Result<RawFd> {
+    let fd = unsafe { fcntl(oldfd, F_DUPFD_CLOEXEC, 0) };
+    if fd >= 0 {
+        return Ok(fd);
+    }
+    let fd2 = unsafe { dup(oldfd) };
+    if fd2 < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Err(e) = set_cloexec(fd2) {
+        close_raw(fd2);
+        return Err(e);
+    }
+    Ok(fd2)
+}
+
+pub fn flock_raw(fd: RawFd, op: i32) -> io::Result<()> {
+    loop {
+        let rc = unsafe { flock(fd, op) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+pub fn pidfd_open(target_pid: i32, flags: u32) -> io::Result<RawFd> {
+    let rc = unsafe { syscall(SYS_PIDFD_OPEN, target_pid as i64, flags as i64) };
+    if rc >= 0 {
+        Ok(rc as RawFd)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub fn pidfd_send_signal(pidfd: RawFd, sig: i32) -> io::Result<()> {
+    let rc = unsafe {
+        syscall(
+            SYS_PIDFD_SEND_SIGNAL,
+            pidfd as i64,
+            sig as i64,
+            0usize,
+            0usize,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 pub fn set_nonblocking(fd: RawFd, nonblock: bool) -> io::Result<()> {
     let flags = unsafe { fcntl(fd, F_GETFL) };
     if flags < 0 {
@@ -885,5 +970,19 @@ mod tests {
     fn test_rtentry_size_matches_linux_x86_64() {
         assert_eq!(core::mem::size_of::<RtEntry>(), 120);
         assert_eq!(core::mem::size_of::<IfReq>(), 40);
+    }
+
+    #[test]
+    fn test_pidfd_and_flock_on_host() {
+        let pfd = pidfd_open(pid(), 0).expect("pidfd_open(self)");
+        assert!(pidfd_send_signal(pfd, 0).is_ok());
+        close_raw(pfd);
+
+        let path = std::env::temp_dir().join(format!("nilix-ipc-flock-{}.lock", pid()));
+        let fd = open_raw(&path, O_RDWR | O_CREAT, 0o600).expect("open lock");
+        flock_raw(fd, LOCK_EX | LOCK_NB).expect("flock LOCK_EX");
+        flock_raw(fd, LOCK_UN).expect("flock LOCK_UN");
+        close_raw(fd);
+        let _ = std::fs::remove_file(&path);
     }
 }

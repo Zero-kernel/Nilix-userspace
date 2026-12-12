@@ -33,6 +33,14 @@ DEFAULT_FS_UUID = "4e696c69-7852-4f6f-b466-733030303031"
 DEFAULT_HASH_SEED = "4e696c69-7848-4153-b830-303030303031"
 DEBUGFS_BANNER_RE = re.compile(r"^debugfs\s+\d+\.\d+(?:\.\d+)?\b")
 
+
+def quote_debugfs_arg(value: str | Path) -> str:
+    """Encode an operand for e2fsprogs debugfs command files (ss parser rules)."""
+    text = str(value)
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"debugfs path contains unsupported control character: {text!r}")
+    return '"' + text.replace('"', '""') + '"'
+
 OCI_DEMO_CONFIG = {
     "ociVersion": "1.0.2",
     "hostname": "nilix-oci-demo",
@@ -176,8 +184,9 @@ def build_ext3_rootfs(
         cmds: list[str] = []
 
         def stamp_inode(path_str: str) -> None:
+            q_path = quote_debugfs_arg(path_str)
             for field in ("atime", "ctime", "mtime", "crtime"):
-                cmds.append(f"set_inode_field {path_str} {field} @{build_epoch}")
+                cmds.append(f"set_inode_field {q_path} {field} @{build_epoch}")
 
         def ensure_dir(path_str: str) -> None:
             cur = ""
@@ -186,20 +195,20 @@ def build_ext3_rootfs(
                     continue
                 cur += "/" + part
                 if cur not in dirs_created:
-                    cmds.append(f"mkdir {cur}")
+                    cmds.append(f"mkdir {quote_debugfs_arg(cur)}")
                     stamp_inode(cur)
                     dirs_created.add(cur)
 
         def write_file(src: Path, dst: str, mode: str) -> None:
             ensure_dir(str(Path(dst).parent))
-            cmds.append(f"write {src} {dst}")
-            cmds.append(f"set_inode_field {dst} mode {mode}")
+            cmds.append(f"write {quote_debugfs_arg(src)} {quote_debugfs_arg(dst)}")
+            cmds.append(f"set_inode_field {quote_debugfs_arg(dst)} mode {mode}")
             stamp_inode(dst)
             copied_files.append((src, dst))
 
         def add_symlink(link_path: str, target: str) -> None:
             ensure_dir(str(Path(link_path).parent))
-            cmds.append(f"symlink {link_path} {target}")
+            cmds.append(f"symlink {quote_debugfs_arg(link_path)} {quote_debugfs_arg(target)}")
             stamp_inode(link_path)
 
         # 1. Standard Linux FHS directory skeleton
@@ -334,7 +343,7 @@ def build_ext3_rootfs(
         verify_pairs: list[tuple[Path, str, Path]] = []
         for idx, (src, dst) in enumerate(copied_files):
             dumped = verify_dir / f"file_{idx:04d}"
-            dump_cmds.append(f"dump {dst} {dumped}")
+            dump_cmds.append(f"dump {quote_debugfs_arg(dst)} {quote_debugfs_arg(dumped)}")
             verify_pairs.append((src, dst, dumped))
         dump_cmd_file = td_path / "verify.cmds"
         dump_cmd_file.write_text("\n".join(dump_cmds) + "\n", encoding="utf-8")
