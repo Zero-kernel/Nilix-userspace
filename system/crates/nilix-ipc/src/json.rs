@@ -113,6 +113,7 @@ impl JsonValue {
 }
 
 struct Parser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -120,6 +121,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            src: input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -164,6 +166,17 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("short \\u escape".to_string());
+        }
+        let slice = &self.src[self.pos..self.pos + 4];
+        let code =
+            u16::from_str_radix(slice, 16).map_err(|_| "invalid hex in \\u escape".to_string())?;
+        self.pos += 4;
+        Ok(code)
+    }
+
     fn parse_string(&mut self) -> Result<String, String> {
         if self.peek() != Some(b'"') {
             return Err(format!("expected '\"' at {}", self.pos));
@@ -172,10 +185,13 @@ impl<'a> Parser<'a> {
         let mut out = String::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            self.pos += 1;
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    self.pos += 1;
                     if self.pos >= self.bytes.len() {
                         return Err("unterminated string escape".to_string());
                     }
@@ -191,29 +207,52 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("short \\u escape".to_string());
-                            }
-                            let hex = core::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "invalid utf-8 in \\u escape".to_string())?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| "invalid hex in \\u escape".to_string())?;
-                            self.pos += 4;
-                            if let Some(ch) = char::from_u32(code) {
+                            let unit = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&unit) {
+                                // RFC 8259 §7: high surrogate must be paired with a low surrogate.
+                                if self.pos + 2 > self.bytes.len()
+                                    || self.bytes[self.pos] != b'\\'
+                                    || self.bytes[self.pos + 1] != b'u'
+                                {
+                                    return Err(
+                                        "unpaired high surrogate in JSON string".to_string()
+                                    );
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("invalid low surrogate in JSON string".to_string());
+                                }
+                                let scalar = 0x10000
+                                    + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                let ch = char::from_u32(scalar)
+                                    .ok_or_else(|| "invalid surrogate scalar".to_string())?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                return Err("unpaired low surrogate in JSON string".to_string());
+                            } else {
+                                let ch = char::from_u32(unit as u32)
+                                    .ok_or_else(|| "invalid unicode scalar".to_string())?;
                                 out.push(ch);
                             }
                         }
                         _ => return Err(format!("unknown escape \\{}", esc as char)),
                     }
                 }
+                0x00..=0x1F => {
+                    return Err(format!("unescaped control byte {:#x} in JSON string", b));
+                }
                 _ => {
-                    // Decode UTF-8 sequence starting at self.pos - 1
-                    let start = self.pos - 1;
-                    let s = core::str::from_utf8(&self.bytes[start..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let ch = s.chars().next().unwrap();
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    // Copy the entire unescaped span in O(span) without re-validating UTF-8.
+                    let start = self.pos;
+                    while self.pos < self.bytes.len() {
+                        let c = self.bytes[self.pos];
+                        if c == b'"' || c == b'\\' || c < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    out.push_str(&self.src[start..self.pos]);
                 }
             }
         }
@@ -338,5 +377,26 @@ mod tests {
         assert_eq!(args[2].as_str(), Some("echo \"hello\""));
         let serialized = v.to_json_string();
         assert_eq!(parse_json(&serialized).unwrap(), v);
+    }
+
+    #[test]
+    fn test_json_unicode_surrogate_pairs_and_large_string_performance() {
+        // Valid UTF-16 surrogate pair for U+1F600 (😀) and U+10437 (𐐷).
+        let v = parse_json(r#"{"emoji":"\uD83D\uDE00","deseret":"\uD801\uDC37","bmp":"\u4E2D"}"#)
+            .expect("valid surrogate pairs");
+        assert_eq!(v.get("emoji").and_then(JsonValue::as_str), Some("😀"));
+        assert_eq!(v.get("deseret").and_then(JsonValue::as_str), Some("𐐷"));
+        assert_eq!(v.get("bmp").and_then(JsonValue::as_str), Some("中"));
+
+        // Unmatched surrogates must be rejected, never silently dropped.
+        assert!(parse_json(r#""\uD83D""#).is_err());
+        assert!(parse_json(r#""\uD83Dabc""#).is_err());
+        assert!(parse_json(r#""\uD83D\u0041""#).is_err());
+        assert!(parse_json(r#""\uDE00""#).is_err());
+
+        // Large 128 KiB string parses linearly without quadratic UTF-8 rescans.
+        let big = format!("\"{}\"", "a".repeat(131_072));
+        let parsed = parse_json(&big).expect("large string");
+        assert_eq!(parsed.as_str().map(str::len), Some(131_072));
     }
 }

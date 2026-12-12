@@ -324,7 +324,8 @@ impl Shell {
                 continue;
             }
             let is_last = idx + 1 == count;
-            let prog_path = match self.resolve_command_for_pipeline(&expanded.argv[0]) {
+            let eff_path = self.effective_path(&expanded.assignments);
+            let prog_path = match self.resolve_command_for_pipeline(&expanded.argv[0], &eff_path) {
                 Some(p) => p,
                 None => {
                     eprintln!("nilix-sh: {}: command not found", expanded.argv[0]);
@@ -379,8 +380,10 @@ impl Shell {
                 (None, None)
             };
 
-            if let Err(e) = apply_redirs_to_command(&mut cmd, pipe_out, &expanded.redirs) {
-                eprintln!("nilix-sh: redirection error: {}", e);
+            if let Err((msg, mut err_target)) =
+                apply_redirs_to_command(&mut cmd, pipe_out, &expanded.redirs)
+            {
+                write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
                 drop(cmd);
                 drop(next_in);
                 for mut c in children {
@@ -458,8 +461,20 @@ impl Shell {
         }
     }
 
-    fn resolve_command_for_pipeline(&self, name: &str) -> Option<PathBuf> {
-        if let Some(p) = resolve_in_path(name) {
+    fn effective_path(&self, assignments: &[(String, String)]) -> String {
+        if let Some((_, val)) = assignments.iter().rev().find(|(k, _)| k == "PATH") {
+            return val.clone();
+        }
+        if let Some(val) = self.vars.get("PATH") {
+            return val.clone();
+        }
+        env::var("PATH").unwrap_or_else(|_| {
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
+        })
+    }
+
+    fn resolve_command_for_pipeline(&self, name: &str, path_var: &str) -> Option<PathBuf> {
+        if let Some(p) = resolve_in_path_with(name, path_var) {
             return Some(p);
         }
         if is_builtin(name) {
@@ -478,11 +493,12 @@ impl Shell {
         }
 
         let name = cmd.argv[0].as_str();
+        let eff_path = self.effective_path(&cmd.assignments);
         if is_builtin(name) {
-            return self.exec_builtin(name, &cmd.argv[1..], &cmd.redirs);
+            return self.exec_builtin(name, &cmd.argv[1..], &cmd.redirs, &eff_path);
         }
 
-        let Some(prog_path) = resolve_in_path(name) else {
+        let Some(prog_path) = resolve_in_path_with(name, &eff_path) else {
             eprintln!("nilix-sh: {}: command not found", name);
             return 127;
         };
@@ -497,8 +513,10 @@ impl Shell {
         for (k, v) in &cmd.assignments {
             proc_cmd.env(k, v);
         }
-        if let Err(e) = apply_redirs_to_command(&mut proc_cmd, None, &cmd.redirs) {
-            eprintln!("nilix-sh: redirection error: {}", e);
+        if let Err((msg, mut err_target)) =
+            apply_redirs_to_command(&mut proc_cmd, None, &cmd.redirs)
+        {
+            write_diag(&mut err_target, &format!("nilix-sh: {}\n", msg));
             return 1;
         }
 
@@ -511,9 +529,16 @@ impl Shell {
         }
     }
 
-    fn exec_builtin(&mut self, name: &str, args: &[String], redirs: &[Redir]) -> i32 {
+    fn exec_builtin(
+        &mut self,
+        name: &str,
+        args: &[String],
+        redirs: &[Redir],
+        eff_path: &str,
+    ) -> i32 {
         // Apply input, stdout, and stderr redirections in strict left-to-right order
-        // (including `2>`, `2>>`, and `2>&1`) for foreground builtins.
+        // (including `2>`, `2>>`, and `2>&1`) for foreground builtins, routing any
+        // setup diagnostic through the stderr destination selected so far.
         let mut in_file: Option<File> = None;
         let mut out_file: Option<File> = None;
         let mut err_file: Option<File> = None;
@@ -522,14 +547,14 @@ impl Shell {
                 Redir::Stdin(p) => match File::open(p) {
                     Ok(f) => in_file = Some(f),
                     Err(e) => {
-                        eprintln!("nilix-sh: {}: {}", p, e);
+                        write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
                         return 1;
                     }
                 },
                 Redir::StdoutTrunc(p) => match File::create(p) {
                     Ok(f) => out_file = Some(f),
                     Err(e) => {
-                        eprintln!("nilix-sh: {}: {}", p, e);
+                        write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
                         return 1;
                     }
                 },
@@ -537,7 +562,7 @@ impl Shell {
                     match OpenOptions::new().create(true).append(true).open(p) {
                         Ok(f) => out_file = Some(f),
                         Err(e) => {
-                            eprintln!("nilix-sh: {}: {}", p, e);
+                            write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
                             return 1;
                         }
                     }
@@ -545,7 +570,7 @@ impl Shell {
                 Redir::StderrTrunc(p) => match File::create(p) {
                     Ok(f) => err_file = Some(f),
                     Err(e) => {
-                        eprintln!("nilix-sh: {}: {}", p, e);
+                        write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
                         return 1;
                     }
                 },
@@ -553,7 +578,7 @@ impl Shell {
                     match OpenOptions::new().create(true).append(true).open(p) {
                         Ok(f) => err_file = Some(f),
                         Err(e) => {
-                            eprintln!("nilix-sh: {}: {}", p, e);
+                            write_diag(&mut err_file, &format!("nilix-sh: {}: {}\n", p, e));
                             return 1;
                         }
                     }
@@ -563,7 +588,7 @@ impl Shell {
                         match f.try_clone() {
                             Ok(cloned) => err_file = Some(cloned),
                             Err(e) => {
-                                eprintln!("nilix-sh: 2>&1: {}", e);
+                                write_diag(&mut err_file, &format!("nilix-sh: 2>&1: {}\n", e));
                                 return 1;
                             }
                         }
@@ -571,7 +596,7 @@ impl Shell {
                         match sys::dup_cloexec(1) {
                             Ok(fd) => err_file = Some(unsafe { File::from_raw_fd(fd) }),
                             Err(e) => {
-                                eprintln!("nilix-sh: 2>&1: {}", e);
+                                write_diag(&mut err_file, &format!("nilix-sh: 2>&1: {}\n", e));
                                 return 1;
                             }
                         }
@@ -693,7 +718,7 @@ impl Shell {
             "which" => {
                 let mut rc = 0;
                 for a in args {
-                    if let Some(p) = resolve_in_path(a) {
+                    if let Some(p) = resolve_in_path_with(a, eff_path) {
                         if let Err(e) = write_out(&format!("{}\n", p.display())) {
                             write_err(&format!("which: write error: {}\n", e));
                             return 1;
@@ -896,18 +921,24 @@ fn parse_pair(a: &str, b: &str) -> Option<(i64, i64)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
-fn resolve_in_path(cmd: &str) -> Option<PathBuf> {
+fn write_diag(err_file: &mut Option<File>, msg: &str) {
+    if let Some(ref mut f) = err_file {
+        let _ = f.write_all(msg.as_bytes());
+        let _ = f.flush();
+    } else {
+        let _ = io::stderr().write_all(msg.as_bytes());
+        let _ = io::stderr().flush();
+    }
+}
+
+fn resolve_in_path_with(cmd: &str, path_var: &str) -> Option<PathBuf> {
     if cmd.contains('/') {
         let p = PathBuf::from(cmd);
         return if p.is_file() { Some(p) } else { None };
     }
-    let path_var = env::var("PATH")
-        .unwrap_or_else(|_| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
     for dir in path_var.split(':') {
-        if dir.is_empty() {
-            continue;
-        }
-        let candidate = Path::new(dir).join(cmd);
+        let base = if dir.is_empty() { "." } else { dir };
+        let candidate = Path::new(base).join(cmd);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -926,34 +957,45 @@ fn apply_redirs_to_command(
     cmd: &mut Command,
     initial_stdout: Option<File>,
     redirs: &[Redir],
-) -> io::Result<()> {
+) -> Result<(), (String, Option<File>)> {
     let mut cur_stdout: Option<File> = initial_stdout;
     let mut cur_stderr: Option<File> = None;
 
     for r in redirs {
         match r {
-            Redir::Stdin(p) => {
-                let f = File::open(p)?;
-                cmd.stdin(Stdio::from(f));
-            }
-            Redir::StdoutTrunc(p) => {
-                cur_stdout = Some(File::create(p)?);
-            }
-            Redir::StdoutAppend(p) => {
-                cur_stdout = Some(OpenOptions::new().create(true).append(true).open(p)?);
-            }
-            Redir::StderrTrunc(p) => {
-                cur_stderr = Some(File::create(p)?);
-            }
-            Redir::StderrAppend(p) => {
-                cur_stderr = Some(OpenOptions::new().create(true).append(true).open(p)?);
-            }
+            Redir::Stdin(p) => match File::open(p) {
+                Ok(f) => {
+                    cmd.stdin(Stdio::from(f));
+                }
+                Err(e) => return Err((format!("{}: {}", p, e), cur_stderr)),
+            },
+            Redir::StdoutTrunc(p) => match File::create(p) {
+                Ok(f) => cur_stdout = Some(f),
+                Err(e) => return Err((format!("{}: {}", p, e), cur_stderr)),
+            },
+            Redir::StdoutAppend(p) => match OpenOptions::new().create(true).append(true).open(p) {
+                Ok(f) => cur_stdout = Some(f),
+                Err(e) => return Err((format!("{}: {}", p, e), cur_stderr)),
+            },
+            Redir::StderrTrunc(p) => match File::create(p) {
+                Ok(f) => cur_stderr = Some(f),
+                Err(e) => return Err((format!("{}: {}", p, e), cur_stderr)),
+            },
+            Redir::StderrAppend(p) => match OpenOptions::new().create(true).append(true).open(p) {
+                Ok(f) => cur_stderr = Some(f),
+                Err(e) => return Err((format!("{}: {}", p, e), cur_stderr)),
+            },
             Redir::StderrToStdout => {
                 if let Some(ref out_f) = cur_stdout {
-                    cur_stderr = Some(out_f.try_clone()?);
+                    match out_f.try_clone() {
+                        Ok(cloned) => cur_stderr = Some(cloned),
+                        Err(e) => return Err((format!("2>&1: {}", e), cur_stderr)),
+                    }
                 } else {
-                    let dup_fd = sys::dup_cloexec(1)?;
-                    cur_stderr = Some(unsafe { File::from_raw_fd(dup_fd) });
+                    match sys::dup_cloexec(1) {
+                        Ok(dup_fd) => cur_stderr = Some(unsafe { File::from_raw_fd(dup_fd) }),
+                        Err(e) => return Err((format!("2>&1: {}", e), cur_stderr)),
+                    }
                 }
             }
         }
@@ -1542,6 +1584,70 @@ mod tests {
             assert_eq!(rc3, 1);
             assert_eq!(sh_e.should_exit, Some(1));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_effective_path_override_and_redir_setup_error_routing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("nilix-sh-path-redir-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        let tools = dir.join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        let tool_bin = tools.join("my_custom_tool");
+        fs::write(&tool_bin, "#!/bin/sh\necho custom-tool-ran\n").unwrap();
+        fs::set_permissions(&tool_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_file = dir.join("tool.out");
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+        // Command-scoped `PATH=... tool` must resolve `tool` in the assigned PATH.
+        let rc1 = sh.run_line(&format!(
+            "PATH={} my_custom_tool > {}",
+            tools.display(),
+            out_file.display()
+        ));
+        assert_eq!(rc1, 0);
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "custom-tool-ran\n");
+
+        // Standalone shell variable `PATH=...` must also be used for foreground & pipelines.
+        let pipe_out = dir.join("pipe.out");
+        let rc2 = sh.run_line(&format!(
+            "PATH={}:/bin:/usr/bin; my_custom_tool | cat > {}",
+            tools.display(),
+            pipe_out.display()
+        ));
+        assert_eq!(rc2, 0);
+        assert_eq!(fs::read_to_string(&pipe_out).unwrap(), "custom-tool-ran\n");
+
+        // Redirection setup errors must be routed to stderr selected by preceding `2>`.
+        let builtin_err = dir.join("builtin_err.txt");
+        let rc3 = sh.run_line(&format!(
+            "read VALUE 2>{} < {}/missing.in",
+            builtin_err.display(),
+            dir.display()
+        ));
+        assert_eq!(rc3, 1);
+        let b_diag = fs::read_to_string(&builtin_err).unwrap();
+        assert!(
+            b_diag.contains("missing.in"),
+            "builtin setup error missing from redirected stderr: {}",
+            b_diag
+        );
+
+        let ext_err = dir.join("ext_err.txt");
+        let rc4 = sh.run_line(&format!(
+            "/bin/cat 2>{} < {}/missing2.in",
+            ext_err.display(),
+            dir.display()
+        ));
+        assert_eq!(rc4, 1);
+        let e_diag = fs::read_to_string(&ext_err).unwrap();
+        assert!(
+            e_diag.contains("missing2.in"),
+            "external setup error missing from redirected stderr: {}",
+            e_diag
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

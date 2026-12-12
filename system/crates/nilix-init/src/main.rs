@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -350,11 +349,66 @@ enum StartOutcome {
 }
 
 const MAX_PENDING_ONESHOTS: usize = 16;
+const MAX_CONTROL_FRAME_BYTES: usize = 4096;
+const CONTROL_REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 
 struct PendingOneshot {
     service_name: String,
     pid: i32,
     writer: UnixStream,
+}
+
+/// Read a single newline-terminated control request bounded by both total byte
+/// length (`max_bytes`) and an overall wall-clock deadline (`timeout`), so a
+/// misbehaving or slow-drip client cannot stall PID 1's control/reaping loop or
+/// grow memory without bound.
+fn read_bounded_request_line(
+    stream: &mut UnixStream,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::Read;
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("control request timed out".to_string());
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Err("empty control request".to_string());
+                }
+                break;
+            }
+            Ok(_) => {
+                buf.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if buf.len() > max_bytes {
+                    return Err(format!("control request exceeded {} byte limit", max_bytes));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err("control request timed out".to_string());
+            }
+            Err(e) => return Err(format!("control read failed: {}", e)),
+        }
+    }
+
+    String::from_utf8(buf).map_err(|_| "control request is not valid UTF-8".to_string())
 }
 
 fn start_service_nonblocking(svc: &mut ManagedService) -> Result<StartOutcome, String> {
@@ -527,24 +581,31 @@ enum ShutdownAction {
 }
 
 fn handle_client(
-    stream: UnixStream,
+    mut stream: UnixStream,
     services: &mut BTreeMap<String, ManagedService>,
     order: &[String],
     shutdown_action: &mut ShutdownAction,
     pending_oneshots: &mut Vec<PendingOneshot>,
 ) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(CONTROL_REQUEST_DEADLINE));
     let mut writer = match stream.try_clone() {
         Ok(w) => w,
         Err(_) => return,
     };
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() || line.is_empty() {
-        return;
-    }
+    let line = match read_bounded_request_line(
+        &mut stream,
+        MAX_CONTROL_FRAME_BYTES,
+        CONTROL_REQUEST_DEADLINE,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            if e.contains("limit") {
+                let _ = ControlResponse::err(e).write_to(&mut writer);
+            }
+            return;
+        }
+    };
 
     let resp = match ControlRequest::parse_wire(&line) {
         Err(e) => ControlResponse::err(e),
@@ -998,6 +1059,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufReader;
 
     #[test]
     fn test_failed_oneshot_returns_err() {
@@ -1181,5 +1243,49 @@ mod tests {
         // Confirm child was actually reaped (not left behind as zombie or live).
         assert!(sys::send_signal(pid, 0).is_err());
         let _ = fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn test_read_bounded_request_line_enforces_size_and_total_deadline() {
+        use std::io::Write;
+        // 1. Oversized frame without newline is rejected promptly.
+        let (mut srv1, mut cli1) = UnixStream::pair().unwrap();
+        let writer1 = thread::spawn(move || {
+            let _ = cli1.write_all(&[b'A'; 128]);
+        });
+        let err1 = read_bounded_request_line(&mut srv1, 64, Duration::from_secs(1)).unwrap_err();
+        assert!(
+            err1.contains("limit"),
+            "expected limit error, got: {}",
+            err1
+        );
+        let _ = writer1.join();
+
+        // 2. Slow-drip client sending 1 byte every 60ms must fail within total 200ms deadline.
+        let (mut srv2, mut cli2) = UnixStream::pair().unwrap();
+        let writer2 = thread::spawn(move || {
+            for _ in 0..10 {
+                if cli2.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let start = Instant::now();
+        let err2 =
+            read_bounded_request_line(&mut srv2, 1024, Duration::from_millis(200)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            err2.contains("timed out"),
+            "expected timeout, got: {}",
+            err2
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "total deadline exceeded: {:?}",
+            elapsed
+        );
+        drop(srv2);
+        let _ = writer2.join();
     }
 }

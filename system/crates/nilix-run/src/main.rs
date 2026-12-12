@@ -369,6 +369,7 @@ struct ContainerState {
     id: String,
     status: String,
     boot_id: String,
+    pid_ns: String,
     pid: i32,
     pid_start_time: u64,
     launcher_pid: i32,
@@ -388,6 +389,7 @@ impl ContainerState {
         map.insert("id".into(), JsonValue::String(self.id.clone()));
         map.insert("status".into(), JsonValue::String(self.status.clone()));
         map.insert("bootId".into(), JsonValue::String(self.boot_id.clone()));
+        map.insert("pidNs".into(), JsonValue::String(self.pid_ns.clone()));
         map.insert("pid".into(), JsonValue::Number(self.pid as f64));
         map.insert(
             "pidStartTime".into(),
@@ -456,6 +458,7 @@ const ERRNO_ENAMETOOLONG: i32 = 36;
 const ERRNO_ELOOP: i32 = 40;
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+const PID_NS_PATH: &str = "/proc/self/ns/pid";
 const CGROUP_FS_ROOT: &str = "/sys/fs/cgroup";
 
 fn read_boot_id() -> Result<String, String> {
@@ -466,6 +469,16 @@ fn read_boot_id() -> Result<String, String> {
         return Err(format!("{} is empty", BOOT_ID_PATH));
     }
     Ok(trimmed.to_string())
+}
+
+fn read_pid_ns_id() -> Result<String, String> {
+    let target =
+        fs::read_link(PID_NS_PATH).map_err(|e| format!("readlink {}: {}", PID_NS_PATH, e))?;
+    let s = target.to_string_lossy().trim().to_string();
+    if s.is_empty() {
+        return Err(format!("{} symlink target is empty", PID_NS_PATH));
+    }
+    Ok(s)
 }
 
 /// Parse proc(5) field 22 (`starttime`) from `/proc/<pid>/stat`.
@@ -578,12 +591,14 @@ fn is_process_identity_alive(pid: i32, recorded_start_time: Option<u64>) -> Resu
     classify_pidfd_liveness(sys::pidfd_open(pid, 0), pid, recorded_start_time)
 }
 
-/// Verify boot ID and kernel-backed `starttime` through an already-opened
-/// `pidfd`, then deliver `sig` via `pidfd_send_signal`.
+/// Verify boot ID, PID namespace identity, and kernel-backed `starttime`
+/// through an already-opened `pidfd`, then deliver `sig` via `pidfd_send_signal`.
 fn signal_verified_process(
     pid: i32,
     recorded_boot_id: &str,
     current_boot_id: &str,
+    recorded_pid_ns: &str,
+    current_pid_ns: &str,
     recorded_start_time: u64,
     sig: i32,
 ) -> Result<(), String> {
@@ -591,6 +606,12 @@ fn signal_verified_process(
         return Err(format!(
             "stale container state for pid {}: bootId '{}' does not match current boot '{}'",
             pid, recorded_boot_id, current_boot_id
+        ));
+    }
+    if recorded_pid_ns.is_empty() || recorded_pid_ns != current_pid_ns {
+        return Err(format!(
+            "PID namespace mismatch for pid {}: recorded '{}' != current '{}'; refusing to signal",
+            pid, recorded_pid_ns, current_pid_ns
         ));
     }
     if recorded_start_time == 0 {
@@ -738,7 +759,7 @@ fn remove_created_cgroups_with_retry_under(
     cgroup_root: &Path,
     current_boot_id: &str,
     newly_done: &[String],
-) {
+) -> Result<(), String> {
     let pending_path = state_root.join(".pending_cgroups");
     let mut candidates: Vec<String> = Vec::new();
 
@@ -789,41 +810,60 @@ fn remove_created_cgroups_with_retry_under(
 
     if still_busy.is_empty() {
         let _ = fs::remove_file(&pending_path);
-    } else if !current_boot_id.is_empty() {
-        let mut map = BTreeMap::new();
-        map.insert(
-            "bootId".into(),
-            JsonValue::String(current_boot_id.to_string()),
-        );
-        map.insert(
-            "dirs".into(),
-            JsonValue::Array(still_busy.into_iter().map(JsonValue::String).collect()),
-        );
-        let tmp = state_root.join(format!(".pending_cgroups.tmp.{}", sys::pid()));
-        if fs::write(
-            &tmp,
-            format!("{}\n", JsonValue::Object(map).to_json_string()),
-        )
-        .is_ok()
-        {
-            let _ = fs::rename(&tmp, &pending_path);
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
+        return Ok(());
     }
+    if current_boot_id.is_empty() {
+        return Err(format!(
+            "cannot persist {} busy cgroup dir(s) without a valid bootId",
+            still_busy.len()
+        ));
+    }
+
+    let mut map = BTreeMap::new();
+    map.insert(
+        "bootId".into(),
+        JsonValue::String(current_boot_id.to_string()),
+    );
+    map.insert(
+        "dirs".into(),
+        JsonValue::Array(still_busy.into_iter().map(JsonValue::String).collect()),
+    );
+    let tmp = state_root.join(format!(".pending_cgroups.tmp.{}", sys::pid()));
+    let payload = format!("{}\n", JsonValue::Object(map).to_json_string());
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| format!("open {}: {}", tmp.display(), e))?;
+        f.write_all(payload.as_bytes())
+            .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        f.flush()
+            .map_err(|e| format!("flush {}: {}", tmp.display(), e))?;
+    }
+    fs::rename(&tmp, &pending_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "rename {} -> {}: {}",
+            tmp.display(),
+            pending_path.display(),
+            e
+        )
+    })
 }
 
 fn remove_created_cgroups_with_retry(
     state_root: &Path,
     current_boot_id: &str,
     newly_done: &[String],
-) {
+) -> Result<(), String> {
     remove_created_cgroups_with_retry_under(
         state_root,
         Path::new(CGROUP_FS_ROOT),
         current_boot_id,
         newly_done,
-    );
+    )
 }
 
 fn create_cgroup_dirs_under(
@@ -874,7 +914,13 @@ fn cleanup_container_dir(
     if let Some(m) = overlay_merged {
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
-    remove_created_cgroups_with_retry(state_root, boot_id, created_cgroups);
+    if let Err(e) = remove_created_cgroups_with_retry(state_root, boot_id, created_cgroups) {
+        eprintln!(
+            "nilix-run: retaining container state for cgroup cleanup retry: {}",
+            e
+        );
+        return;
+    }
     let _ = fs::remove_dir_all(state_dir);
 }
 
@@ -1002,6 +1048,7 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, Stri
     })?;
     let status = v.get("status").and_then(JsonValue::as_str).unwrap_or("");
     let recorded_boot_id = v.get("bootId").and_then(JsonValue::as_str).unwrap_or("");
+    let recorded_pid_ns = v.get("pidNs").and_then(JsonValue::as_str).unwrap_or("");
     let pid = v.get("pid").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
     let pid_start_time = parse_u64_field(&v, "pidStartTime");
     let launcher_pid = v
@@ -1029,6 +1076,33 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, Stri
         && current_boot_id
             .as_deref()
             .is_some_and(|cur| cur != recorded_boot_id);
+
+    // If the record belongs to the current boot (or boot ID is unavailable),
+    // verify that we are in the launcher's PID namespace before probing PIDs
+    // or authorizing cleanup — another PID namespace would see ESRCH for live
+    // container processes.
+    if !from_prior_boot {
+        if !created_cgroups.is_empty() && current_boot_id.is_none() {
+            return Err(format!(
+                "container '{}' has tracked cgroups but kernel boot_id is unreadable; refusing delete",
+                id
+            ));
+        }
+        if status != "stopped" || pid > 0 || launcher_pid > 0 {
+            let current_pid_ns = read_pid_ns_id().map_err(|e| {
+                format!(
+                    "container '{}' cannot verify PID namespace ({}); refusing delete",
+                    id, e
+                )
+            })?;
+            if recorded_pid_ns.is_empty() || recorded_pid_ns != current_pid_ns {
+                return Err(format!(
+                    "container '{}' PID namespace '{}' does not match caller '{}'; refusing delete",
+                    id, recorded_pid_ns, current_pid_ns
+                ));
+            }
+        }
+    }
 
     // Only authorize cgroup directory removal when the record belongs to the
     // current boot; prior-boot records must never touch current-boot cgroups.
@@ -1141,6 +1215,13 @@ fn cmd_run(
             return 1;
         }
     };
+    let pid_ns = match read_pid_ns_id() {
+        Ok(ns) => ns,
+        Err(e) => {
+            eprintln!("nilix-run: cannot read launcher PID namespace: {}", e);
+            return 1;
+        }
+    };
 
     let launcher_pid = sys::pid();
     let launcher_start_time = match read_proc_stat_starttime(launcher_pid) {
@@ -1164,6 +1245,7 @@ fn cmd_run(
         id: id.to_string(),
         status: "creating".to_string(),
         boot_id,
+        pid_ns,
         pid: 0,
         pid_start_time: 0,
         launcher_pid,
@@ -1341,8 +1423,31 @@ fn cmd_run(
 
     // Place child into its configured cgroup in the launcher's namespace and
     // verify membership before signaling the child to unshare and exec.
+    // Hold `StateLock` across directory creation + PID placement so an exiting
+    // sibling sharing the same `cgroupsPath` cannot remove the empty directory
+    // before our child joins it.
     if let Some(ref cg) = spec.cgroups_path {
-        match setup_cgroup(cg, child_pid) {
+        let placement_res = {
+            let _state_lock = match StateLock::acquire(state_root) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("nilix-run: {}", e);
+                    sys::close_raw(sync_w);
+                    let _ = sys::send_signal(child_pid, SIGKILL);
+                    let _ = sys::waitpid_blocking(child_pid);
+                    cleanup_container_dir(
+                        state_root,
+                        &state_dir,
+                        overlay_merged.as_deref(),
+                        &state.boot_id,
+                        &[],
+                    );
+                    return 1;
+                }
+            };
+            setup_cgroup(cg, child_pid)
+        };
+        match placement_res {
             Ok((host_cg, created_dirs)) => {
                 state.created_cgroup_dirs = created_dirs;
                 println!("[nilix-run] cgroup_host_view={} pid={}", host_cg, child_pid);
@@ -1467,12 +1572,30 @@ fn cmd_run(
                 }
             }
         } else {
-            remove_created_cgroups_with_retry(
+            match remove_created_cgroups_with_retry(
                 state_root,
                 &state.boot_id,
                 &state.created_cgroup_dirs,
-            );
-            let _ = fs::remove_dir_all(&state_dir);
+            ) {
+                Ok(()) => {
+                    let _ = fs::remove_dir_all(&state_dir);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "nilix-run: failed to persist pending cgroup cleanup (retaining state for retry): {}",
+                        e
+                    );
+                    state.status = "stopped".to_string();
+                    state.pid = 0;
+                    state.pid_start_time = 0;
+                    state.launcher_pid = 0;
+                    state.launcher_start_time = 0;
+                    let _ = write_state(&state_dir, &state);
+                    if exit_code == 0 {
+                        exit_code = 1;
+                    }
+                }
+            }
         }
     }
 
@@ -1575,6 +1698,7 @@ fn cmd_kill(state_root: &Path, id: &str, sig_str: Option<&str>) -> i32 {
         return 1;
     };
     let recorded_boot_id = v.get("bootId").and_then(JsonValue::as_str).unwrap_or("");
+    let recorded_pid_ns = v.get("pidNs").and_then(JsonValue::as_str).unwrap_or("");
     let current_boot_id = match read_boot_id() {
         Ok(b) => b,
         Err(e) => {
@@ -1582,7 +1706,22 @@ fn cmd_kill(state_root: &Path, id: &str, sig_str: Option<&str>) -> i32 {
             return 1;
         }
     };
-    match signal_verified_process(pid, recorded_boot_id, &current_boot_id, pid_start_time, sig) {
+    let current_pid_ns = match read_pid_ns_id() {
+        Ok(ns) => ns,
+        Err(e) => {
+            eprintln!("nilix-run: cannot read caller PID namespace: {}", e);
+            return 1;
+        }
+    };
+    match signal_verified_process(
+        pid,
+        recorded_boot_id,
+        &current_boot_id,
+        recorded_pid_ns,
+        &current_pid_ns,
+        pid_start_time,
+        sig,
+    ) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("nilix-run: {}", e);
@@ -1624,9 +1763,28 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
             let _ = sys::umount_fs(&merged, MNT_DETACH);
         }
     }
-    let current_boot_id = read_boot_id().unwrap_or_default();
-    if !current_boot_id.is_empty() {
-        remove_created_cgroups_with_retry(state_root, &current_boot_id, &created_cgroups);
+    if !created_cgroups.is_empty() {
+        let current_boot_id = match read_boot_id() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "nilix-run: cannot read kernel boot_id to clean up cgroups (retaining state): {}",
+                    e
+                );
+                return 1;
+            }
+        };
+        if let Err(e) =
+            remove_created_cgroups_with_retry(state_root, &current_boot_id, &created_cgroups)
+        {
+            eprintln!(
+                "nilix-run: cannot clean up or persist busy cgroups (retaining state): {}",
+                e
+            );
+            return 1;
+        }
+    } else if let Ok(current_boot_id) = read_boot_id() {
+        let _ = remove_created_cgroups_with_retry(state_root, &current_boot_id, &[]);
     }
     match fs::remove_dir_all(&dir) {
         Ok(()) => 0,
@@ -1970,6 +2128,7 @@ mod tests {
 
         // Active running state pointing at our own live PID must block delete.
         let boot_id = read_boot_id().expect("read boot_id");
+        let pid_ns = read_pid_ns_id().expect("read pid_ns");
         let my_start = read_proc_stat_starttime(sys::pid()).expect("read self stat");
         assert!(my_start > 0);
         let active = ContainerState {
@@ -1977,6 +2136,7 @@ mod tests {
             id: "ctr1".into(),
             status: "running".into(),
             boot_id: boot_id.clone(),
+            pid_ns: pid_ns.clone(),
             pid: sys::pid(),
             pid_start_time: my_start,
             launcher_pid: sys::pid(),
@@ -1987,6 +2147,20 @@ mod tests {
         };
         write_state(&dir, &active).unwrap();
         assert!(check_deletable_state(&dir, "ctr1").is_err());
+
+        // Same-boot record from a different PID namespace MUST block delete even
+        // if its PIDs would return ESRCH in our namespace.
+        let other_pid_ns = ContainerState {
+            pid_ns: "pid:[9999999999]".into(),
+            pid: 2_000_000,
+            launcher_pid: 2_000_001,
+            ..active.clone()
+        };
+        write_state(&dir, &other_pid_ns).unwrap();
+        assert!(
+            check_deletable_state(&dir, "ctr1").is_err(),
+            "different PID namespace must block same-boot delete"
+        );
 
         // Stale running record from a previous boot allows recovery delete,
         // and MUST NOT authorize removal of any current-boot cgroup paths.
@@ -2080,15 +2254,32 @@ mod tests {
     fn test_signal_verified_process_rejects_stale_identity_and_prior_boot() {
         let my_pid = sys::pid();
         let boot_id = read_boot_id().expect("read boot_id");
+        let pid_ns = read_pid_ns_id().expect("read pid_ns");
         let my_start = read_proc_stat_starttime(my_pid).expect("read self stat");
         assert!(my_start > 0);
-        // Matching boot_id and starttime accepts signal 0 via pidfd_send_signal.
-        assert!(signal_verified_process(my_pid, &boot_id, &boot_id, my_start, 0).is_ok());
+        // Matching boot_id, pid_ns, and starttime accepts signal 0 via pidfd_send_signal.
+        assert!(
+            signal_verified_process(my_pid, &boot_id, &boot_id, &pid_ns, &pid_ns, my_start, 0)
+                .is_ok()
+        );
         // Mismatched boot_id (record from an earlier boot) MUST be rejected.
         assert!(signal_verified_process(
             my_pid,
             "00000000-0000-0000-0000-000000000000",
             &boot_id,
+            &pid_ns,
+            &pid_ns,
+            my_start,
+            SIGTERM
+        )
+        .is_err());
+        // Mismatched PID namespace MUST be rejected.
+        assert!(signal_verified_process(
+            my_pid,
+            &boot_id,
+            &boot_id,
+            "pid:[9999999999]",
+            &pid_ns,
             my_start,
             SIGTERM
         )
@@ -2098,12 +2289,17 @@ mod tests {
             my_pid,
             &boot_id,
             &boot_id,
+            &pid_ns,
+            &pid_ns,
             my_start.wrapping_add(1),
             SIGTERM
         )
         .is_err());
         // Zero starttime MUST be rejected.
-        assert!(signal_verified_process(my_pid, &boot_id, &boot_id, 0, SIGTERM).is_err());
+        assert!(
+            signal_verified_process(my_pid, &boot_id, &boot_id, &pid_ns, &pid_ns, 0, SIGTERM)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2171,7 +2367,8 @@ mod tests {
         fs::create_dir_all(&state_root).unwrap();
         let (_, created_one) = create_cgroup_dirs_under(&base, "jobs/one").unwrap();
         let (_, created_two) = create_cgroup_dirs_under(&base, "jobs/two").unwrap();
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_one);
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_one)
+            .unwrap();
         assert!(!base.join("jobs/one").exists());
         assert!(
             base.join("jobs").is_dir(),
@@ -2180,15 +2377,26 @@ mod tests {
         assert!(state_root.join(".pending_cgroups").is_file());
 
         // Prior-boot pending entries must NOT remove current-boot directories.
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-B", &[]);
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-B", &[]).unwrap();
         assert!(base.join("jobs").is_dir());
 
         // Re-record under boot-A, then finish jobs/two -> both jobs/two and jobs removed.
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_one);
-        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_two);
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_one)
+            .unwrap();
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_two)
+            .unwrap();
         assert!(!base.join("jobs/two").exists());
         assert!(!base.join("jobs").exists());
         assert!(!state_root.join(".pending_cgroups").exists());
+
+        // Failing to persist busy cgroups (e.g. missing boot_id) MUST return Err.
+        let (_, created_three) = create_cgroup_dirs_under(&base, "busy/leaf").unwrap();
+        let (_, _created_four) = create_cgroup_dirs_under(&base, "busy/other").unwrap();
+        assert!(
+            remove_created_cgroups_with_retry_under(&state_root, &base, "", &created_three)
+                .is_err(),
+            "busy cgroup without valid boot_id must propagate Err"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
