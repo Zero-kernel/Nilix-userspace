@@ -839,15 +839,41 @@ fn drain_control_clients(
     true
 }
 
+fn parse_shebang(script: &Path) -> Option<(PathBuf, Option<String>)> {
+    let raw = fs::read_to_string(script).ok()?;
+    let first = raw.lines().next()?;
+    let rest = first.strip_prefix("#!")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let interp = PathBuf::from(parts.next()?);
+    let arg = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if interp.exists() {
+        Some((interp, arg))
+    } else {
+        None
+    }
+}
+
 fn spawn_session_child(
     boot_script: Option<&Path>,
     shell_override: Option<&Path>,
 ) -> Option<(Child, bool)> {
     if let Some(script) = boot_script {
         if script.exists() {
-            let shell = find_shell(shell_override)?;
+            let (shell, interp_arg) = match (shell_override, parse_shebang(script)) {
+                (None, Some((interp, arg))) => (interp, arg),
+                _ => (find_shell(shell_override)?, None),
+            };
             let mut cmd = Command::new(&shell);
-            if shell.file_name().and_then(|s| s.to_str()) == Some("busybox") {
+            if let Some(arg) = interp_arg {
+                cmd.arg(arg);
+            } else if shell.file_name().and_then(|s| s.to_str()) == Some("busybox") {
                 cmd.arg("sh");
             }
             cmd.arg(script);
@@ -1635,6 +1661,30 @@ mod tests {
             let resp = ControlResponse::read_from(&mut reader).unwrap();
             assert!(resp.ok);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_shebang_prefers_declared_interpreter() {
+        let dir = env::temp_dir().join(format!("nilix-init-shebang-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sh_script = dir.join("with_sh.sh");
+        fs::write(&sh_script, "#!/bin/sh -e\necho ok\n").unwrap();
+        assert_eq!(
+            parse_shebang(&sh_script),
+            Some((PathBuf::from("/bin/sh"), Some("-e".to_string())))
+        );
+
+        let missing_interp = dir.join("missing.sh");
+        fs::write(&missing_interp, "#!/no/such/interpreter\necho ok\n").unwrap();
+        assert_eq!(parse_shebang(&missing_interp), None);
+
+        let plain = dir.join("plain.sh");
+        fs::write(&plain, "echo no shebang\n").unwrap();
+        assert_eq!(parse_shebang(&plain), None);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

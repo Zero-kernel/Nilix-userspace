@@ -33,6 +33,13 @@ DEFAULT_FS_UUID = "4e696c69-7852-4f6f-b466-733030303031"
 DEFAULT_HASH_SEED = "4e696c69-7848-4153-b830-303030303031"
 DEBUGFS_BANNER_RE = re.compile(r"^debugfs\s+\d+\.\d+(?:\.\d+)?\b")
 
+PROFILE_DEFAULT_SIZE_MB: dict[str, int] = {
+    "minimal": 64,
+    "tcc": 128,
+    "gcc": 512,
+    "rust": 2048,
+}
+
 
 def quote_debugfs_arg(value: str | Path) -> str:
     """Encode an operand for e2fsprogs debugfs command files (ss parser rules)."""
@@ -124,13 +131,227 @@ def ensure_system_dist(dist_dir: Path) -> None:
     )
 
 
+def _copy_file_mode(src: Path, dst: Path, mode: int) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    shutil.copyfile(src, dst)
+    os.chmod(dst, mode)
+
+
+def _replace_symlink(link_path: Path, target: str) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink() or link_path.is_file():
+        link_path.unlink()
+    elif link_path.is_dir():
+        shutil.rmtree(link_path)
+    os.symlink(target, link_path)
+
+
+def _build_ext3_rootfs_from_sysroot(
+    out_img: Path,
+    dist_dir: Path,
+    size_mb: int,
+    boot_script: Path | None,
+    profile: str,
+    sysroot_src: Path | None,
+    cache_dir: Path | None,
+) -> None:
+    for tool in ("dd", "mkfs.ext3", "e2fsck", "readelf"):
+        if not shutil.which(tool):
+            raise RuntimeError(f"required host tool {tool!r} not found in PATH")
+
+    ensure_system_dist(dist_dir)
+    build_epoch = int(os.environ.get("SOURCE_DATE_EPOCH", str(DEFAULT_BUILD_EPOCH)))
+    fs_env = {**os.environ, "E2FSPROGS_FAKE_TIME": str(build_epoch), "TZ": "UTC"}
+
+    out_img.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="nilix-rootfs-", dir=out_img.parent) as td:
+        td_path = Path(td)
+        staging = td_path / "staging"
+        staging.mkdir()
+
+        if sysroot_src is not None:
+            shutil.copytree(sysroot_src, staging, symlinks=True, dirs_exist_ok=True)
+        else:
+            sys.path.insert(0, str(ROOTFS_DIR))
+            import fetch_alpine_sysroot  # noqa: E402
+
+            fetch_alpine_sysroot.stage_alpine_sysroot(
+                out_dir=staging,
+                profile=profile,
+                cache_dir=cache_dir or fetch_alpine_sysroot.DEFAULT_CACHE_DIR,
+            )
+
+        dyn_hello = td_path / "musl-dyn-hello"
+        compile_dyn_c_probe(dyn_hello)
+
+        # Ensure FHS & OCI demo directories exist.
+        for d in (
+            "bin",
+            "sbin",
+            "usr/bin",
+            "usr/sbin",
+            "usr/local/bin",
+            "usr/local/sbin",
+            "lib",
+            "lib64",
+            "usr/lib",
+            "usr/lib64",
+            "etc/nilix/services",
+            "var/log/nilix",
+            "var/run",
+            "tmp",
+            "run",
+            "proc",
+            "sys",
+            "dev",
+            "root",
+            "home",
+            "opt/oci-demo/lower/bin",
+            "opt/oci-demo/lower/lib",
+            "opt/oci-demo/lower/lib64",
+            "opt/oci-demo/lower/etc",
+            "opt/oci-demo/lower/proc",
+            "opt/oci-demo/lower/dev",
+            "opt/oci-demo/lower/tmp",
+        ):
+            (staging / d).mkdir(parents=True, exist_ok=True)
+        os.chmod(staging / "tmp", 0o1777)
+
+        # Resolve musl dynamic linker from staged sysroot (fallback to host).
+        sysroot_loader = staging / "lib/ld-musl-x86_64.so.1"
+        if not sysroot_loader.is_file():
+            musl_loader = find_musl_loader()
+            _copy_file_mode(musl_loader, sysroot_loader, 0o755)
+        _replace_symlink(staging / "lib64/ld-musl-x86_64.so.1", "/lib/ld-musl-x86_64.so.1")
+        if not (staging / "lib/libc.so").exists() and not (staging / "lib/libc.so").is_symlink():
+            _replace_symlink(staging / "lib/libc.so", "/lib/ld-musl-x86_64.so.1")
+        if not (staging / "usr/lib/libc.so").exists() and not (staging / "usr/lib/libc.so").is_symlink():
+            _replace_symlink(staging / "usr/lib/libc.so", "/lib/ld-musl-x86_64.so.1")
+
+        # Overlay Nilix Rust core services & CLIs.
+        _copy_file_mode(dist_dir / "sbin/nilix-init", staging / "sbin/nilix-init", 0o755)
+        _replace_symlink(staging / "sbin/init", "/sbin/nilix-init")
+        _copy_file_mode(dist_dir / "sbin/nilix-net", staging / "sbin/nilix-net", 0o755)
+        _copy_file_mode(dist_dir / "usr/bin/nilixctl", staging / "usr/bin/nilixctl", 0o755)
+        _copy_file_mode(dist_dir / "usr/bin/nilix-sh", staging / "usr/bin/nilix-sh", 0o755)
+        _copy_file_mode(dist_dir / "usr/bin/nilix-run", staging / "usr/bin/nilix-run", 0o755)
+        _replace_symlink(staging / "bin/nilix-sh", "/usr/bin/nilix-sh")
+        if (staging / "bin/busybox").is_file():
+            # Keep full POSIX ash at /bin/sh so GNU make / gcc / configure scripts work.
+            _replace_symlink(staging / "bin/sh", "/bin/busybox")
+        else:
+            _replace_symlink(staging / "bin/sh", "/usr/bin/nilix-sh")
+
+        # Ensure /usr/bin/cc exists when a C compiler is present.
+        cc_link = staging / "usr/bin/cc"
+        if not cc_link.exists() and not cc_link.is_symlink():
+            if (staging / "usr/bin/gcc").is_file():
+                _replace_symlink(cc_link, "gcc")
+            elif (staging / "usr/bin/tcc").is_file():
+                _replace_symlink(cc_link, "tcc")
+
+        # Dynamic musl C verification binary.
+        _copy_file_mode(dyn_hello, staging / "usr/bin/musl-dyn-hello", 0o755)
+
+        # Default /etc files & service units.
+        etc_root = ROOTFS_DIR / "etc"
+        for src in sorted(etc_root.rglob("*")):
+            if src.is_file():
+                rel = src.relative_to(etc_root)
+                _copy_file_mode(src, staging / "etc" / rel, 0o644)
+
+        if not (staging / "etc/passwd").is_file():
+            (staging / "etc/passwd").write_text(
+                "root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8"
+            )
+            os.chmod(staging / "etc/passwd", 0o644)
+        if not (staging / "etc/group").is_file():
+            (staging / "etc/group").write_text("root:x:0:\n", encoding="utf-8")
+            os.chmod(staging / "etc/group", 0o644)
+
+        # OCI demo bundle at /opt/oci-demo/
+        (staging / "opt/oci-demo/config.json").write_text(
+            json.dumps(OCI_DEMO_CONFIG, indent=2) + "\n", encoding="utf-8"
+        )
+        os.chmod(staging / "opt/oci-demo/config.json", 0o644)
+        _copy_file_mode(
+            sysroot_loader, staging / "opt/oci-demo/lower/lib/ld-musl-x86_64.so.1", 0o755
+        )
+        _replace_symlink(
+            staging / "opt/oci-demo/lower/lib64/ld-musl-x86_64.so.1",
+            "/lib/ld-musl-x86_64.so.1",
+        )
+        _replace_symlink(
+            staging / "opt/oci-demo/lower/lib/libc.so", "/lib/ld-musl-x86_64.so.1"
+        )
+        _copy_file_mode(
+            dyn_hello, staging / "opt/oci-demo/lower/bin/musl-dyn-hello", 0o755
+        )
+        (staging / "opt/oci-demo/lower/etc/oci-release").write_text(
+            "NILIX_OCI_DEMO=1\n", encoding="utf-8"
+        )
+        os.chmod(staging / "opt/oci-demo/lower/etc/oci-release", 0o644)
+
+        # Optional boot verification script.
+        if boot_script is not None:
+            _copy_file_mode(boot_script, staging / "etc/nilix/boot-script.sh", 0o755)
+
+        tmp_img = td_path / "rootfs.img"
+        with tmp_img.open("wb") as f:
+            f.truncate(size_mb * 1024 * 1024)
+
+        journal_mb = 4 if size_mb < 512 else 16
+        subprocess.run(
+            [
+                "mkfs.ext3",
+                "-q",
+                "-F",
+                "-b",
+                "4096",
+                "-I",
+                "256",
+                "-J",
+                f"size={journal_mb}",
+                "-L",
+                "nilix-rootfs",
+                "-U",
+                DEFAULT_FS_UUID,
+                "-E",
+                f"hash_seed={DEFAULT_HASH_SEED},root_owner=0:0",
+                "-d",
+                str(staging),
+                str(tmp_img),
+            ],
+            check=True,
+            env=fs_env,
+        )
+        subprocess.run(["e2fsck", "-fn", str(tmp_img)], check=True, stdout=subprocess.DEVNULL)
+        shutil.move(str(tmp_img), str(out_img))
+
+
 def build_ext3_rootfs(
     out_img: Path,
     dist_dir: Path,
     size_mb: int = 64,
     boot_script: Path | None = None,
     busybox: Path | None = None,
+    profile: str = "minimal",
+    sysroot: Path | None = None,
+    cache_dir: Path | None = None,
 ) -> None:
+    if profile != "minimal" or sysroot is not None:
+        _build_ext3_rootfs_from_sysroot(
+            out_img=out_img,
+            dist_dir=dist_dir,
+            size_mb=size_mb,
+            boot_script=boot_script,
+            profile=profile,
+            sysroot_src=sysroot,
+            cache_dir=cache_dir,
+        )
+        return
     for tool in ("dd", "mkfs.ext3", "debugfs", "e2fsck", "readelf"):
         if not shutil.which(tool):
             raise RuntimeError(f"required host tool {tool!r} not found in PATH")
@@ -394,19 +615,46 @@ def main(argv: list[str] | None = None) -> int:
         default=SYSTEM_DIR / "target/musl-dist",
         help="Directory with prebuilt musl Rust binaries",
     )
-    parser.add_argument("--size-mb", type=int, default=64)
+    parser.add_argument(
+        "--profile",
+        choices=sorted(PROFILE_DEFAULT_SIZE_MB),
+        default="minimal",
+        help="Rootfs package profile: minimal (offline), tcc (BusyBox+TCC+musl-dev+make), gcc, rust",
+    )
+    parser.add_argument(
+        "--sysroot",
+        type=Path,
+        default=None,
+        help="Optional pre-staged musl sysroot directory (skips Alpine download)",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Optional local cache directory for Alpine .apk downloads",
+    )
+    parser.add_argument("--size-mb", type=int, default=None)
     parser.add_argument("--boot-script", type=Path, default=None)
     parser.add_argument("--busybox", type=Path, default=None)
     args = parser.parse_args(argv)
 
+    size_mb = (
+        args.size_mb
+        if args.size_mb is not None
+        else PROFILE_DEFAULT_SIZE_MB[args.profile]
+    )
+
     build_ext3_rootfs(
         out_img=args.out,
         dist_dir=args.dist,
-        size_mb=args.size_mb,
+        size_mb=size_mb,
         boot_script=args.boot_script,
         busybox=args.busybox,
+        profile=args.profile,
+        sysroot=args.sysroot,
+        cache_dir=args.cache_dir,
     )
-    print(f"ROOTFS-BUILD-OK img={args.out} size_mb={args.size_mb}")
+    print(f"ROOTFS-BUILD-OK img={args.out} profile={args.profile} size_mb={size_mb}")
     return 0
 
 

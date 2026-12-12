@@ -4,6 +4,7 @@
 /nilix-syz-fuzzer/target/
 /system/target/
 /rootfs/out/
+/rootfs/.cache/
 *.img
 *.log
 *.swp
