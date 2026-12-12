@@ -469,9 +469,10 @@ fn stop_service(svc: &mut ManagedService) -> Result<String, String> {
         svc.state = ServiceState::Stopped;
         return Ok(format!("{} already stopped", svc.unit.name));
     };
+    const ERRNO_ECHILD: i32 = 10;
     let _ = sys::send_signal(pid, SIGTERM);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
+    let term_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < term_deadline {
         match sys::waitpid_nohang(pid) {
             Ok(Some((_, outcome))) => {
                 svc.pid = None;
@@ -480,14 +481,42 @@ fn stop_service(svc: &mut ManagedService) -> Result<String, String> {
                 return Ok(format!("{} stopped", svc.unit.name));
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(e) if e.raw_os_error() == Some(ERRNO_ECHILD) => {
+                svc.pid = None;
+                svc.state = ServiceState::Stopped;
+                return Ok(format!("{} already exited", svc.unit.name));
+            }
             Err(_) => break,
         }
     }
     let _ = sys::send_signal(pid, SIGKILL);
-    let _ = sys::waitpid_nohang(pid);
-    svc.pid = None;
-    svc.state = ServiceState::Stopped;
-    Ok(format!("{} killed", svc.unit.name))
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < kill_deadline {
+        match sys::waitpid_nohang(pid) {
+            Ok(Some((_, outcome))) => {
+                svc.pid = None;
+                svc.last_exit = Some(outcome.exit_code());
+                svc.state = ServiceState::Stopped;
+                return Ok(format!("{} killed", svc.unit.name));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(e) if e.raw_os_error() == Some(ERRNO_ECHILD) => {
+                svc.pid = None;
+                svc.state = ServiceState::Stopped;
+                return Ok(format!("{} killed", svc.unit.name));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{} (pid {}) waitpid after SIGKILL failed: {}",
+                    svc.unit.name, pid, e
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "{} (pid {}) did not exit after SIGKILL",
+        svc.unit.name, pid
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,8 +610,9 @@ fn handle_client(
                     &name,
                     "restarted while starting",
                 );
-                let _ = stop_service(svc);
-                if svc.unit.service_type == ServiceType::Oneshot
+                if let Err(e) = stop_service(svc) {
+                    ControlResponse::err(e)
+                } else if svc.unit.service_type == ServiceType::Oneshot
                     && pending_oneshots.len() >= MAX_PENDING_ONESHOTS
                 {
                     ControlResponse::err(format!(
@@ -1126,5 +1156,30 @@ mod tests {
             rejected
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stop_service_confirms_exit_after_sigkill() {
+        let log_dir = env::temp_dir().join(format!("nilix-init-kill-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&log_dir);
+        fs::create_dir_all(&log_dir).unwrap();
+        let unit = ServiceUnit::parse(
+            "name = stubborn\ntype = simple\nexec = /bin/sh -c 'trap \"\" TERM; sleep 30'",
+            "stubborn",
+        )
+        .unwrap();
+        let mut svc = ManagedService::new(unit, &log_dir);
+        assert!(start_service_nonblocking(&mut svc).is_ok());
+        // Give the shell a moment to install its SIGTERM trap.
+        thread::sleep(Duration::from_millis(100));
+        let pid = svc.pid.expect("running pid");
+        let res = stop_service(&mut svc).expect("stop_service must confirm SIGKILL exit");
+        assert!(res.contains("killed"), "expected killed, got: {}", res);
+        assert_eq!(svc.pid, None);
+        assert_eq!(svc.state, ServiceState::Stopped);
+        assert_eq!(svc.last_exit, Some(137));
+        // Confirm child was actually reaped (not left behind as zombie or live).
+        assert!(sys::send_signal(pid, 0).is_err());
+        let _ = fs::remove_dir_all(&log_dir);
     }
 }

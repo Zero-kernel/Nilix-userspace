@@ -512,9 +512,11 @@ impl Shell {
     }
 
     fn exec_builtin(&mut self, name: &str, args: &[String], redirs: &[Redir]) -> i32 {
-        // Capture input/output redirections if present on a builtin (e.g. `echo hi > f`, `read X < f`).
+        // Apply input, stdout, and stderr redirections in strict left-to-right order
+        // (including `2>`, `2>>`, and `2>&1`) for foreground builtins.
         let mut in_file: Option<File> = None;
         let mut out_file: Option<File> = None;
+        let mut err_file: Option<File> = None;
         for r in redirs {
             match r {
                 Redir::Stdin(p) => match File::open(p) {
@@ -540,16 +542,62 @@ impl Shell {
                         }
                     }
                 }
-                _ => {}
+                Redir::StderrTrunc(p) => match File::create(p) {
+                    Ok(f) => err_file = Some(f),
+                    Err(e) => {
+                        eprintln!("nilix-sh: {}: {}", p, e);
+                        return 1;
+                    }
+                },
+                Redir::StderrAppend(p) => {
+                    match OpenOptions::new().create(true).append(true).open(p) {
+                        Ok(f) => err_file = Some(f),
+                        Err(e) => {
+                            eprintln!("nilix-sh: {}: {}", p, e);
+                            return 1;
+                        }
+                    }
+                }
+                Redir::StderrToStdout => {
+                    if let Some(ref f) = out_file {
+                        match f.try_clone() {
+                            Ok(cloned) => err_file = Some(cloned),
+                            Err(e) => {
+                                eprintln!("nilix-sh: 2>&1: {}", e);
+                                return 1;
+                            }
+                        }
+                    } else {
+                        match sys::dup_cloexec(1) {
+                            Ok(fd) => err_file = Some(unsafe { File::from_raw_fd(fd) }),
+                            Err(e) => {
+                                eprintln!("nilix-sh: 2>&1: {}", e);
+                                return 1;
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        let mut write_out = |s: &str| {
-            if let Some(ref mut f) = out_file {
+        let mut write_err = |s: &str| {
+            if let Some(ref mut f) = err_file {
                 let _ = f.write_all(s.as_bytes());
+                let _ = f.flush();
             } else {
-                let _ = io::stdout().write_all(s.as_bytes());
-                let _ = io::stdout().flush();
+                let _ = io::stderr().write_all(s.as_bytes());
+                let _ = io::stderr().flush();
+            }
+        };
+
+        let mut write_out = |s: &str| -> io::Result<()> {
+            if let Some(ref mut f) = out_file {
+                f.write_all(s.as_bytes())?;
+                f.flush()
+            } else {
+                let mut stdout = io::stdout();
+                stdout.write_all(s.as_bytes())?;
+                stdout.flush()
             }
         };
 
@@ -557,12 +605,15 @@ impl Shell {
             "true" => 0,
             "false" => 1,
             "pwd" => match env::current_dir() {
-                Ok(d) => {
-                    write_out(&format!("{}\n", d.display()));
-                    0
-                }
+                Ok(d) => match write_out(&format!("{}\n", d.display())) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        write_err(&format!("pwd: write error: {}\n", e));
+                        1
+                    }
+                },
                 Err(e) => {
-                    eprintln!("pwd: {}", e);
+                    write_err(&format!("pwd: {}\n", e));
                     1
                 }
             },
@@ -575,7 +626,7 @@ impl Shell {
                 match env::set_current_dir(&target) {
                     Ok(()) => 0,
                     Err(e) => {
-                        eprintln!("cd: {}: {}", target, e);
+                        write_err(&format!("cd: {}: {}\n", target, e));
                         1
                     }
                 }
@@ -587,12 +638,18 @@ impl Shell {
                     (false, args)
                 };
                 let joined = rest.join(" ");
-                if no_nl {
-                    write_out(&joined);
+                let res = if no_nl {
+                    write_out(&joined)
                 } else {
-                    write_out(&format!("{}\n", joined));
+                    write_out(&format!("{}\n", joined))
+                };
+                match res {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        write_err(&format!("echo: write error: {}\n", e));
+                        1
+                    }
                 }
-                0
             }
             "export" => {
                 for a in args {
@@ -616,7 +673,10 @@ impl Shell {
                 let mut pairs: Vec<(String, String)> = env::vars().collect();
                 pairs.sort_by(|a, b| a.0.cmp(&b.0));
                 for (k, v) in pairs {
-                    write_out(&format!("{}={}\n", k, v));
+                    if let Err(e) = write_out(&format!("{}={}\n", k, v)) {
+                        write_err(&format!("env: write error: {}\n", e));
+                        return 1;
+                    }
                 }
                 0
             }
@@ -634,9 +694,15 @@ impl Shell {
                 let mut rc = 0;
                 for a in args {
                     if let Some(p) = resolve_in_path(a) {
-                        write_out(&format!("{}\n", p.display()));
+                        if let Err(e) = write_out(&format!("{}\n", p.display())) {
+                            write_err(&format!("which: write error: {}\n", e));
+                            return 1;
+                        }
                     } else if is_builtin(a) {
-                        write_out(&format!("{}: shell builtin\n", a));
+                        if let Err(e) = write_out(&format!("{}: shell builtin\n", a)) {
+                            write_err(&format!("which: write error: {}\n", e));
+                            return 1;
+                        }
                     } else {
                         rc = 1;
                     }
@@ -677,7 +743,7 @@ impl Shell {
                         0
                     }
                     Err(e) => {
-                        eprintln!("read: {}", e);
+                        write_err(&format!("read: {}\n", e));
                         1
                     }
                 }
@@ -687,7 +753,12 @@ impl Shell {
                 let mut idx = 1usize;
                 for job in &self.jobs {
                     if let Some(pid) = job.id {
-                        write_out(&format!("[{}] {} Running {}\n", idx, pid, job.desc));
+                        if let Err(e) =
+                            write_out(&format!("[{}] {} Running {}\n", idx, pid, job.desc))
+                        {
+                            write_err(&format!("jobs: write error: {}\n", e));
+                            return 1;
+                        }
                         idx += 1;
                     }
                 }
@@ -697,7 +768,7 @@ impl Shell {
                 self.reap_finished_jobs();
                 if let Some(raw_arg) = args.first() {
                     let Ok(pid_arg) = raw_arg.parse::<u32>() else {
-                        eprintln!("nilix-sh: wait: invalid pid '{}'", raw_arg);
+                        write_err(&format!("nilix-sh: wait: invalid pid '{}'\n", raw_arg));
                         return 2;
                     };
                     if let Some(pos) = self.jobs.iter().position(|j| j.id == Some(pid_arg)) {
@@ -711,10 +782,10 @@ impl Shell {
                             .map(|(_, s)| s)
                             .unwrap_or(127)
                     } else {
-                        eprintln!(
-                            "nilix-sh: wait: pid {} is not a child of this shell",
+                        write_err(&format!(
+                            "nilix-sh: wait: pid {} is not a child of this shell\n",
                             pid_arg
-                        );
+                        ));
                         127
                     }
                 } else {
@@ -740,12 +811,15 @@ impl Shell {
                 self.should_exit = Some(code);
                 code
             }
-            "help" => {
-                write_out(
-                    "nilix-sh built-ins: cd pwd echo export unset env set which test [ jobs wait true false exit help\n",
-                );
-                0
-            }
+            "help" => match write_out(
+                "nilix-sh built-ins: cd pwd echo export unset env set which test [ read jobs wait true false exit help\n",
+            ) {
+                Ok(()) => 0,
+                Err(e) => {
+                    write_err(&format!("help: write error: {}\n", e));
+                    1
+                }
+            },
             _ => 127,
         }
     }
@@ -1161,17 +1235,21 @@ fn main() {
         std::process::exit(code);
     }
 
-    // Interactive / stdin REPL
+    // Interactive / stdin REPL.
+    // Acquire stdin only while reading the command line and release the lock
+    // before dispatching so builtins such as `read` never deadlock on `stdin`.
     let mut sh = Shell::new(args);
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
     loop {
         let prompt = env::var("PS1").unwrap_or_else(|_| "nilix# ".to_string());
         print!("{}", prompt);
         let _ = io::stdout().flush();
 
         let mut line = String::new();
-        match reader.read_line(&mut line) {
+        let read_res = {
+            let stdin = io::stdin();
+            stdin.read_line(&mut line)
+        };
+        match read_res {
             Ok(0) => break,
             Ok(_) => {
                 sh.run_line(&line);
@@ -1418,6 +1496,53 @@ mod tests {
         let mut sh = Shell::new(vec!["nilix-sh".into()]);
         assert_eq!(sh.run_line(&format!("read GOT < {}", f.display())), 0);
         assert_eq!(sh.lookup_var("GOT"), "MUSL-DYN-HELLO-OK tag=hybrid-rootfs");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_builtin_stderr_redirection_and_write_error_status() {
+        let dir = env::temp_dir().join(format!("nilix-sh-builtin-redir-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let err_path = dir.join("err.txt");
+        let out_path = dir.join("combined.txt");
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+
+        // `cd /missing 2>err_path` must create err_path and capture the error.
+        let rc = sh.run_line(&format!(
+            "cd /__nilix_missing_dir__ 2>{}",
+            err_path.display()
+        ));
+        assert_eq!(rc, 1);
+        let err_text = fs::read_to_string(&err_path).expect("err_path created");
+        assert!(
+            err_text.contains("cd:"),
+            "expected cd error, got: {}",
+            err_text
+        );
+
+        // `cd /missing >out_path 2>&1` must route builtin stderr into out_path.
+        let rc2 = sh.run_line(&format!(
+            "cd /__nilix_missing_dir__ >{} 2>&1",
+            out_path.display()
+        ));
+        assert_eq!(rc2, 1);
+        let out_text = fs::read_to_string(&out_path).expect("out_path created");
+        assert!(
+            out_text.contains("cd:"),
+            "expected cd error, got: {}",
+            out_text
+        );
+
+        // Writing to `/dev/full` fails with ENOSPC; `echo` must return nonzero
+        // and trigger `set -e`.
+        if Path::new("/dev/full").exists() {
+            let mut sh_e = Shell::new(vec!["nilix-sh".into()]);
+            let rc3 = run_script(&mut sh_e, "set -e\necho fail-me > /dev/full\ntrue\n");
+            assert_eq!(rc3, 1);
+            assert_eq!(sh_e.should_exit, Some(1));
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

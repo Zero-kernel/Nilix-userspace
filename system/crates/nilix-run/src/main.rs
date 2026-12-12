@@ -68,6 +68,57 @@ impl OciSpec {
                     uid, gid, extra_gids
                 ));
             }
+            if let Some(umask) = user_obj.get("umask") {
+                if !matches!(umask, JsonValue::Null) {
+                    return Err(
+                        "unsupported process.user.umask: nilix-run does not yet apply custom umask"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(apparmor) = proc_obj.get("apparmorProfile") {
+            match apparmor {
+                JsonValue::Null => {}
+                JsonValue::String(s) if s.is_empty() => {}
+                _ => {
+                    return Err(
+                        "unsupported process.apparmorProfile: nilix-run cannot yet enforce AppArmor profiles"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(selinux) = proc_obj.get("selinuxLabel") {
+            match selinux {
+                JsonValue::Null => {}
+                JsonValue::String(s) if s.is_empty() => {}
+                _ => {
+                    return Err(
+                        "unsupported process.selinuxLabel: nilix-run cannot yet enforce SELinux labels"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(oom) = proc_obj.get("oomScoreAdj") {
+            if !matches!(oom, JsonValue::Null) {
+                return Err(
+                    "unsupported process.oomScoreAdj: nilix-run cannot yet adjust oom_score_adj"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(hooks) = root.get("hooks").and_then(JsonValue::as_object) {
+            if hooks
+                .values()
+                .any(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                return Err(
+                    "unsupported hooks: nilix-run does not yet execute OCI lifecycle hooks"
+                        .to_string(),
+                );
+            }
         }
         if let Some(caps) = proc_obj.get("capabilities") {
             if !matches!(caps, JsonValue::Null) {
@@ -667,20 +718,112 @@ fn parse_signal(sig_str: Option<&str>) -> Result<i32, String> {
     }
 }
 
-/// Remove cgroup directories created by `nilix-run` in deepest-first order
-/// using non-recursive `rmdir(2)` so non-empty or pre-existing groups are preserved.
-fn remove_created_cgroups(dirs: &[String]) {
-    for raw in dirs {
-        let path = Path::new(raw);
-        if path.starts_with(CGROUP_FS_ROOT)
-            && path != Path::new(CGROUP_FS_ROOT)
-            && !path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        {
-            let _ = fs::remove_dir(path);
+/// Validate that a cgroup directory path stays strictly beneath `cgroup_root`.
+fn is_safe_cgroup_subpath(cgroup_root: &Path, path: &Path) -> bool {
+    path.starts_with(cgroup_root)
+        && path != cgroup_root
+        && !path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+/// Remove cgroup directories created by `nilix-run` in deepest-first order,
+/// persisting any directories that return busy (e.g. a parent shared with an
+/// overlapping container) into `<state_root>/.pending_cgroups` so a later
+/// container teardown or delete retries and removes them once empty.
+///
+/// Caller should hold `StateLock` on `state_root`.
+fn remove_created_cgroups_with_retry_under(
+    state_root: &Path,
+    cgroup_root: &Path,
+    current_boot_id: &str,
+    newly_done: &[String],
+) {
+    let pending_path = state_root.join(".pending_cgroups");
+    let mut candidates: Vec<String> = Vec::new();
+
+    if let Ok(raw) = fs::read_to_string(&pending_path) {
+        if let Ok(v) = parse_json(&raw) {
+            let recorded_boot = v.get("bootId").and_then(JsonValue::as_str).unwrap_or("");
+            if !recorded_boot.is_empty() && recorded_boot == current_boot_id {
+                if let Some(arr) = v.get("dirs").and_then(JsonValue::as_array) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            candidates.push(s.to_string());
+                        }
+                    }
+                }
+            }
         }
     }
+
+    for d in newly_done {
+        if !candidates.contains(d) {
+            candidates.push(d.clone());
+        }
+    }
+
+    // Sort deepest-first (by component count, then length) so child groups are
+    // removed before their parent groups.
+    candidates.sort_by(|a, b| {
+        let ca = Path::new(a).components().count();
+        let cb = Path::new(b).components().count();
+        cb.cmp(&ca)
+            .then_with(|| b.len().cmp(&a.len()))
+            .then_with(|| a.cmp(b))
+    });
+    candidates.dedup();
+
+    let mut still_busy: Vec<String> = Vec::new();
+    for raw in candidates {
+        let path = Path::new(&raw);
+        if !is_safe_cgroup_subpath(cgroup_root, path) {
+            continue;
+        }
+        match fs::remove_dir(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => still_busy.push(raw),
+        }
+    }
+
+    if still_busy.is_empty() {
+        let _ = fs::remove_file(&pending_path);
+    } else if !current_boot_id.is_empty() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "bootId".into(),
+            JsonValue::String(current_boot_id.to_string()),
+        );
+        map.insert(
+            "dirs".into(),
+            JsonValue::Array(still_busy.into_iter().map(JsonValue::String).collect()),
+        );
+        let tmp = state_root.join(format!(".pending_cgroups.tmp.{}", sys::pid()));
+        if fs::write(
+            &tmp,
+            format!("{}\n", JsonValue::Object(map).to_json_string()),
+        )
+        .is_ok()
+        {
+            let _ = fs::rename(&tmp, &pending_path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn remove_created_cgroups_with_retry(
+    state_root: &Path,
+    current_boot_id: &str,
+    newly_done: &[String],
+) {
+    remove_created_cgroups_with_retry_under(
+        state_root,
+        Path::new(CGROUP_FS_ROOT),
+        current_boot_id,
+        newly_done,
+    );
 }
 
 fn create_cgroup_dirs_under(
@@ -724,13 +867,14 @@ fn cleanup_container_dir(
     state_root: &Path,
     state_dir: &Path,
     overlay_merged: Option<&Path>,
+    boot_id: &str,
     created_cgroups: &[String],
 ) {
     let _state_lock = StateLock::acquire(state_root).ok();
     if let Some(m) = overlay_merged {
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
-    remove_created_cgroups(created_cgroups);
+    remove_created_cgroups_with_retry(state_root, boot_id, created_cgroups);
     let _ = fs::remove_dir_all(state_dir);
 }
 
@@ -781,16 +925,23 @@ fn read_proc_cgroup_path(pid: i32) -> Result<String, String> {
     Ok(first.strip_prefix("0::").unwrap_or(first).to_string())
 }
 
-fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<(String, Vec<String>), String> {
+fn setup_cgroup(
+    cgroups_path: &str,
+    pid: i32,
+) -> Result<(String, Vec<String>), (String, Vec<String>)> {
     let rel = cgroups_path.trim_start_matches('/');
     if rel.is_empty()
         || rel
             .split('/')
             .any(|p| p.is_empty() || p == "." || p == "..")
     {
-        return Err(format!("invalid cgroupsPath '{}'", cgroups_path));
+        return Err((
+            format!("invalid cgroupsPath '{}'", cgroups_path),
+            Vec::new(),
+        ));
     }
-    let (cg_dir, created_dirs) = create_cgroup_dirs_under(Path::new(CGROUP_FS_ROOT), rel)?;
+    let (cg_dir, created_dirs) =
+        create_cgroup_dirs_under(Path::new(CGROUP_FS_ROOT), rel).map_err(|e| (e, Vec::new()))?;
     let procs_path = cg_dir.join("cgroup.procs");
     let place_res = (|| {
         // Open write-only without O_TRUNC: Nilix cgroupfs rejects truncate(0) on control files.
@@ -814,12 +965,11 @@ fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<(String, Vec<String>), S
         }
         Ok(observed)
     })();
+    // Return `created_dirs` on error too so the caller can kill and reap `pid`
+    // FIRST, then remove the now-empty cgroup directories cleanly.
     match place_res {
         Ok(observed) => Ok((observed, created_dirs)),
-        Err(e) => {
-            remove_created_cgroups(&created_dirs);
-            Err(e)
-        }
+        Err(e) => Err((e, created_dirs)),
     }
 }
 
@@ -870,10 +1020,23 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, Stri
         })
         .unwrap_or_default();
 
+    let current_boot_id = read_boot_id().ok();
+    let boot_matches_current = !recorded_boot_id.is_empty()
+        && current_boot_id
+            .as_deref()
+            .is_some_and(|cur| cur == recorded_boot_id);
     let from_prior_boot = !recorded_boot_id.is_empty()
-        && read_boot_id()
-            .map(|cur| cur != recorded_boot_id)
-            .unwrap_or(false);
+        && current_boot_id
+            .as_deref()
+            .is_some_and(|cur| cur != recorded_boot_id);
+
+    // Only authorize cgroup directory removal when the record belongs to the
+    // current boot; prior-boot records must never touch current-boot cgroups.
+    let cgroups_to_remove = if boot_matches_current {
+        created_cgroups
+    } else {
+        Vec::new()
+    };
 
     let (child_alive, launcher_alive) = if from_prior_boot {
         (false, false)
@@ -892,7 +1055,7 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, Stri
                     id, pid, launcher_pid
                 ));
             }
-            Ok(created_cgroups)
+            Ok(cgroups_to_remove)
         }
         "creating" => {
             if !from_prior_boot && (launcher_alive || launcher_pid <= 0) {
@@ -901,7 +1064,7 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, Stri
                     id, launcher_pid
                 ));
             }
-            Ok(created_cgroups)
+            Ok(cgroups_to_remove)
         }
         "running" => {
             if child_alive || launcher_alive {
@@ -910,7 +1073,7 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, Stri
                     id, status, pid, launcher_pid
                 ));
             }
-            Ok(created_cgroups)
+            Ok(cgroups_to_remove)
         }
         other => Err(format!(
             "container '{}' has unknown status '{}'; refusing delete",
@@ -1046,7 +1209,7 @@ fn cmd_run(
             "nilix-run: configured root.path '{}' does not exist",
             configured_root.display()
         );
-        cleanup_container_dir(state_root, &state_dir, None, &[]);
+        cleanup_container_dir(state_root, &state_dir, None, &state.boot_id, &[]);
         return 1;
     }
 
@@ -1058,7 +1221,7 @@ fn cmd_run(
         for d in [&upper, &work, &merged] {
             if let Err(e) = fs::create_dir_all(d) {
                 eprintln!("nilix-run: mkdir {}: {}", d.display(), e);
-                cleanup_container_dir(state_root, &state_dir, None, &[]);
+                cleanup_container_dir(state_root, &state_dir, None, &state.boot_id, &[]);
                 return 1;
             }
         }
@@ -1070,7 +1233,7 @@ fn cmd_run(
         );
         if let Err(e) = sys::mount_fs("overlay", &merged, "overlay", 0, Some(&opts)) {
             eprintln!("nilix-run: overlayfs mount failed: {}", e);
-            cleanup_container_dir(state_root, &state_dir, None, &[]);
+            cleanup_container_dir(state_root, &state_dir, None, &state.boot_id, &[]);
             return 1;
         }
         overlay_merged = Some(merged.clone());
@@ -1087,7 +1250,13 @@ fn cmd_run(
         Ok(fds) => fds,
         Err(e) => {
             eprintln!("nilix-run: pipe failed: {}", e);
-            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref(), &[]);
+            cleanup_container_dir(
+                state_root,
+                &state_dir,
+                overlay_merged.as_deref(),
+                &state.boot_id,
+                &[],
+            );
             return 1;
         }
     };
@@ -1159,7 +1328,13 @@ fn cmd_run(
             sys::close_raw(sync_r);
             sys::close_raw(sync_w);
             eprintln!("nilix-run: fork failed: {}", e);
-            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref(), &[]);
+            cleanup_container_dir(
+                state_root,
+                &state_dir,
+                overlay_merged.as_deref(),
+                &state.boot_id,
+                &[],
+            );
             return 1;
         }
     };
@@ -1172,12 +1347,18 @@ fn cmd_run(
                 state.created_cgroup_dirs = created_dirs;
                 println!("[nilix-run] cgroup_host_view={} pid={}", host_cg, child_pid);
             }
-            Err(e) => {
+            Err((e, created_dirs)) => {
                 eprintln!("nilix-run: cgroup placement failed: {}", e);
                 sys::close_raw(sync_w);
                 let _ = sys::send_signal(child_pid, SIGKILL);
                 let _ = sys::waitpid_blocking(child_pid);
-                cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref(), &[]);
+                cleanup_container_dir(
+                    state_root,
+                    &state_dir,
+                    overlay_merged.as_deref(),
+                    &state.boot_id,
+                    &created_dirs,
+                );
                 return 1;
             }
         }
@@ -1197,6 +1378,7 @@ fn cmd_run(
                 state_root,
                 &state_dir,
                 overlay_merged.as_deref(),
+                &state.boot_id,
                 &state.created_cgroup_dirs,
             );
             return 1;
@@ -1213,6 +1395,7 @@ fn cmd_run(
                 state_root,
                 &state_dir,
                 overlay_merged.as_deref(),
+                &state.boot_id,
                 &state.created_cgroup_dirs,
             );
             return 1;
@@ -1231,6 +1414,7 @@ fn cmd_run(
             state_root,
             &state_dir,
             overlay_merged.as_deref(),
+            &state.boot_id,
             &state.created_cgroup_dirs,
         );
         return 1;
@@ -1248,12 +1432,13 @@ fn cmd_run(
             state_root,
             &state_dir,
             overlay_merged.as_deref(),
+            &state.boot_id,
             &state.created_cgroup_dirs,
         );
         return 1;
     }
 
-    let exit_code = match sys::waitpid_blocking(child_pid) {
+    let mut exit_code = match sys::waitpid_blocking(child_pid) {
         Ok((_, outcome)) => outcome.exit_code(),
         Err(e) => {
             eprintln!("nilix-run: waitpid({}) failed: {}", child_pid, e);
@@ -1277,9 +1462,16 @@ fn cmd_run(
             state.launcher_start_time = 0;
             if let Err(e) = write_state(&state_dir, &state) {
                 eprintln!("nilix-run: failed to publish stopped state: {}", e);
+                if exit_code == 0 {
+                    exit_code = 1;
+                }
             }
         } else {
-            remove_created_cgroups(&state.created_cgroup_dirs);
+            remove_created_cgroups_with_retry(
+                state_root,
+                &state.boot_id,
+                &state.created_cgroup_dirs,
+            );
             let _ = fs::remove_dir_all(&state_dir);
         }
     }
@@ -1432,7 +1624,10 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
             let _ = sys::umount_fs(&merged, MNT_DETACH);
         }
     }
-    remove_created_cgroups(&created_cgroups);
+    let current_boot_id = read_boot_id().unwrap_or_default();
+    if !current_boot_id.is_empty() {
+        remove_created_cgroups_with_retry(state_root, &current_boot_id, &created_cgroups);
+    }
     match fs::remove_dir_all(&dir) {
         Ok(()) => 0,
         Err(e) => {
@@ -1715,6 +1910,26 @@ mod tests {
                 "rootfsPropagation without mount namespace",
                 r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"rootfsPropagation":"private","namespaces":[{"type":"uts"}]}}"#,
             ),
+            (
+                "apparmorProfile",
+                r#"{"process":{"args":["/bin/sh"],"apparmorProfile":"docker-default"},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "selinuxLabel",
+                r#"{"process":{"args":["/bin/sh"],"selinuxLabel":"system_u:system_r:container_t:s0"},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "process.user.umask",
+                r#"{"process":{"args":["/bin/sh"],"user":{"uid":0,"gid":0,"umask":63}},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "process.oomScoreAdj",
+                r#"{"process":{"args":["/bin/sh"],"oomScoreAdj":-500},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "hooks",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"hooks":{"prestart":[{"path":"/bin/true"}]}}"#,
+            ),
         ] {
             assert!(
                 OciSpec::parse(json).is_err(),
@@ -1773,13 +1988,19 @@ mod tests {
         write_state(&dir, &active).unwrap();
         assert!(check_deletable_state(&dir, "ctr1").is_err());
 
-        // Stale running record from a previous boot allows recovery delete.
+        // Stale running record from a previous boot allows recovery delete,
+        // and MUST NOT authorize removal of any current-boot cgroup paths.
         let prior_boot = ContainerState {
             boot_id: "00000000-0000-0000-0000-000000000000".into(),
+            created_cgroup_dirs: vec!["/sys/fs/cgroup/should-not-remove".into()],
             ..active.clone()
         };
         write_state(&dir, &prior_boot).unwrap();
-        assert!(check_deletable_state(&dir, "ctr1").is_ok());
+        let prior_cgroups = check_deletable_state(&dir, "ctr1").expect("prior boot deletable");
+        assert!(
+            prior_cgroups.is_empty(),
+            "prior-boot delete must not return cgroup paths to remove"
+        );
 
         // Creating state with live launcher must block delete.
         let creating = ContainerState {
@@ -1942,6 +2163,33 @@ mod tests {
         }
         assert!(!base.join("preexisting/sub").exists());
         assert!(existing_parent.is_dir());
+
+        // Overlapping containers: `jobs/one` creates `jobs` + `jobs/one` and exits
+        // while `jobs/two` is still active. `jobs` returns busy, gets retained in
+        // `.pending_cgroups`, and is removed once `jobs/two` exits.
+        let state_root = base.join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        let (_, created_one) = create_cgroup_dirs_under(&base, "jobs/one").unwrap();
+        let (_, created_two) = create_cgroup_dirs_under(&base, "jobs/two").unwrap();
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_one);
+        assert!(!base.join("jobs/one").exists());
+        assert!(
+            base.join("jobs").is_dir(),
+            "busy parent must remain while jobs/two exists"
+        );
+        assert!(state_root.join(".pending_cgroups").is_file());
+
+        // Prior-boot pending entries must NOT remove current-boot directories.
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-B", &[]);
+        assert!(base.join("jobs").is_dir());
+
+        // Re-record under boot-A, then finish jobs/two -> both jobs/two and jobs removed.
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_one);
+        remove_created_cgroups_with_retry_under(&state_root, &base, "boot-A", &created_two);
+        assert!(!base.join("jobs/two").exists());
+        assert!(!base.join("jobs").exists());
+        assert!(!state_root.join(".pending_cgroups").exists());
+
         let _ = fs::remove_dir_all(&base);
     }
 
