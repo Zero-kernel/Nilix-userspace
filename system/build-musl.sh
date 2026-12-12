@@ -12,6 +12,13 @@ WRAPPER="$SCRIPT_DIR/musl-dyn-gcc.sh"
 
 mkdir -p "$OUT_DIR/sbin" "$OUT_DIR/usr/bin"
 
+SYSROOT="$(rustc --print sysroot)"
+if [ ! -d "$SYSROOT/lib/rustlib/$TARGET/lib" ]; then
+    echo "ERROR: Rust target '$TARGET' is not installed for the active toolchain." >&2
+    echo "Install it with: rustup target add $TARGET" >&2
+    exit 2
+fi
+
 echo "=== [1/2] Building static musl nilix-init (PID 1 bootstrapper) ==="
 RUSTFLAGS="-C target-feature=+crt-static" \
     cargo build --manifest-path "$SCRIPT_DIR/Cargo.toml" \

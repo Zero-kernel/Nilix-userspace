@@ -49,6 +49,21 @@ impl OciSpec {
         let proc_obj = root
             .get("process")
             .ok_or_else(|| "config.json missing 'process' object".to_string())?;
+        if let Some(user_obj) = proc_obj.get("user") {
+            let uid = user_obj.get("uid").and_then(JsonValue::as_i64).unwrap_or(0);
+            let gid = user_obj.get("gid").and_then(JsonValue::as_i64).unwrap_or(0);
+            let extra_gids = user_obj
+                .get("additionalGids")
+                .and_then(JsonValue::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            if uid != 0 || gid != 0 || extra_gids {
+                return Err(format!(
+                    "unsupported process.user (uid={}, gid={}, additionalGids={}): nilix-run does not yet drop privileges",
+                    uid, gid, extra_gids
+                ));
+            }
+        }
         let args_arr = proc_obj
             .get("args")
             .and_then(JsonValue::as_array)
@@ -95,14 +110,31 @@ impl OciSpec {
             .and_then(|r| r.get("readonly"))
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
+        if root_readonly {
+            return Err(
+                "unsupported root.readonly=true: nilix-run cannot yet enforce read-only rootfs"
+                    .to_string(),
+            );
+        }
 
         let mut namespaces = Vec::new();
         let mut cgroups_path = None;
         if let Some(linux) = root.get("linux") {
             if let Some(ns_arr) = linux.get("namespaces").and_then(JsonValue::as_array) {
                 for ns in ns_arr {
-                    if let Some(ty) = ns.get("type").and_then(JsonValue::as_str) {
-                        namespaces.push(ty.to_string());
+                    let Some(ty) = ns.get("type").and_then(JsonValue::as_str) else {
+                        return Err("linux.namespaces entry missing string 'type'".to_string());
+                    };
+                    match ty {
+                        "uts" | "ipc" | "cgroup" | "mount" | "network" => {
+                            namespaces.push(ty.to_string());
+                        }
+                        other => {
+                            return Err(format!(
+                                "unsupported linux namespace type '{}': nilix-run cannot enforce it",
+                                other
+                            ));
+                        }
                     }
                 }
             }
@@ -613,7 +645,7 @@ mod tests {
                 "env": ["PATH=/bin"],
                 "cwd": "/tmp"
             },
-            "root": { "path": "rootfs", "readonly": true },
+            "root": { "path": "rootfs", "readonly": false },
             "linux": {
                 "namespaces": [
                     { "type": "uts" },
@@ -626,12 +658,52 @@ mod tests {
         let spec = OciSpec::parse(json).unwrap();
         assert_eq!(spec.hostname.as_deref(), Some("demo-ctr"));
         assert_eq!(spec.cwd, "/tmp");
-        assert!(spec.root_readonly);
+        assert!(!spec.root_readonly);
         assert_eq!(
             spec.unshare_flags(),
             CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWCGROUP
         );
         assert_eq!(spec.cgroups_path.as_deref(), Some("/ctr/demo"));
+    }
+
+    #[test]
+    fn test_rejects_unenforced_isolation_settings() {
+        let ro_root = r#"{
+            "process": { "args": ["/bin/sh"] },
+            "root": { "path": "rootfs", "readonly": true }
+        }"#;
+        assert!(OciSpec::parse(ro_root).unwrap_err().contains("readonly"));
+
+        let nonroot_user = r#"{
+            "process": { "args": ["/bin/sh"], "user": { "uid": 1000, "gid": 1000 } },
+            "root": { "path": "rootfs", "readonly": false }
+        }"#;
+        assert!(OciSpec::parse(nonroot_user)
+            .unwrap_err()
+            .contains("process.user"));
+
+        let extra_gids = r#"{
+            "process": { "args": ["/bin/sh"], "user": { "uid": 0, "gid": 0, "additionalGids": [42] } },
+            "root": { "path": "rootfs", "readonly": false }
+        }"#;
+        assert!(OciSpec::parse(extra_gids)
+            .unwrap_err()
+            .contains("process.user"));
+
+        let unsupported_ns = r#"{
+            "process": { "args": ["/bin/sh"] },
+            "root": { "path": "rootfs", "readonly": false },
+            "linux": { "namespaces": [ { "type": "user" } ] }
+        }"#;
+        assert!(OciSpec::parse(unsupported_ns)
+            .unwrap_err()
+            .contains("namespace"));
+
+        let root_user_ok = r#"{
+            "process": { "args": ["/bin/sh"], "user": { "uid": 0, "gid": 0 } },
+            "root": { "path": "rootfs", "readonly": false }
+        }"#;
+        assert!(OciSpec::parse(root_user_ok).is_ok());
     }
 
     #[test]
