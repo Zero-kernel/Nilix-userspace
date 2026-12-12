@@ -349,6 +349,8 @@ enum StartOutcome {
     PendingOneshot { service_name: String, pid: i32 },
 }
 
+const MAX_PENDING_ONESHOTS: usize = 16;
+
 struct PendingOneshot {
     service_name: String,
     pid: i32,
@@ -533,18 +535,29 @@ fn handle_client(
             None => ControlResponse::err(format!("service '{}' not found", name)),
         },
         Ok(ControlRequest::Start(name)) => match services.get_mut(&name) {
-            Some(svc) => match start_service_nonblocking(svc) {
-                Ok(StartOutcome::Immediate(msg)) => ControlResponse::ok(msg, Vec::new()),
-                Ok(StartOutcome::PendingOneshot { service_name, pid }) => {
-                    pending_oneshots.push(PendingOneshot {
-                        service_name,
-                        pid,
-                        writer,
-                    });
-                    return;
+            Some(svc) => {
+                if svc.unit.service_type == ServiceType::Oneshot
+                    && pending_oneshots.len() >= MAX_PENDING_ONESHOTS
+                {
+                    ControlResponse::err(format!(
+                        "{} cannot queue start: too many pending oneshot waiters (limit {})",
+                        name, MAX_PENDING_ONESHOTS
+                    ))
+                } else {
+                    match start_service_nonblocking(svc) {
+                        Ok(StartOutcome::Immediate(msg)) => ControlResponse::ok(msg, Vec::new()),
+                        Ok(StartOutcome::PendingOneshot { service_name, pid }) => {
+                            pending_oneshots.push(PendingOneshot {
+                                service_name,
+                                pid,
+                                writer,
+                            });
+                            return;
+                        }
+                        Err(e) => ControlResponse::err(e),
+                    }
                 }
-                Err(e) => ControlResponse::err(e),
-            },
+            }
             None => ControlResponse::err(format!("service '{}' not found", name)),
         },
         Ok(ControlRequest::Stop(name)) => match services.get_mut(&name) {
@@ -569,17 +582,26 @@ fn handle_client(
                     "restarted while starting",
                 );
                 let _ = stop_service(svc);
-                match start_service_nonblocking(svc) {
-                    Ok(StartOutcome::Immediate(msg)) => ControlResponse::ok(msg, Vec::new()),
-                    Ok(StartOutcome::PendingOneshot { service_name, pid }) => {
-                        pending_oneshots.push(PendingOneshot {
-                            service_name,
-                            pid,
-                            writer,
-                        });
-                        return;
+                if svc.unit.service_type == ServiceType::Oneshot
+                    && pending_oneshots.len() >= MAX_PENDING_ONESHOTS
+                {
+                    ControlResponse::err(format!(
+                        "{} cannot queue restart: too many pending oneshot waiters (limit {})",
+                        name, MAX_PENDING_ONESHOTS
+                    ))
+                } else {
+                    match start_service_nonblocking(svc) {
+                        Ok(StartOutcome::Immediate(msg)) => ControlResponse::ok(msg, Vec::new()),
+                        Ok(StartOutcome::PendingOneshot { service_name, pid }) => {
+                            pending_oneshots.push(PendingOneshot {
+                                service_name,
+                                pid,
+                                writer,
+                            });
+                            return;
+                        }
+                        Err(e) => ControlResponse::err(e),
                     }
-                    Err(e) => ControlResponse::err(e),
                 }
             }
             None => ControlResponse::err(format!("service '{}' not found", name)),
@@ -1024,8 +1046,10 @@ mod tests {
                 handle_client(stream, &mut services, &order, &mut shutdown, &mut pending);
                 c2_handled = true;
             }
-            while let Ok(Some((pid, outcome))) = sys::waitpid_nohang(-1) {
-                on_child_reaped(pid, outcome, &mut services, &mut pending);
+            if let Some(svc_pid) = services["slow"].pid {
+                if let Ok(Some((pid, outcome))) = sys::waitpid_nohang(svc_pid) {
+                    on_child_reaped(pid, outcome, &mut services, &mut pending);
+                }
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -1037,6 +1061,70 @@ mod tests {
         let start_resp = c1.join().unwrap();
         assert!(start_resp.ok, "oneshot START must succeed once child exits");
         assert_eq!(services["slow"].state, ServiceState::Exited);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pending_oneshot_waiters_are_bounded() {
+        use std::io::Write;
+        let dir = env::temp_dir().join(format!("nilix-init-cap-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("init.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let unit = ServiceUnit::parse(
+            "name = slow\ntype = oneshot\nexec = /bin/sh -c 'sleep 0.3; exit 0'",
+            "slow",
+        )
+        .unwrap();
+        let mut services = BTreeMap::new();
+        services.insert("slow".to_string(), ManagedService::new(unit, &dir));
+        let order = vec!["slow".to_string()];
+        let mut shutdown = ShutdownAction::None;
+        let mut pending = Vec::new();
+
+        let total = MAX_PENDING_ONESHOTS + 3;
+        let mut handles = Vec::with_capacity(total);
+        for _ in 0..total {
+            let s_path = sock.clone();
+            handles.push(thread::spawn(move || {
+                let mut s = UnixStream::connect(&s_path).unwrap();
+                s.write_all(b"START slow\n").unwrap();
+                let mut r = BufReader::new(s);
+                ControlResponse::read_from(&mut r).unwrap()
+            }));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut accepted = 0usize;
+        while (accepted < total || !pending.is_empty()) && Instant::now() < deadline {
+            while let Ok((stream, _)) = listener.accept() {
+                accepted += 1;
+                handle_client(stream, &mut services, &order, &mut shutdown, &mut pending);
+                assert!(
+                    pending.len() <= MAX_PENDING_ONESHOTS,
+                    "pending waiters exceeded cap: {}",
+                    pending.len()
+                );
+            }
+            if let Some(svc_pid) = services["slow"].pid {
+                if let Ok(Some((pid, outcome))) = sys::waitpid_nohang(svc_pid) {
+                    on_child_reaped(pid, outcome, &mut services, &mut pending);
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let responses: Vec<ControlResponse> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let rejected = responses.iter().filter(|r| !r.ok).count();
+        assert!(
+            rejected >= 3,
+            "excess oneshot waiters beyond cap must be rejected promptly (rejected={})",
+            rejected
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

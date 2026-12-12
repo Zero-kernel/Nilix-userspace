@@ -11,9 +11,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{FromRawFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use nilix_ipc::json::{parse_json, JsonValue};
 use nilix_ipc::sys::{
@@ -318,12 +317,14 @@ struct ContainerState {
     oci_version: String,
     id: String,
     status: String,
+    boot_id: String,
     pid: i32,
     pid_start_time: u64,
     launcher_pid: i32,
     launcher_start_time: u64,
     bundle: String,
     hostname: String,
+    created_cgroup_dirs: Vec<String>,
 }
 
 impl ContainerState {
@@ -335,6 +336,7 @@ impl ContainerState {
         );
         map.insert("id".into(), JsonValue::String(self.id.clone()));
         map.insert("status".into(), JsonValue::String(self.status.clone()));
+        map.insert("bootId".into(), JsonValue::String(self.boot_id.clone()));
         map.insert("pid".into(), JsonValue::Number(self.pid as f64));
         map.insert(
             "pidStartTime".into(),
@@ -350,6 +352,16 @@ impl ContainerState {
         );
         map.insert("bundle".into(), JsonValue::String(self.bundle.clone()));
         map.insert("hostname".into(), JsonValue::String(self.hostname.clone()));
+        map.insert(
+            "createdCgroupDirs".into(),
+            JsonValue::Array(
+                self.created_cgroup_dirs
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::String)
+                    .collect(),
+            ),
+        );
         JsonValue::Object(map).to_json_string()
     }
 }
@@ -384,12 +396,30 @@ impl Drop for StateLock {
 }
 
 const ERRNO_EPERM: i32 = 1;
+const ERRNO_ENOENT: i32 = 2;
 const ERRNO_ESRCH: i32 = 3;
+const ERRNO_EACCES: i32 = 13;
+const ERRNO_ENOTDIR: i32 = 20;
+const ERRNO_EISDIR: i32 = 21;
+const ERRNO_ENAMETOOLONG: i32 = 36;
+const ERRNO_ELOOP: i32 = 40;
+
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+const CGROUP_FS_ROOT: &str = "/sys/fs/cgroup";
+
+fn read_boot_id() -> Result<String, String> {
+    let raw =
+        fs::read_to_string(BOOT_ID_PATH).map_err(|e| format!("read {}: {}", BOOT_ID_PATH, e))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{} is empty", BOOT_ID_PATH));
+    }
+    Ok(trimmed.to_string())
+}
 
 /// Parse proc(5) field 22 (`starttime`) from `/proc/<pid>/stat`.
-/// On Linux this is the monotonic boot tick; on Nilix this is the monotonic
-/// non-zero kernel process generation. Both remain invariant across reparenting
-/// and strictly distinct across PID reuse.
+/// Both Linux and Nilix emit the process start timestamp in clock ticks since boot,
+/// which stays constant across reparenting.
 fn read_proc_stat_starttime(pid: i32) -> io::Result<u64> {
     let path = format!("/proc/{}/stat", pid);
     let raw = fs::read_to_string(&path)?;
@@ -423,11 +453,15 @@ fn parse_u64_field(v: &JsonValue, key: &str) -> Option<u64> {
     }
 }
 
-fn classify_pidfd_liveness(
+fn classify_pidfd_liveness_with<F>(
     open_res: io::Result<RawFd>,
     pid: i32,
     recorded_start_time: Option<u64>,
-) -> Result<bool, String> {
+    read_stat: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(i32) -> io::Result<u64>,
+{
     let pfd = match open_res {
         Ok(fd) => fd,
         Err(e) if e.raw_os_error() == Some(ERRNO_ESRCH) => return Ok(false),
@@ -441,20 +475,21 @@ fn classify_pidfd_liveness(
     let res = (|| {
         if let Some(expected_start) = recorded_start_time {
             if expected_start > 0 {
-                match read_proc_stat_starttime(pid) {
+                match read_stat(pid) {
                     Ok(observed_start) if observed_start != expected_start => return Ok(false),
                     Ok(_) => {}
-                    Err(e)
-                        if e.kind() == io::ErrorKind::NotFound
-                            || e.raw_os_error() == Some(ERRNO_ESRCH) =>
-                    {
-                        return Ok(false);
-                    }
                     Err(e) => {
-                        return Err(format!(
-                            "cannot inspect /proc/{}/stat ({}); refusing cleanup",
-                            pid, e
-                        ));
+                        // A missing `/proc/<pid>/stat` can mean either that the
+                        // process just exited OR that `/proc` is absent in this
+                        // mount namespace. Probe the already-open pidfd before
+                        // deciding: only a confirmed ESRCH proves exit.
+                        return match sys::pidfd_send_signal(pfd, 0) {
+                            Err(se) if se.raw_os_error() == Some(ERRNO_ESRCH) => Ok(false),
+                            Ok(()) | Err(_) => Err(format!(
+                                "cannot confirm identity of live pid {} via /proc/{}/stat ({}); refusing cleanup",
+                                pid, pid, e
+                            )),
+                        };
                     }
                 }
             }
@@ -473,9 +508,18 @@ fn classify_pidfd_liveness(
     res
 }
 
+fn classify_pidfd_liveness(
+    open_res: io::Result<RawFd>,
+    pid: i32,
+    recorded_start_time: Option<u64>,
+) -> Result<bool, String> {
+    classify_pidfd_liveness_with(open_res, pid, recorded_start_time, read_proc_stat_starttime)
+}
+
 /// Check whether the exact process incarnation `(pid, recorded_start_time)` is
 /// still alive using a race-safe `pidfd`. Propagates inspection errors (such as
-/// `EMFILE`) so callers fail closed instead of mistaking errors for exit.
+/// `EMFILE` or missing `/proc`) so callers fail closed instead of mistaking
+/// inspection failures for process exit.
 fn is_process_identity_alive(pid: i32, recorded_start_time: Option<u64>) -> Result<bool, String> {
     if pid <= 0 {
         return Ok(false);
@@ -483,10 +527,21 @@ fn is_process_identity_alive(pid: i32, recorded_start_time: Option<u64>) -> Resu
     classify_pidfd_liveness(sys::pidfd_open(pid, 0), pid, recorded_start_time)
 }
 
-/// Bind to `pid` via `pidfd_open`, verify its kernel-backed `starttime` matches
-/// the non-zero identity recorded at launch (which survives reparenting and
-/// distinguishes PID reuse), and deliver `sig` via `pidfd_send_signal`.
-fn signal_verified_process(pid: i32, recorded_start_time: u64, sig: i32) -> Result<(), String> {
+/// Verify boot ID and kernel-backed `starttime` through an already-opened
+/// `pidfd`, then deliver `sig` via `pidfd_send_signal`.
+fn signal_verified_process(
+    pid: i32,
+    recorded_boot_id: &str,
+    current_boot_id: &str,
+    recorded_start_time: u64,
+    sig: i32,
+) -> Result<(), String> {
+    if recorded_boot_id.is_empty() || recorded_boot_id != current_boot_id {
+        return Err(format!(
+            "stale container state for pid {}: bootId '{}' does not match current boot '{}'",
+            pid, recorded_boot_id, current_boot_id
+        ));
+    }
     if recorded_start_time == 0 {
         return Err(format!(
             "container pid {} has zero recorded starttime; refusing to signal unverified process",
@@ -511,28 +566,73 @@ fn signal_verified_process(pid: i32, recorded_start_time: u64, sig: i32) -> Resu
     res
 }
 
-fn resolve_container_executable(arg0: &str, env_list: &[String]) -> Option<PathBuf> {
+fn exec_via_path_with<F>(args: &[String], env_list: &[String], mut try_exec: F) -> (i32, String)
+where
+    F: FnMut(&Path) -> Result<(), io::Error>,
+{
+    let Some(arg0) = args.first() else {
+        return (127, "empty process.args".to_string());
+    };
     if arg0.is_empty() {
-        return None;
+        return (127, "empty executable name".to_string());
     }
     if arg0.contains('/') {
-        return Some(PathBuf::from(arg0));
+        return match try_exec(Path::new(arg0)) {
+            Ok(()) => (0, String::new()),
+            Err(e) => {
+                let code = match e.raw_os_error() {
+                    Some(ERRNO_ENOENT | ERRNO_ENOTDIR) => 127,
+                    _ => 126,
+                };
+                (code, format!("execve({}) failed: {}", arg0, e))
+            }
+        };
     }
+
     let path_val = env_list
         .iter()
         .rev()
         .find_map(|e| e.strip_prefix("PATH="))
         .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    let mut deferred_denied: Option<(PathBuf, io::Error)> = None;
+
     for dir in path_val.split(':') {
         let base = if dir.is_empty() { "." } else { dir };
         let candidate = Path::new(base).join(arg0);
-        if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return Some(candidate);
-            }
+        match try_exec(&candidate) {
+            Ok(()) => return (0, String::new()),
+            Err(e) => match e.raw_os_error() {
+                Some(ERRNO_ENOENT | ERRNO_ENOTDIR) => continue,
+                Some(ERRNO_EACCES | ERRNO_EISDIR | ERRNO_ELOOP | ERRNO_ENAMETOOLONG) => {
+                    if deferred_denied.is_none() {
+                        deferred_denied = Some((candidate, e));
+                    }
+                    continue;
+                }
+                _ => {
+                    return (
+                        126,
+                        format!("execve({}) failed: {}", candidate.display(), e),
+                    );
+                }
+            },
         }
     }
-    None
+
+    if let Some((path, err)) = deferred_denied {
+        (126, format!("execve({}) failed: {}", path.display(), err))
+    } else {
+        (
+            127,
+            format!("executable '{}' not found in container PATH", arg0),
+        )
+    }
+}
+
+fn exec_container_command(args: &[String], env_list: &[String]) -> (i32, String) {
+    exec_via_path_with(args, env_list, |candidate| {
+        Err(sys::exec_program(candidate, args, env_list))
+    })
 }
 
 fn parse_signal(sig_str: Option<&str>) -> Result<i32, String> {
@@ -567,11 +667,70 @@ fn parse_signal(sig_str: Option<&str>) -> Result<i32, String> {
     }
 }
 
-fn cleanup_container_dir(state_root: &Path, state_dir: &Path, overlay_merged: Option<&Path>) {
+/// Remove cgroup directories created by `nilix-run` in deepest-first order
+/// using non-recursive `rmdir(2)` so non-empty or pre-existing groups are preserved.
+fn remove_created_cgroups(dirs: &[String]) {
+    for raw in dirs {
+        let path = Path::new(raw);
+        if path.starts_with(CGROUP_FS_ROOT)
+            && path != Path::new(CGROUP_FS_ROOT)
+            && !path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+fn create_cgroup_dirs_under(
+    cgroup_root: &Path,
+    rel: &str,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let mut cur = cgroup_root.to_path_buf();
+    let mut created_shallow_to_deep: Vec<PathBuf> = Vec::new();
+    for part in rel.split('/') {
+        cur.push(part);
+        match fs::create_dir(&cur) {
+            Ok(()) => created_shallow_to_deep.push(cur.clone()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !cur.is_dir() {
+                    for d in created_shallow_to_deep.iter().rev() {
+                        let _ = fs::remove_dir(d);
+                    }
+                    return Err(format!(
+                        "cgroup path {} exists and is not a directory",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) => {
+                for d in created_shallow_to_deep.iter().rev() {
+                    let _ = fs::remove_dir(d);
+                }
+                return Err(format!("create cgroup dir {}: {}", cur.display(), e));
+            }
+        }
+    }
+    let created_deepest_first = created_shallow_to_deep
+        .into_iter()
+        .rev()
+        .map(|p| p.display().to_string())
+        .collect();
+    Ok((cur, created_deepest_first))
+}
+
+fn cleanup_container_dir(
+    state_root: &Path,
+    state_dir: &Path,
+    overlay_merged: Option<&Path>,
+    created_cgroups: &[String],
+) {
     let _state_lock = StateLock::acquire(state_root).ok();
     if let Some(m) = overlay_merged {
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
+    remove_created_cgroups(created_cgroups);
     let _ = fs::remove_dir_all(state_dir);
 }
 
@@ -622,7 +781,7 @@ fn read_proc_cgroup_path(pid: i32) -> Result<String, String> {
     Ok(first.strip_prefix("0::").unwrap_or(first).to_string())
 }
 
-fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<String, String> {
+fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<(String, Vec<String>), String> {
     let rel = cgroups_path.trim_start_matches('/');
     if rel.is_empty()
         || rel
@@ -631,30 +790,37 @@ fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<String, String> {
     {
         return Err(format!("invalid cgroupsPath '{}'", cgroups_path));
     }
-    let cg_dir = Path::new("/sys/fs/cgroup").join(rel);
-    fs::create_dir_all(&cg_dir)
-        .map_err(|e| format!("create cgroup dir {}: {}", cg_dir.display(), e))?;
+    let (cg_dir, created_dirs) = create_cgroup_dirs_under(Path::new(CGROUP_FS_ROOT), rel)?;
     let procs_path = cg_dir.join("cgroup.procs");
-    // Open write-only without O_TRUNC: Nilix cgroupfs rejects truncate(0) on control files.
-    let mut f = OpenOptions::new()
-        .write(true)
-        .open(&procs_path)
-        .map_err(|e| format!("open {}: {}", procs_path.display(), e))?;
-    let payload = format!("{}\n", pid);
-    f.write_all(payload.as_bytes())
-        .map_err(|e| format!("write pid {} to {}: {}", pid, procs_path.display(), e))?;
-    f.flush()
-        .map_err(|e| format!("flush {}: {}", procs_path.display(), e))?;
+    let place_res = (|| {
+        // Open write-only without O_TRUNC: Nilix cgroupfs rejects truncate(0) on control files.
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(&procs_path)
+            .map_err(|e| format!("open {}: {}", procs_path.display(), e))?;
+        let payload = format!("{}\n", pid);
+        f.write_all(payload.as_bytes())
+            .map_err(|e| format!("write pid {} to {}: {}", pid, procs_path.display(), e))?;
+        f.flush()
+            .map_err(|e| format!("flush {}: {}", procs_path.display(), e))?;
 
-    let observed = read_proc_cgroup_path(pid)?;
-    let expected = format!("/{}", rel);
-    if observed != expected {
-        return Err(format!(
-            "cgroup verification mismatch for pid {}: expected '{}', observed '{}'",
-            pid, expected, observed
-        ));
+        let observed = read_proc_cgroup_path(pid)?;
+        let expected = format!("/{}", rel);
+        if observed != expected {
+            return Err(format!(
+                "cgroup verification mismatch for pid {}: expected '{}', observed '{}'",
+                pid, expected, observed
+            ));
+        }
+        Ok(observed)
+    })();
+    match place_res {
+        Ok(observed) => Ok((observed, created_dirs)),
+        Err(e) => {
+            remove_created_cgroups(&created_dirs);
+            Err(e)
+        }
     }
-    Ok(observed)
 }
 
 fn reserve_state_dir(state_root: &Path, id: &str) -> Result<PathBuf, String> {
@@ -670,7 +836,7 @@ fn reserve_state_dir(state_root: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(state_dir)
 }
 
-fn check_deletable_state(state_dir: &Path, id: &str) -> Result<(), String> {
+fn check_deletable_state(state_dir: &Path, id: &str) -> Result<Vec<String>, String> {
     let st_path = state_dir.join("state.json");
     let raw = fs::read_to_string(&st_path).map_err(|_| {
         format!(
@@ -685,6 +851,7 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<(), String> {
         )
     })?;
     let status = v.get("status").and_then(JsonValue::as_str).unwrap_or("");
+    let recorded_boot_id = v.get("bootId").and_then(JsonValue::as_str).unwrap_or("");
     let pid = v.get("pid").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
     let pid_start_time = parse_u64_field(&v, "pidStartTime");
     let launcher_pid = v
@@ -692,9 +859,30 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<(), String> {
         .and_then(JsonValue::as_i64)
         .unwrap_or(0) as i32;
     let launcher_start_time = parse_u64_field(&v, "launcherStartTime");
+    let created_cgroups: Vec<String> = v
+        .get("createdCgroupDirs")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
 
-    let child_alive = is_process_identity_alive(pid, pid_start_time)?;
-    let launcher_alive = is_process_identity_alive(launcher_pid, launcher_start_time)?;
+    let from_prior_boot = !recorded_boot_id.is_empty()
+        && read_boot_id()
+            .map(|cur| cur != recorded_boot_id)
+            .unwrap_or(false);
+
+    let (child_alive, launcher_alive) = if from_prior_boot {
+        (false, false)
+    } else {
+        (
+            is_process_identity_alive(pid, pid_start_time)?,
+            is_process_identity_alive(launcher_pid, launcher_start_time)?,
+        )
+    };
 
     match status {
         "stopped" => {
@@ -704,16 +892,16 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<(), String> {
                     id, pid, launcher_pid
                 ));
             }
-            Ok(())
+            Ok(created_cgroups)
         }
         "creating" => {
-            if launcher_alive || launcher_pid <= 0 {
+            if !from_prior_boot && (launcher_alive || launcher_pid <= 0) {
                 return Err(format!(
                     "container '{}' is still creating (launcher_pid={})",
                     id, launcher_pid
                 ));
             }
-            Ok(())
+            Ok(created_cgroups)
         }
         "running" => {
             if child_alive || launcher_alive {
@@ -722,7 +910,7 @@ fn check_deletable_state(state_dir: &Path, id: &str) -> Result<(), String> {
                     id, status, pid, launcher_pid
                 ));
             }
-            Ok(())
+            Ok(created_cgroups)
         }
         other => Err(format!(
             "container '{}' has unknown status '{}'; refusing delete",
@@ -783,6 +971,14 @@ fn cmd_run(
         }
     };
 
+    let boot_id = match read_boot_id() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("nilix-run: cannot read kernel boot_id: {}", e);
+            return 1;
+        }
+    };
+
     let launcher_pid = sys::pid();
     let launcher_start_time = match read_proc_stat_starttime(launcher_pid) {
         Ok(st) if st > 0 => st,
@@ -804,12 +1000,14 @@ fn cmd_run(
         oci_version: spec.oci_version.clone(),
         id: id.to_string(),
         status: "creating".to_string(),
+        boot_id,
         pid: 0,
         pid_start_time: 0,
         launcher_pid,
         launcher_start_time,
         bundle: bundle_abs.display().to_string(),
         hostname: hostname.clone(),
+        created_cgroup_dirs: Vec::new(),
     };
     let state_dir = {
         let _state_lock = match StateLock::acquire(state_root) {
@@ -848,7 +1046,7 @@ fn cmd_run(
             "nilix-run: configured root.path '{}' does not exist",
             configured_root.display()
         );
-        cleanup_container_dir(state_root, &state_dir, None);
+        cleanup_container_dir(state_root, &state_dir, None, &[]);
         return 1;
     }
 
@@ -860,7 +1058,7 @@ fn cmd_run(
         for d in [&upper, &work, &merged] {
             if let Err(e) = fs::create_dir_all(d) {
                 eprintln!("nilix-run: mkdir {}: {}", d.display(), e);
-                cleanup_container_dir(state_root, &state_dir, None);
+                cleanup_container_dir(state_root, &state_dir, None, &[]);
                 return 1;
             }
         }
@@ -872,7 +1070,7 @@ fn cmd_run(
         );
         if let Err(e) = sys::mount_fs("overlay", &merged, "overlay", 0, Some(&opts)) {
             eprintln!("nilix-run: overlayfs mount failed: {}", e);
-            cleanup_container_dir(state_root, &state_dir, None);
+            cleanup_container_dir(state_root, &state_dir, None, &[]);
             return 1;
         }
         overlay_merged = Some(merged.clone());
@@ -889,7 +1087,7 @@ fn cmd_run(
         Ok(fds) => fds,
         Err(e) => {
             eprintln!("nilix-run: pipe failed: {}", e);
-            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
+            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref(), &[]);
             return 1;
         }
     };
@@ -949,16 +1147,9 @@ fn cmd_run(
                 eprintln!("nilix-run: chdir({}) failed: {}", spec.cwd, e);
                 sys::exit_now(125);
             }
-            let Some(prog) = resolve_container_executable(&spec.args[0], &spec.env) else {
-                eprintln!(
-                    "nilix-run: executable '{}' not found in container PATH",
-                    spec.args[0]
-                );
-                sys::exit_now(127);
-            };
-            let err = sys::exec_program(&prog, &spec.args, &spec.env);
-            eprintln!("nilix-run: execve({}) failed: {}", prog.display(), err);
-            sys::exit_now(127);
+            let (code, msg) = exec_container_command(&spec.args, &spec.env);
+            eprintln!("nilix-run: {}", msg);
+            sys::exit_now(code);
         }
         Ok(pid) => {
             sys::close_raw(sync_r);
@@ -968,7 +1159,7 @@ fn cmd_run(
             sys::close_raw(sync_r);
             sys::close_raw(sync_w);
             eprintln!("nilix-run: fork failed: {}", e);
-            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
+            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref(), &[]);
             return 1;
         }
     };
@@ -977,7 +1168,8 @@ fn cmd_run(
     // verify membership before signaling the child to unshare and exec.
     if let Some(ref cg) = spec.cgroups_path {
         match setup_cgroup(cg, child_pid) {
-            Ok(host_cg) => {
+            Ok((host_cg, created_dirs)) => {
+                state.created_cgroup_dirs = created_dirs;
                 println!("[nilix-run] cgroup_host_view={} pid={}", host_cg, child_pid);
             }
             Err(e) => {
@@ -985,7 +1177,7 @@ fn cmd_run(
                 sys::close_raw(sync_w);
                 let _ = sys::send_signal(child_pid, SIGKILL);
                 let _ = sys::waitpid_blocking(child_pid);
-                cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
+                cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref(), &[]);
                 return 1;
             }
         }
@@ -1001,7 +1193,12 @@ fn cmd_run(
             sys::close_raw(sync_w);
             let _ = sys::send_signal(child_pid, SIGKILL);
             let _ = sys::waitpid_blocking(child_pid);
-            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
+            cleanup_container_dir(
+                state_root,
+                &state_dir,
+                overlay_merged.as_deref(),
+                &state.created_cgroup_dirs,
+            );
             return 1;
         }
         Err(e) => {
@@ -1012,7 +1209,12 @@ fn cmd_run(
             sys::close_raw(sync_w);
             let _ = sys::send_signal(child_pid, SIGKILL);
             let _ = sys::waitpid_blocking(child_pid);
-            cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
+            cleanup_container_dir(
+                state_root,
+                &state_dir,
+                overlay_merged.as_deref(),
+                &state.created_cgroup_dirs,
+            );
             return 1;
         }
     };
@@ -1025,7 +1227,12 @@ fn cmd_run(
         sys::close_raw(sync_w);
         let _ = sys::send_signal(child_pid, SIGKILL);
         let _ = sys::waitpid_blocking(child_pid);
-        cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
+        cleanup_container_dir(
+            state_root,
+            &state_dir,
+            overlay_merged.as_deref(),
+            &state.created_cgroup_dirs,
+        );
         return 1;
     }
 
@@ -1037,7 +1244,12 @@ fn cmd_run(
         eprintln!("nilix-run: failed to release container child: {}", e);
         let _ = sys::send_signal(child_pid, SIGKILL);
         let _ = sys::waitpid_blocking(child_pid);
-        cleanup_container_dir(state_root, &state_dir, overlay_merged.as_deref());
+        cleanup_container_dir(
+            state_root,
+            &state_dir,
+            overlay_merged.as_deref(),
+            &state.created_cgroup_dirs,
+        );
         return 1;
     }
 
@@ -1051,7 +1263,7 @@ fn cmd_run(
 
     // Retain ownership of the container ID reservation (`launcher_pid` still set)
     // and hold the state-root lock throughout teardown so a concurrent `delete` or
-    // `run` cannot race with overlay unmount or directory removal.
+    // `run` cannot race with overlay unmount, cgroup cleanup, or directory removal.
     {
         let _state_lock = StateLock::acquire(state_root).ok();
         if let Some(ref m) = overlay_merged {
@@ -1067,6 +1279,7 @@ fn cmd_run(
                 eprintln!("nilix-run: failed to publish stopped state: {}", e);
             }
         } else {
+            remove_created_cgroups(&state.created_cgroup_dirs);
             let _ = fs::remove_dir_all(&state_dir);
         }
     }
@@ -1169,7 +1382,15 @@ fn cmd_kill(state_root: &Path, id: &str, sig_str: Option<&str>) -> i32 {
         );
         return 1;
     };
-    match signal_verified_process(pid, pid_start_time, sig) {
+    let recorded_boot_id = v.get("bootId").and_then(JsonValue::as_str).unwrap_or("");
+    let current_boot_id = match read_boot_id() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("nilix-run: cannot read kernel boot_id: {}", e);
+            return 1;
+        }
+    };
+    match signal_verified_process(pid, recorded_boot_id, &current_boot_id, pid_start_time, sig) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("nilix-run: {}", e);
@@ -1195,10 +1416,13 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
         eprintln!("nilix-run: container '{}' does not exist", id);
         return 1;
     }
-    if let Err(e) = check_deletable_state(&dir, id) {
-        eprintln!("nilix-run: {}", e);
-        return 1;
-    }
+    let created_cgroups = match check_deletable_state(&dir, id) {
+        Ok(cg) => cg,
+        Err(e) => {
+            eprintln!("nilix-run: {}", e);
+            return 1;
+        }
+    };
     // Limit launcher cleanup strictly to the overlay mount the launcher created.
     // Container `/proc` is mounted exclusively inside the child's private mount
     // namespace and must never be unmounted from the launcher's namespace.
@@ -1208,6 +1432,7 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
             let _ = sys::umount_fs(&merged, MNT_DETACH);
         }
     }
+    remove_created_cgroups(&created_cgroups);
     match fs::remove_dir_all(&dir) {
         Ok(()) => 0,
         Err(e) => {
@@ -1529,21 +1754,32 @@ mod tests {
         assert!(check_deletable_state(&dir, "ctr1").is_err());
 
         // Active running state pointing at our own live PID must block delete.
+        let boot_id = read_boot_id().expect("read boot_id");
         let my_start = read_proc_stat_starttime(sys::pid()).expect("read self stat");
         assert!(my_start > 0);
         let active = ContainerState {
             oci_version: "1.0.2".into(),
             id: "ctr1".into(),
             status: "running".into(),
+            boot_id: boot_id.clone(),
             pid: sys::pid(),
             pid_start_time: my_start,
             launcher_pid: sys::pid(),
             launcher_start_time: my_start,
             bundle: "/tmp".into(),
             hostname: "ctr1".into(),
+            created_cgroup_dirs: Vec::new(),
         };
         write_state(&dir, &active).unwrap();
         assert!(check_deletable_state(&dir, "ctr1").is_err());
+
+        // Stale running record from a previous boot allows recovery delete.
+        let prior_boot = ContainerState {
+            boot_id: "00000000-0000-0000-0000-000000000000".into(),
+            ..active.clone()
+        };
+        write_state(&dir, &prior_boot).unwrap();
+        assert!(check_deletable_state(&dir, "ctr1").is_ok());
 
         // Creating state with live launcher must block delete.
         let creating = ContainerState {
@@ -1582,7 +1818,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pidfd_inspection_error_fails_closed() {
+    fn test_pidfd_inspection_error_and_missing_proc_fail_closed() {
         // EMFILE (24) from pidfd_open must return Err (fail closed), NOT Ok(false).
         let emfile = Err(io::Error::from_raw_os_error(24));
         assert!(classify_pidfd_liveness(emfile, 1234, Some(99)).is_err());
@@ -1590,6 +1826,17 @@ mod tests {
         // ESRCH (3) from pidfd_open confirms the process exited -> Ok(false).
         let esrch = Err(io::Error::from_raw_os_error(ERRNO_ESRCH));
         assert!(!classify_pidfd_liveness(esrch, 1234, Some(99)).unwrap());
+
+        // Missing `/proc/<pid>/stat` (ENOENT) while the open pidfd points to a
+        // live process must fail closed (Err), never Ok(false).
+        let my_pid = sys::pid();
+        let live_pfd = sys::pidfd_open(my_pid, 0);
+        assert!(
+            classify_pidfd_liveness_with(live_pfd, my_pid, Some(99), |_| {
+                Err(io::Error::from_raw_os_error(ERRNO_ENOENT))
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1609,51 +1856,93 @@ mod tests {
     }
 
     #[test]
-    fn test_signal_verified_process_rejects_stale_pid_identity() {
+    fn test_signal_verified_process_rejects_stale_identity_and_prior_boot() {
         let my_pid = sys::pid();
+        let boot_id = read_boot_id().expect("read boot_id");
         let my_start = read_proc_stat_starttime(my_pid).expect("read self stat");
         assert!(my_start > 0);
-        // Matching identity accepts signal 0 via pidfd_send_signal.
-        assert!(signal_verified_process(my_pid, my_start, 0).is_ok());
+        // Matching boot_id and starttime accepts signal 0 via pidfd_send_signal.
+        assert!(signal_verified_process(my_pid, &boot_id, &boot_id, my_start, 0).is_ok());
+        // Mismatched boot_id (record from an earlier boot) MUST be rejected.
+        assert!(signal_verified_process(
+            my_pid,
+            "00000000-0000-0000-0000-000000000000",
+            &boot_id,
+            my_start,
+            SIGTERM
+        )
+        .is_err());
         // Mismatched starttime (simulating PID reuse) MUST be rejected before signaling.
-        assert!(signal_verified_process(my_pid, my_start.wrapping_add(1), SIGTERM).is_err());
+        assert!(signal_verified_process(
+            my_pid,
+            &boot_id,
+            &boot_id,
+            my_start.wrapping_add(1),
+            SIGTERM
+        )
+        .is_err());
         // Zero starttime MUST be rejected.
-        assert!(signal_verified_process(my_pid, 0, SIGTERM).is_err());
+        assert!(signal_verified_process(my_pid, &boot_id, &boot_id, 0, SIGTERM).is_err());
     }
 
     #[test]
-    fn test_resolve_container_executable_in_path() {
-        let dir = env::temp_dir().join(format!("nilix-run-path-test-{}", sys::pid()));
-        let _ = fs::remove_dir_all(&dir);
-        let d1 = dir.join("d1");
-        let d2 = dir.join("d2");
-        fs::create_dir_all(&d1).unwrap();
-        fs::create_dir_all(&d2).unwrap();
-
-        // Non-executable file in d1 must be skipped in favor of executable in d2.
-        let non_exec = d1.join("tool");
-        fs::write(&non_exec, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
-
-        let exec_bin = d2.join("tool");
-        fs::write(&exec_bin, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(&exec_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let env_list = vec![format!("PATH={}:{}", d1.display(), d2.display())];
+    fn test_exec_via_path_continues_past_eacces_to_usable_candidate() {
+        let args = vec!["tool".to_string()];
+        let env_list = vec!["PATH=/noexec/bin:/usable/bin".to_string()];
+        let mut tried: Vec<PathBuf> = Vec::new();
+        let (code, _) = exec_via_path_with(&args, &env_list, |cand| {
+            tried.push(cand.to_path_buf());
+            if cand == Path::new("/noexec/bin/tool") {
+                Err(io::Error::from_raw_os_error(ERRNO_EACCES))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(code, 0);
         assert_eq!(
-            resolve_container_executable("tool", &env_list),
-            Some(exec_bin)
-        );
-        assert_eq!(
-            resolve_container_executable("/bin/sh", &env_list),
-            Some(PathBuf::from("/bin/sh"))
-        );
-        assert_eq!(
-            resolve_container_executable("missing-tool", &env_list),
-            None
+            tried,
+            vec![
+                PathBuf::from("/noexec/bin/tool"),
+                PathBuf::from("/usable/bin/tool")
+            ]
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        // If every candidate fails with EACCES, exit code must be 126.
+        let (denied_code, _) = exec_via_path_with(&args, &env_list, |_| {
+            Err(io::Error::from_raw_os_error(ERRNO_EACCES))
+        });
+        assert_eq!(denied_code, 126);
+
+        // If every candidate fails with ENOENT, exit code must be 127.
+        let (missing_code, _) = exec_via_path_with(&args, &env_list, |_| {
+            Err(io::Error::from_raw_os_error(ERRNO_ENOENT))
+        });
+        assert_eq!(missing_code, 127);
+    }
+
+    #[test]
+    fn test_cgroup_dir_tracking_preserves_preexisting_parents() {
+        let base = env::temp_dir().join(format!("nilix-run-cg-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&base);
+        let existing_parent = base.join("preexisting");
+        fs::create_dir_all(&existing_parent).unwrap();
+
+        let (leaf, created) = create_cgroup_dirs_under(&base, "preexisting/sub/ctr").unwrap();
+        assert_eq!(leaf, base.join("preexisting/sub/ctr"));
+        assert_eq!(
+            created,
+            vec![
+                base.join("preexisting/sub/ctr").display().to_string(),
+                base.join("preexisting/sub").display().to_string(),
+            ]
+        );
+        // Remove tracked dirs in deepest-first order and confirm preexisting parent stays.
+        for d in &created {
+            let _ = fs::remove_dir(d);
+        }
+        assert!(!base.join("preexisting/sub").exists());
+        assert!(existing_parent.is_dir());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

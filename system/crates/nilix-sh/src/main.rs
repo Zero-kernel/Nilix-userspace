@@ -74,7 +74,12 @@ struct ListEntry {
 }
 
 struct Job {
-    id: u32,
+    /// Waitable PID identity owned by this job. Cleared to `None` if a newer
+    /// background job reuses the same PID while upstream stages of this job
+    /// are still alive, so remaining children stay reaped without colliding
+    /// with the newer job's `wait` lookup or completion status.
+    id: Option<u32>,
+    last_pid: u32,
     desc: String,
     children: Vec<Child>,
     last_status: Option<i32>,
@@ -250,10 +255,30 @@ impl Shell {
         self.last_status
     }
 
+    fn register_background_job(&mut self, pid: u32, desc: String, children: Vec<Child>) {
+        // Discard any stale unwaited status from an earlier job whose PID was reused.
+        self.completed_jobs.retain(|(p, _)| *p != pid);
+        // Transfer sole PID ownership from any older pipeline whose last stage
+        // exited (releasing `pid`) while upstream stages are still running.
+        for existing in &mut self.jobs {
+            if existing.id == Some(pid) {
+                existing.id = None;
+            }
+        }
+        self.last_bg_pid = Some(pid);
+        self.jobs.push(Job {
+            id: Some(pid),
+            last_pid: pid,
+            desc,
+            children,
+            last_status: None,
+        });
+    }
+
     fn reap_finished_jobs(&mut self) {
         let mut completed = Vec::new();
         self.jobs.retain_mut(|job| {
-            let last_pid = job.id;
+            let last_pid = job.last_pid;
             job.children.retain_mut(|child| match child.try_wait() {
                 Ok(None) => true,
                 Ok(Some(status)) => {
@@ -265,7 +290,9 @@ impl Shell {
                 Err(_) => false,
             });
             if job.children.is_empty() {
-                completed.push((job.id, job.last_status.unwrap_or(0)));
+                if let Some(id) = job.id {
+                    completed.push((id, job.last_status.unwrap_or(0)));
+                }
                 false
             } else {
                 true
@@ -384,21 +411,13 @@ impl Shell {
         if pipeline.background {
             if let Some(last) = children.last() {
                 let pid = last.id();
-                // Discard any stale unwaited status from an earlier job whose PID was reused.
-                self.completed_jobs.retain(|(p, _)| *p != pid);
-                self.last_bg_pid = Some(pid);
                 let desc = pipeline
                     .cmds
                     .iter()
                     .map(|c| c.argv.join(" "))
                     .collect::<Vec<_>>()
                     .join(" | ");
-                self.jobs.push(Job {
-                    id: pid,
-                    desc,
-                    children,
-                    last_status: None,
-                });
+                self.register_background_job(pid, desc, children);
             }
             return 0;
         }
@@ -493,10 +512,18 @@ impl Shell {
     }
 
     fn exec_builtin(&mut self, name: &str, args: &[String], redirs: &[Redir]) -> i32 {
-        // Capture output redirection if present on a builtin (e.g., `echo hi > /tmp/x`).
+        // Capture input/output redirections if present on a builtin (e.g. `echo hi > f`, `read X < f`).
+        let mut in_file: Option<File> = None;
         let mut out_file: Option<File> = None;
         for r in redirs {
             match r {
+                Redir::Stdin(p) => match File::open(p) {
+                    Ok(f) => in_file = Some(f),
+                    Err(e) => {
+                        eprintln!("nilix-sh: {}: {}", p, e);
+                        return 1;
+                    }
+                },
                 Redir::StdoutTrunc(p) => match File::create(p) {
                     Ok(f) => out_file = Some(f),
                     Err(e) => {
@@ -628,10 +655,41 @@ impl Shell {
                     1
                 }
             }
+            "read" => {
+                let var_name = args.first().map(|s| s.as_str()).unwrap_or("REPLY");
+                let mut line = String::new();
+                let read_res = if let Some(f) = in_file {
+                    let mut reader = io::BufReader::new(f);
+                    reader.read_line(&mut line)
+                } else {
+                    io::stdin().read_line(&mut line)
+                };
+                match read_res {
+                    Ok(0) => {
+                        self.vars.insert(var_name.to_string(), String::new());
+                        1
+                    }
+                    Ok(_) => {
+                        while line.ends_with('\n') || line.ends_with('\r') {
+                            line.pop();
+                        }
+                        self.vars.insert(var_name.to_string(), line);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("read: {}", e);
+                        1
+                    }
+                }
+            }
             "jobs" => {
                 self.reap_finished_jobs();
-                for (i, job) in self.jobs.iter().enumerate() {
-                    write_out(&format!("[{}] {} Running {}\n", i + 1, job.id, job.desc));
+                let mut idx = 1usize;
+                for job in &self.jobs {
+                    if let Some(pid) = job.id {
+                        write_out(&format!("[{}] {} Running {}\n", idx, pid, job.desc));
+                        idx += 1;
+                    }
                 }
                 0
             }
@@ -642,7 +700,7 @@ impl Shell {
                         eprintln!("nilix-sh: wait: invalid pid '{}'", raw_arg);
                         return 2;
                     };
-                    if let Some(pos) = self.jobs.iter().position(|j| j.id == pid_arg) {
+                    if let Some(pos) = self.jobs.iter().position(|j| j.id == Some(pid_arg)) {
                         let job = self.jobs.remove(pos);
                         wait_job(job)
                     } else if let Some(pos) =
@@ -665,7 +723,11 @@ impl Shell {
                         code = status;
                     }
                     for job in self.jobs.drain(..) {
-                        code = wait_job(job);
+                        let owned = job.id.is_some();
+                        let rc = wait_job(job);
+                        if owned {
+                            code = rc;
+                        }
                     }
                     code
                 }
@@ -692,7 +754,7 @@ impl Shell {
 fn wait_job(job: Job) -> i32 {
     let mut last_code = job.last_status.unwrap_or(0);
     for mut child in job.children {
-        let is_last = child.id() == job.id;
+        let is_last = child.id() == job.last_pid;
         let rc = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
         if is_last {
             last_code = rc;
@@ -713,6 +775,7 @@ fn is_builtin(name: &str) -> bool {
             | "which"
             | "test"
             | "["
+            | "read"
             | "jobs"
             | "wait"
             | "true"
@@ -1304,5 +1367,57 @@ mod tests {
             sh.run_line(&format!("wait {}", newest)),
             (newest % 100) as i32
         );
+    }
+
+    #[test]
+    fn test_pid_reuse_supersedes_older_pipeline_with_live_upstream_stage() {
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+        // Simulate an older pipeline whose last stage already exited with 9
+        // (releasing PID 77777) while an upstream stage is still running.
+        let upstream = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.4"])
+            .spawn()
+            .unwrap();
+        sh.jobs.push(Job {
+            id: Some(77777),
+            last_pid: 77777,
+            desc: "old-pipeline".into(),
+            children: vec![upstream],
+            last_status: Some(9),
+        });
+
+        // Register a newer job reusing PID 77777 that exits with 33.
+        let new_child = Command::new("/bin/sh")
+            .args(["-c", "exit 33"])
+            .spawn()
+            .unwrap();
+        let real_new_pid = new_child.id();
+        sh.register_background_job(77777, "new-job".into(), vec![new_child]);
+        // Adjust last_pid for the simulated PID match in the test helper.
+        sh.jobs.last_mut().unwrap().last_pid = real_new_pid;
+
+        // Older job must still be tracked for reaping, but no longer own PID 77777.
+        assert_eq!(sh.jobs.len(), 2);
+        assert_eq!(sh.jobs[0].id, None);
+        assert_eq!(sh.jobs[1].id, Some(77777));
+
+        // `wait 77777` must wait for and return the NEW job's status (33), not 9.
+        assert_eq!(sh.run_line("wait 77777"), 33);
+        // Clean up the remaining older upstream stage.
+        assert_eq!(sh.run_line("wait"), 0);
+        // Superseded older job must NOT have published status 9 under PID 77777.
+        assert_eq!(sh.run_line("wait 77777"), 127);
+    }
+
+    #[test]
+    fn test_read_builtin_with_stdin_redirection() {
+        let dir = env::temp_dir().join(format!("nilix-sh-read-test-{}", sys::pid()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("in.txt");
+        fs::write(&f, "MUSL-DYN-HELLO-OK tag=hybrid-rootfs\n").unwrap();
+        let mut sh = Shell::new(vec!["nilix-sh".into()]);
+        assert_eq!(sh.run_line(&format!("read GOT < {}", f.display())), 0);
+        assert_eq!(sh.lookup_var("GOT"), "MUSL-DYN-HELLO-OK tag=hybrid-rootfs");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
