@@ -200,7 +200,7 @@ impl Shell {
             }
         };
 
-        for entry in list {
+        for (idx, entry) in list.iter().enumerate() {
             let should_run = match entry.op {
                 ListOp::Always => true,
                 ListOp::And => self.last_status == 0,
@@ -213,7 +213,12 @@ impl Shell {
             if self.should_exit.is_some() {
                 break;
             }
-            if self.errexit && self.last_status != 0 && entry.op == ListOp::Always {
+            // POSIX `set -e` ignores failures of commands guarded by a following `&&` or `||`,
+            // while still exiting if the final command in an AND/OR list fails.
+            let guarded_by_and_or = list
+                .get(idx + 1)
+                .is_some_and(|next| matches!(next.op, ListOp::And | ListOp::Or));
+            if self.errexit && self.last_status != 0 && !guarded_by_and_or {
                 self.should_exit = Some(self.last_status);
                 break;
             }
@@ -1038,5 +1043,26 @@ mod tests {
         let content = fs::read_to_string(&out).unwrap();
         assert_eq!(content, "hello hybrid\nok\nrecovered\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_errexit_and_or_semantics() {
+        // `false || echo recovered` must NOT trigger set -e.
+        let mut sh1 = Shell::new(vec!["nilix-sh".into()]);
+        let rc1 = run_script(&mut sh1, "set -e\nfalse || true\ntrue\n");
+        assert_eq!(rc1, 0);
+        assert!(sh1.should_exit.is_none());
+
+        // `true && false` fails as the final command in an AND/OR list and MUST trigger set -e.
+        let mut sh2 = Shell::new(vec!["nilix-sh".into()]);
+        let rc2 = run_script(&mut sh2, "set -e\ntrue && false\ntrue\n");
+        assert_eq!(rc2, 1);
+        assert_eq!(sh2.should_exit, Some(1));
+
+        // `false && true` is guarded by `&&`, so the subsequent line still runs.
+        let mut sh3 = Shell::new(vec!["nilix-sh".into()]);
+        let rc3 = run_script(&mut sh3, "set -e\nfalse && true\ntrue\n");
+        assert_eq!(rc3, 0);
+        assert!(sh3.should_exit.is_none());
     }
 }

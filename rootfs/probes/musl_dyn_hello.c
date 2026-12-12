@@ -41,9 +41,29 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    char cg_val[128] = "unknown";
+    FILE *cgf = fopen("/proc/self/cgroup", "r");
+    if (cgf != NULL) {
+        char line[256];
+        if (fgets(line, sizeof(line), cgf) != NULL) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                line[--len] = '\0';
+            }
+            const char *p = line;
+            if (strncmp(p, "0::", 3) == 0) {
+                p += 3;
+            }
+            if (*p != '\0') {
+                snprintf(cg_val, sizeof(cg_val), "%s", p);
+            }
+        }
+        fclose(cgf);
+    }
+
     const char *tag = (argc >= 2) ? argv[1] : "host";
-    printf("MUSL-DYN-HELLO-OK tag=%s host=%s sys=%s pid=%d\n",
-           tag, u.nodename, u.sysname, (int)getpid());
+    printf("MUSL-DYN-HELLO-OK tag=%s host=%s sys=%s cgroup=%s pid=%d\n",
+           tag, u.nodename, u.sysname, cg_val, (int)getpid());
     fflush(stdout);
     return 0;
 }

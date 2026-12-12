@@ -201,6 +201,7 @@ def build_ext3_rootfs(
             "/opt/oci-demo/lower/lib",
             "/opt/oci-demo/lower/lib64",
             "/opt/oci-demo/lower/etc",
+            "/opt/oci-demo/lower/proc",
             "/opt/oci-demo/lower/tmp",
         ):
             ensure_dir(d)

@@ -9,13 +9,14 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use nilix_ipc::json::{parse_json, JsonValue};
 use nilix_ipc::sys::{
     self, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWUTS, MNT_DETACH,
-    SIGKILL, SIGTERM,
+    MS_NODEV, MS_NOEXEC, MS_NOSUID, SIGKILL, SIGTERM,
 };
 
 pub const DEFAULT_STATE_ROOT: &str = "/run/nilix/containers";
@@ -62,6 +63,39 @@ impl OciSpec {
                     "unsupported process.user (uid={}, gid={}, additionalGids={}): nilix-run does not yet drop privileges",
                     uid, gid, extra_gids
                 ));
+            }
+        }
+        if let Some(caps) = proc_obj.get("capabilities") {
+            if !matches!(caps, JsonValue::Null) {
+                return Err(
+                    "unsupported process.capabilities: nilix-run cannot yet enforce capability sets"
+                        .to_string(),
+                );
+            }
+        }
+        if proc_obj
+            .get("noNewPrivileges")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(
+                "unsupported process.noNewPrivileges=true: nilix-run does not yet set PR_SET_NO_NEW_PRIVS"
+                    .to_string(),
+            );
+        }
+        if let Some(rlimits) = proc_obj.get("rlimits").and_then(JsonValue::as_array) {
+            if !rlimits.is_empty() {
+                return Err(
+                    "unsupported process.rlimits: nilix-run cannot yet enforce rlimits".to_string(),
+                );
+            }
+        }
+        if let Some(mounts) = root.get("mounts").and_then(JsonValue::as_array) {
+            if !mounts.is_empty() {
+                return Err(
+                    "unsupported mounts array: nilix-run does not yet apply custom OCI mounts"
+                        .to_string(),
+                );
             }
         }
         let args_arr = proc_obj
@@ -120,11 +154,35 @@ impl OciSpec {
         let mut namespaces = Vec::new();
         let mut cgroups_path = None;
         if let Some(linux) = root.get("linux") {
+            if let Some(seccomp) = linux.get("seccomp") {
+                if !matches!(seccomp, JsonValue::Null) {
+                    return Err(
+                        "unsupported linux.seccomp: nilix-run cannot yet load seccomp-BPF profiles"
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(resources) = linux.get("resources").and_then(JsonValue::as_object) {
+                if !resources.is_empty() {
+                    return Err(
+                        "unsupported linux.resources: nilix-run cannot yet enforce cgroup resource limits"
+                            .to_string(),
+                    );
+                }
+            }
             if let Some(ns_arr) = linux.get("namespaces").and_then(JsonValue::as_array) {
                 for ns in ns_arr {
                     let Some(ty) = ns.get("type").and_then(JsonValue::as_str) else {
                         return Err("linux.namespaces entry missing string 'type'".to_string());
                     };
+                    if let Some(path) = ns.get("path").and_then(JsonValue::as_str) {
+                        if !path.is_empty() {
+                            return Err(format!(
+                                "unsupported linux.namespaces[type={}].path='{}': joining existing namespaces via setns is not yet implemented",
+                                ty, path
+                            ));
+                        }
+                    }
                     match ty {
                         "uts" | "ipc" | "cgroup" | "mount" | "network" => {
                             namespaces.push(ty.to_string());
@@ -219,12 +277,63 @@ fn write_state(state_dir: &Path, state: &ContainerState) -> Result<(), String> {
         .map_err(|e| format!("write {}: {}", path.display(), e))
 }
 
-fn setup_cgroup(cgroups_path: &str, pid: i32) {
+fn setup_cgroup(cgroups_path: &str, pid: i32) -> Result<(), String> {
     let rel = cgroups_path.trim_start_matches('/');
-    let cg_dir = Path::new("/sys/fs/cgroup").join(rel);
-    if fs::create_dir_all(&cg_dir).is_ok() {
-        let _ = fs::write(cg_dir.join("cgroup.procs"), format!("{}\n", pid));
+    if rel.is_empty()
+        || rel
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(format!("invalid cgroupsPath '{}'", cgroups_path));
     }
+    let cg_dir = Path::new("/sys/fs/cgroup").join(rel);
+    fs::create_dir_all(&cg_dir)
+        .map_err(|e| format!("create cgroup dir {}: {}", cg_dir.display(), e))?;
+    let procs_path = cg_dir.join("cgroup.procs");
+    // Open write-only without O_TRUNC: Nilix cgroupfs rejects truncate(0) on control files.
+    let mut f = OpenOptions::new()
+        .write(true)
+        .open(&procs_path)
+        .map_err(|e| format!("open {}: {}", procs_path.display(), e))?;
+    writeln!(f, "{}", pid)
+        .map_err(|e| format!("write pid {} to {}: {}", pid, procs_path.display(), e))?;
+    f.flush()
+        .map_err(|e| format!("flush {}: {}", procs_path.display(), e))?;
+    Ok(())
+}
+
+fn reserve_state_dir(state_root: &Path, id: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(state_root).map_err(|e| format!("mkdir {}: {}", state_root.display(), e))?;
+    let state_dir = state_root.join(id);
+    fs::create_dir(&state_dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("container '{}' already exists", id)
+        } else {
+            format!("mkdir {}: {}", state_dir.display(), e)
+        }
+    })?;
+    Ok(state_dir)
+}
+
+fn check_deletable_state(state_dir: &Path, id: &str) -> Result<(), String> {
+    let st_path = state_dir.join("state.json");
+    let Ok(raw) = fs::read_to_string(&st_path) else {
+        return Ok(());
+    };
+    let Ok(v) = parse_json(&raw) else {
+        return Ok(());
+    };
+    let status = v.get("status").and_then(JsonValue::as_str).unwrap_or("");
+    let pid = v.get("pid").and_then(JsonValue::as_i64).unwrap_or(0) as i32;
+    if matches!(status, "creating" | "running")
+        && (status == "creating" || (pid > 0 && sys::send_signal(pid, 0).is_ok()))
+    {
+        return Err(format!(
+            "container '{}' is still active (status={}, pid={})",
+            id, status, pid
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 {
@@ -250,11 +359,13 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         }
     };
 
-    let state_dir = state_root.join(id);
-    if let Err(e) = fs::create_dir_all(&state_dir) {
-        eprintln!("nilix-run: mkdir {}: {}", state_dir.display(), e);
-        return 1;
-    }
+    let state_dir = match reserve_state_dir(state_root, id) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("nilix-run: {}", e);
+            return 1;
+        }
+    };
 
     // Determine effective rootfs: if `<bundle>/lower` exists, mount overlayfs
     // onto `<state_dir>/merged` with dedicated upper/work directories so writes
@@ -268,6 +379,7 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         for d in [&upper, &work, &merged] {
             if let Err(e) = fs::create_dir_all(d) {
                 eprintln!("nilix-run: mkdir {}: {}", d.display(), e);
+                let _ = fs::remove_dir_all(&state_dir);
                 return 1;
             }
         }
@@ -279,6 +391,7 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         );
         if let Err(e) = sys::mount_fs("overlay", &merged, "overlay", 0, Some(&opts)) {
             eprintln!("nilix-run: overlayfs mount failed: {}", e);
+            let _ = fs::remove_dir_all(&state_dir);
             return 1;
         }
         overlay_merged = Some(merged.clone());
@@ -297,8 +410,24 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         if let Some(ref m) = overlay_merged {
             let _ = sys::umount_fs(m, MNT_DETACH);
         }
+        let _ = fs::remove_dir_all(&state_dir);
         return 1;
     }
+
+    // Mount /proc inside the container rootfs when a /proc mountpoint exists.
+    let container_proc = effective_rootfs.join("proc");
+    let proc_mounted = if container_proc.is_dir() {
+        sys::mount_fs(
+            "proc",
+            &container_proc,
+            "proc",
+            MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            None,
+        )
+        .is_ok()
+    } else {
+        false
+    };
 
     let hostname = spec.hostname.clone().unwrap_or_else(|| id.to_string());
 
@@ -324,10 +453,16 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
                 }
             }
             if (ns_flags & CLONE_NEWUTS) != 0 {
-                let _ = sys::set_hostname(&hostname);
+                if let Err(e) = sys::set_hostname(&hostname) {
+                    eprintln!("nilix-run: sethostname({}) failed: {}", hostname, e);
+                    sys::exit_now(125);
+                }
             }
             if let Some(ref cg) = spec.cgroups_path {
-                setup_cgroup(cg, sys::pid());
+                if let Err(e) = setup_cgroup(cg, sys::pid()) {
+                    eprintln!("nilix-run: cgroup placement failed: {}", e);
+                    sys::exit_now(125);
+                }
             }
             if let Err(e) = sys::chroot_dir(&effective_rootfs) {
                 eprintln!(
@@ -349,9 +484,13 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
         Ok(pid) => pid,
         Err(e) => {
             eprintln!("nilix-run: fork failed: {}", e);
+            if proc_mounted {
+                let _ = sys::umount_fs(&container_proc, MNT_DETACH);
+            }
             if let Some(ref m) = overlay_merged {
                 let _ = sys::umount_fs(m, MNT_DETACH);
             }
+            let _ = fs::remove_dir_all(&state_dir);
             return 1;
         }
     };
@@ -372,6 +511,9 @@ fn cmd_run(state_root: &Path, bundle: &Path, id: &str, keep_state: bool) -> i32 
     state.pid = 0;
     let _ = write_state(&state_dir, &state);
 
+    if proc_mounted {
+        let _ = sys::umount_fs(&container_proc, MNT_DETACH);
+    }
     if let Some(ref m) = overlay_merged {
         let _ = sys::umount_fs(m, MNT_DETACH);
     }
@@ -468,7 +610,19 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
         return 2;
     }
     let dir = state_root.join(id);
+    if !dir.exists() {
+        eprintln!("nilix-run: container '{}' does not exist", id);
+        return 1;
+    }
+    if let Err(e) = check_deletable_state(&dir, id) {
+        eprintln!("nilix-run: {}", e);
+        return 1;
+    }
     let merged = dir.join("merged");
+    let merged_proc = merged.join("proc");
+    if merged_proc.exists() {
+        let _ = sys::umount_fs(&merged_proc, MNT_DETACH);
+    }
     if merged.exists() {
         let _ = sys::umount_fs(&merged, MNT_DETACH);
     }
@@ -704,6 +858,69 @@ mod tests {
             "root": { "path": "rootfs", "readonly": false }
         }"#;
         assert!(OciSpec::parse(root_user_ok).is_ok());
+
+        for (label, json) in [
+            (
+                "capabilities",
+                r#"{"process":{"args":["/bin/sh"],"capabilities":{"bounding":["CAP_NET_RAW"]}},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "noNewPrivileges",
+                r#"{"process":{"args":["/bin/sh"],"noNewPrivileges":true},"root":{"path":"rootfs"}}"#,
+            ),
+            (
+                "seccomp",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"seccomp":{"defaultAction":"SCMP_ACT_ERRNO"}}}"#,
+            ),
+            (
+                "namespace path",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"linux":{"namespaces":[{"type":"uts","path":"/proc/1/ns/uts"}]}}"#,
+            ),
+            (
+                "mounts",
+                r#"{"process":{"args":["/bin/sh"]},"root":{"path":"rootfs"},"mounts":[{"destination":"/data","type":"tmpfs"}]}"#,
+            ),
+        ] {
+            assert!(
+                OciSpec::parse(json).is_err(),
+                "expected rejection for unsupported {}",
+                label
+            );
+        }
+    }
+
+    #[test]
+    fn test_exclusive_id_reservation_and_active_delete_guard() {
+        let base = env::temp_dir().join(format!("nilix-run-id-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = reserve_state_dir(&base, "ctr1").expect("first reservation succeeds");
+        assert!(
+            reserve_state_dir(&base, "ctr1").is_err(),
+            "duplicate container ID must fail"
+        );
+
+        // Active running state pointing at our own live PID must block delete.
+        let active = ContainerState {
+            oci_version: "1.0.2".into(),
+            id: "ctr1".into(),
+            status: "running".into(),
+            pid: sys::pid(),
+            bundle: "/tmp".into(),
+            hostname: "ctr1".into(),
+        };
+        write_state(&dir, &active).unwrap();
+        assert!(check_deletable_state(&dir, "ctr1").is_err());
+
+        // Stopped state allows delete.
+        let stopped = ContainerState {
+            status: "stopped".into(),
+            pid: 0,
+            ..active
+        };
+        write_state(&dir, &stopped).unwrap();
+        assert!(check_deletable_state(&dir, "ctr1").is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
