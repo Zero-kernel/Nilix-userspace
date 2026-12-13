@@ -981,6 +981,25 @@ fn main() {
     }
     configure_hostname_and_env();
 
+    // Support `nilix.mode=recovery` on `/proc/cmdline`: start an interactive
+    // recovery shell AFTER static `nilix-init` has established `/lib` and `/usr`
+    // symlinks so dynamic PIE `/usr/bin/nilix-sh` can load `/lib/ld-musl-x86_64.so.1`.
+    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
+        if cmdline
+            .split_whitespace()
+            .any(|tok| tok == "nilix.mode=recovery" || tok == "single")
+        {
+            println!("[nilix-init] entering recovery shell (/usr/bin/nilix-sh)");
+            let status = std::process::Command::new("/usr/bin/nilix-sh").status();
+            let code = status.ok().and_then(|s| s.code()).unwrap_or(0);
+            if cfg.do_reboot_syscall && sys::pid() == 1 {
+                sys::sync_all();
+                let _ = sys::sys_reboot(LINUX_REBOOT_CMD_POWER_OFF);
+            }
+            std::process::exit(code);
+        }
+    }
+
     let _ = sys::install_signal_handler(SIGTERM, handle_shutdown_sig);
     let _ = sys::install_signal_handler(SIGINT, handle_shutdown_sig);
     let _ = sys::install_signal_handler(SIGCHLD, handle_sigchld);
