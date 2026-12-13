@@ -187,6 +187,15 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
             .write(true)
             .open(disk_path)
             .map_err(|e| format!("failed to open {} for writing: {}", disk_path, e))?;
+        // Preflight whole-disk eligibility and ensure no active mounts/open partitions
+        // exist before writing any sector on disk (rejects partitions with EINVAL,
+        // mounted/open disks with EBUSY, and unsupported devices with EOPNOTSUPP).
+        sys::blk_reread_partitions(disk_file.as_raw_fd()).map_err(|e| {
+            format!(
+                "preflight BLKRRPART rejected {} (must be an unmounted whole disk with no open partitions): {}",
+                disk_path, e
+            )
+        })?;
         let layout = gpt::write_gpt_layout(&mut disk_file, disk_bytes, opts.esp_mb)
             .map_err(|e| format!("GPT write failed on {}: {}", disk_path, e))?;
         let _ = sys::blk_flush_buf(disk_file.as_raw_fd());
