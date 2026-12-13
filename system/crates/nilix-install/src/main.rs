@@ -17,7 +17,7 @@ mod mkfs_fat32;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -153,14 +153,82 @@ fn copy_tree_recursive(src_root: &Path, dst_root: &Path, skip_rel: &[&str]) -> i
     Ok(copied)
 }
 
+fn verify_canonical_block_device(path: &str) -> Result<(String, u64), String> {
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("failed to canonicalize target disk {}: {}", path, e))?;
+    let canon_str = canon
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 canonical disk path for {}", path))?
+        .to_string();
+    let Some(leaf) = canon_str.strip_prefix("/dev/") else {
+        return Err(format!(
+            "target disk {} resolves to {} outside /dev",
+            path, canon_str
+        ));
+    };
+    if leaf.is_empty() || leaf.contains('/') {
+        return Err(format!(
+            "target disk {} resolves to unsupported device path {}",
+            path, canon_str
+        ));
+    }
+    let meta = fs::symlink_metadata(&canon)
+        .map_err(|e| format!("failed to stat {}: {}", canon_str, e))?;
+    if !meta.file_type().is_block_device() {
+        return Err(format!("{} is not a block device", canon_str));
+    }
+    Ok((canon_str, meta.rdev()))
+}
+
+fn open_verified_partition(
+    part_path: &str,
+    expected_bytes: u64,
+    expected_sector_size: u32,
+) -> Result<File, String> {
+    let meta = fs::symlink_metadata(part_path)
+        .map_err(|e| format!("failed to stat partition {}: {}", part_path, e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_block_device() {
+        return Err(format!(
+            "partition {} must be a real block device node (not a symlink)",
+            part_path
+        ));
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(part_path)
+        .map_err(|e| format!("failed to open {}: {}", part_path, e))?;
+    let fd_meta = f
+        .metadata()
+        .map_err(|e| format!("failed to fstat {}: {}", part_path, e))?;
+    if !fd_meta.file_type().is_block_device() || fd_meta.rdev() != meta.rdev() {
+        return Err(format!(
+            "partition {} changed identity after open",
+            part_path
+        ));
+    }
+    let size = sys::blk_get_size64(f.as_raw_fd())
+        .map_err(|e| format!("BLKGETSIZE64 failed on {}: {}", part_path, e))?;
+    let ssz = sys::blk_get_sector_size(f.as_raw_fd())
+        .map_err(|e| format!("BLKSSZGET failed on {}: {}", part_path, e))?;
+    if ssz != expected_sector_size || size != expected_bytes {
+        return Err(format!(
+            "partition {} geometry mismatch (got {} bytes/{}B sectors, expected {} bytes/{}B sectors)",
+            part_path, size, ssz, expected_bytes, expected_sector_size
+        ));
+    }
+    Ok(f)
+}
+
 fn run_install(opts: &InstallOptions) -> Result<(), String> {
     validate_hostname(&opts.hostname)?;
-    let disk_path = opts
+    let raw_disk_path = opts
         .disk
         .as_deref()
         .ok_or_else(|| "missing target disk (--disk /dev/vda)".to_string())?;
+    let (disk_path, disk_rdev) = verify_canonical_block_device(raw_disk_path)?;
 
-    let (disk_bytes, sector_size) = probe_disk_info(disk_path)
+    let (disk_bytes, sector_size) = probe_disk_info(&disk_path)
         .map_err(|e| format!("failed to probe target disk {}: {}", disk_path, e))?;
     if sector_size != 512 {
         return Err(format!(
@@ -168,6 +236,15 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
             sector_size, disk_path
         ));
     }
+
+    // Preflight GPT, FAT32, and Ext3 geometry BEFORE writing any sector on disk.
+    let (planned_esp_bytes, planned_root_bytes) =
+        gpt::plan_gpt_sizes(disk_bytes, opts.esp_mb)
+            .map_err(|e| format!("invalid partition layout for {}: {}", disk_path, e))?;
+    mkfs_fat32::validate_fat32_geometry(planned_esp_bytes)
+        .map_err(|e| format!("invalid ESP FAT32 geometry: {}", e))?;
+    mkfs_ext2::validate_ext3_geometry(planned_root_bytes)
+        .map_err(|e| format!("invalid Root Ext3 geometry: {}", e))?;
 
     println!(
         "[nilix-install] Target disk: {} ({} MiB, {}-byte sectors)",
@@ -185,8 +262,22 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         let mut disk_file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(disk_path)
+            .open(&disk_path)
             .map_err(|e| format!("failed to open {} for writing: {}", disk_path, e))?;
+        let opened_meta = disk_file
+            .metadata()
+            .map_err(|e| format!("failed to fstat {}: {}", disk_path, e))?;
+        if !opened_meta.file_type().is_block_device() || opened_meta.rdev() != disk_rdev {
+            return Err(format!("{} changed identity after open", disk_path));
+        }
+        // Preflight durability barrier BEFORE writing GPT so disks without flush
+        // support fail closed prior to modifying LBA 0.
+        disk_file.sync_all().map_err(|e| {
+            format!(
+                "preflight sync_all rejected {} (device does not support flush barriers): {}",
+                disk_path, e
+            )
+        })?;
         // Preflight whole-disk eligibility and ensure no active mounts/open partitions
         // exist before writing any sector on disk (rejects partitions with EINVAL,
         // mounted/open disks with EBUSY, and unsupported devices with EOPNOTSUPP).
@@ -204,8 +295,8 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         layout
     };
 
-    let esp_dev = format_partition_path(disk_path, 1);
-    let root_dev = format_partition_path(disk_path, 2);
+    let esp_dev = format_partition_path(&disk_path, 1);
+    let root_dev = format_partition_path(&disk_path, 2);
     let esp_uuid = gpt::format_guid(&layout.esp_guid);
     let root_uuid = gpt::format_guid(&layout.root_guid);
     println!(
@@ -217,19 +308,14 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         root_dev, layout.root_start_lba, layout.root_sectors, root_uuid
     );
 
-    // 2. Format ESP as FAT32 and Root as Ext2.
+    // 2. Format ESP as FAT32 and Root as Ext3.
     println!(
         "[nilix-install] [2/6] Formatting {} as FAT32 (NILIX_ESP)...",
         esp_dev
     );
     {
-        let (esp_bytes, _) = probe_disk_info(&esp_dev)
-            .map_err(|e| format!("failed to probe ESP {}: {}", esp_dev, e))?;
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&esp_dev)
-            .map_err(|e| format!("failed to open {}: {}", esp_dev, e))?;
+        let esp_bytes = layout.esp_sectors * 512;
+        let mut f = open_verified_partition(&esp_dev, esp_bytes, 512)?;
         mkfs_fat32::format_fat32(&mut f, esp_bytes, "NILIX_ESP")
             .map_err(|e| format!("FAT32 format failed on {}: {}", esp_dev, e))?;
         let _ = sys::blk_flush_buf(f.as_raw_fd());
@@ -240,15 +326,10 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         root_dev
     );
     {
-        let (root_bytes, _) = probe_disk_info(&root_dev)
-            .map_err(|e| format!("failed to probe root {}: {}", root_dev, e))?;
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&root_dev)
-            .map_err(|e| format!("failed to open {}: {}", root_dev, e))?;
+        let root_bytes = layout.root_sectors * 512;
+        let mut f = open_verified_partition(&root_dev, root_bytes, 512)?;
         mkfs_ext2::format_ext2(&mut f, root_bytes, "NILIX_ROOT")
-            .map_err(|e| format!("Ext2 format failed on {}: {}", root_dev, e))?;
+            .map_err(|e| format!("Ext3 format failed on {}: {}", root_dev, e))?;
         let _ = sys::blk_flush_buf(f.as_raw_fd());
     }
 
@@ -431,7 +512,7 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
                  \n\
                  entry Nilix OS (Recovery Shell)\n\
                      kernel \\kernel.elf\n\
-                     cmdline console=ttyS0 selftest=0 root=PARTUUID={} init=/mnt/usr/bin/nilix-sh\n",
+                     cmdline console=ttyS0 selftest=0 root=PARTUUID={} init=/mnt/sbin/nilix-init nilix.mode=recovery\n",
                 opts.boot_timeout, opts.hostname, root_uuid, root_uuid
             );
             let mut cfg_dst = File::create(efi_mount.join("loader/nilix.cfg"))

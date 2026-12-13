@@ -106,6 +106,41 @@ fn build_gpt_header(
     hdr
 }
 
+/// Compute planned `(esp_bytes, root_bytes)` without writing to disk so the
+/// installer can validate both filesystems before touching LBA 0.
+pub fn plan_gpt_sizes(total_bytes: u64, esp_mb: u64) -> io::Result<(u64, u64)> {
+    if total_bytes % SECTOR_SIZE != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "disk size is not a multiple of 512 bytes",
+        ));
+    }
+    let total_sectors = total_bytes / SECTOR_SIZE;
+    let esp_sectors = esp_mb
+        .checked_mul(1024 * 1024 / SECTOR_SIZE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ESP size overflow"))?;
+    // Minimum 36 MiB ESP (for valid FAT32) + >= 16 MiB root + GPT headers/alignment.
+    if esp_mb < 36 || total_sectors < 2048 + esp_sectors + 32768 + 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target disk too small (need >= 64 MiB with >= 36 MiB ESP)",
+        ));
+    }
+    let backup_entries_lba: u64 = total_sectors - 1 - GPT_TABLE_SECTORS;
+    let last_usable_lba: u64 = backup_entries_lba - 1;
+    let esp_start_lba: u64 = 2048;
+    let esp_end_lba: u64 = esp_start_lba + esp_sectors - 1;
+    let root_start_lba: u64 = esp_end_lba + 1;
+    if last_usable_lba <= root_start_lba {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no usable sectors left for root partition",
+        ));
+    }
+    let root_sectors = last_usable_lba - root_start_lba + 1;
+    Ok((esp_sectors * SECTOR_SIZE, root_sectors * SECTOR_SIZE))
+}
+
 /// Write Protective MBR + Primary/Backup GPT with:
 /// - Partition 1: `esp_mb` MiB EFI System Partition (1 MiB aligned)
 /// - Partition 2: remaining space Linux x86-64 Root Partition (1 MiB aligned)

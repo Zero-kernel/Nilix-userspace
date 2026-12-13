@@ -71,9 +71,12 @@ fn write_group_desc(
     buf[16..18].copy_from_slice(&used_dirs.to_le_bytes());
 }
 
-/// Format a partition (or image file) of length `part_bytes` as Ext3 (4 KiB blocks,
-/// 4 MiB internal JBD2 journal on inode 8).
-pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<()> {
+/// Maximum aggregate inode table size accepted by Nilix `Ext2Fs::read_super` (64 MiB).
+const MAX_KERNEL_INODE_TABLE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Validate Ext3 partition geometry against formatter and Nilix kernel limits
+/// before writing GPT or touching any sector on disk.
+pub fn validate_ext3_geometry(part_bytes: u64) -> io::Result<(u32, u32)> {
     let mut total_blocks = u32::try_from(part_bytes / BLOCK_SIZE as u64)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Ext3 volume exceeds 16 TiB"))?;
     if total_blocks < 2048 {
@@ -94,6 +97,26 @@ pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<
         total_blocks = num_groups * BLOCKS_PER_GROUP;
     }
 
+    let inode_table_bytes = (num_groups as u64)
+        .saturating_mul(INODE_TABLE_BLOCKS as u64)
+        .saturating_mul(BLOCK_SIZE as u64);
+    if inode_table_bytes > MAX_KERNEL_INODE_TABLE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Ext3 root partition requires {} MiB of inode tables (exceeds Nilix kernel 64 MiB limit; max root size is 32 GiB)",
+                inode_table_bytes / (1024 * 1024)
+            ),
+        ));
+    }
+
+    Ok((total_blocks, num_groups))
+}
+
+/// Format a partition (or image file) of length `part_bytes` as Ext3 (4 KiB blocks,
+/// 4 MiB internal JBD2 journal on inode 8).
+pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<()> {
+    let (total_blocks, num_groups) = validate_ext3_geometry(part_bytes)?;
     let bgdt_blocks = (num_groups * 32).div_ceil(BLOCK_SIZE);
     let total_inodes = num_groups * INODES_PER_GROUP;
     let now = SystemTime::now()

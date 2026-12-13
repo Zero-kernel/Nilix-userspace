@@ -28,6 +28,38 @@ fn choose_sectors_per_cluster(total_sectors: u32) -> io::Result<u8> {
     ))
 }
 
+/// Validate FAT32 partition geometry before writing anything to disk.
+pub fn validate_fat32_geometry(part_bytes: u64) -> io::Result<()> {
+    if part_bytes % SECTOR_SIZE as u64 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FAT32 partition size not sector-aligned",
+        ));
+    }
+    let total_sectors_u64 = part_bytes / SECTOR_SIZE as u64;
+    let total_sectors = u32::try_from(total_sectors_u64)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "FAT32 volume exceeds 2 TiB"))?;
+    let spc = choose_sectors_per_cluster(total_sectors)?;
+    let tmp1 = (total_sectors - RESERVED_SECTORS as u32) as u64;
+    let tmp2 = (256u64 * spc as u64 + NUM_FATS as u64) / 2;
+    let fat_size_sectors = tmp1.div_ceil(tmp2) as u32;
+    let first_data_sector = RESERVED_SECTORS as u32 + NUM_FATS as u32 * fat_size_sectors;
+    if first_data_sector >= total_sectors {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FAT32 geometry underflow",
+        ));
+    }
+    let data_clusters = (total_sectors - first_data_sector) / spc as u32;
+    if data_clusters < 65_525 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FAT32 cluster count below 65,525",
+        ));
+    }
+    Ok(())
+}
+
 /// Format a partition (or image file) of length `part_bytes` as FAT32.
 pub fn format_fat32(part: &mut File, part_bytes: u64, label: &str) -> io::Result<()> {
     if part_bytes % SECTOR_SIZE as u64 != 0 {
