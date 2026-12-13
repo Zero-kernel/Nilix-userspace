@@ -709,13 +709,17 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
             ),
         )
         .map_err(|e| format!("failed writing /etc/nilix/network.conf: {}", e))?;
+        let live_version = read_live_version_id("/etc/os-release");
         fs::write(
             target.join("etc/os-release"),
-            "NAME=\"Nilix OS\"\n\
-             ID=nilix\n\
-             VERSION=\"0.1.0 (Installed)\"\n\
-             VERSION_ID=\"0.1.0\"\n\
-             PRETTY_NAME=\"Nilix OS 0.1.0 Installed x86_64\"\n",
+            format!(
+                "NAME=\"Nilix OS\"\n\
+                 ID=nilix\n\
+                 VERSION=\"{v} (Installed)\"\n\
+                 VERSION_ID=\"{v}\"\n\
+                 PRETTY_NAME=\"Nilix OS {v} Installed x86_64\"\n",
+                v = live_version
+            ),
         )
         .map_err(|e| format!("failed writing /etc/os-release: {}", e))?;
         fs::write(
@@ -1022,4 +1026,25 @@ fn main() {
         eprintln!("[nilix-install] ERROR: {}", e);
         std::process::exit(1);
     }
+}
+
+fn read_live_version_id(path: &str) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::from("1.0.0");
+    };
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("VERSION_ID=") else {
+            continue;
+        };
+        let clean = rest.trim().trim_matches('"').trim_matches('\'').trim();
+        if !clean.is_empty()
+            && clean.len() <= 64
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+        {
+            return String::from(clean);
+        }
+    }
+    String::from("1.0.0")
 }
