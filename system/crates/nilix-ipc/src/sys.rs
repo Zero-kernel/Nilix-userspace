@@ -295,6 +295,55 @@ pub fn sync_all() {
     unsafe { sync() };
 }
 
+// Linux block device ioctl request codes (x86_64)
+const BLKRRPART: u64 = 0x125F;
+const BLKFLSBUF: u64 = 0x1261;
+const BLKSSZGET: u64 = 0x1268;
+const BLKGETSIZE64: u64 = 0x8008_1272;
+
+pub fn blk_get_size64(fd: RawFd) -> io::Result<u64> {
+    let mut size: u64 = 0;
+    let rc = unsafe { ioctl(fd, BLKGETSIZE64, &mut size as *mut u64) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(size)
+    }
+}
+
+pub fn blk_get_sector_size(fd: RawFd) -> io::Result<u32> {
+    let mut sz: i32 = 0;
+    let rc = unsafe { ioctl(fd, BLKSSZGET, &mut sz as *mut i32) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else if sz <= 0 {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid block sector size",
+        ))
+    } else {
+        Ok(sz as u32)
+    }
+}
+
+pub fn blk_flush_buf(fd: RawFd) -> io::Result<()> {
+    let rc = unsafe { ioctl(fd, BLKFLSBUF, 0usize) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn blk_reread_partitions(fd: RawFd) -> io::Result<()> {
+    let rc = unsafe { ioctl(fd, BLKRRPART, 0usize) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn sys_reboot(cmd: i32) -> io::Result<()> {
     sync_all();
     let rc = unsafe { reboot(cmd) };

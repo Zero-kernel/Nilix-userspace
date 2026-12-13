@@ -1,0 +1,13 @@
+[package]
+name = "nilix-install"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nilix OS native UEFI GPT disk partitioner, FAT32/Ext2 formatter, and system installer"
+
+[[bin]]
+name = "nilix-install"
+path = "src/main.rs"
+
+[dependencies]
+nilix-ipc = { path = "../nilix-ipc" }

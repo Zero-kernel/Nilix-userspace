@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nilix-install"
+version = "0.1.0"
+dependencies = [
+ "nilix-ipc",
+]
+
+[[package]]
 name = "nilix-ipc"
 version = "0.1.0"
 
