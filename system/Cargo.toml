@@ -7,6 +7,7 @@ members = [
     "crates/nilix-net",
     "crates/nilix-sh",
     "crates/nilix-run",
+    "crates/nilix-install",
 ]
 
 [workspace.package]

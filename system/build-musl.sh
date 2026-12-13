@@ -44,16 +44,18 @@ RUSTFLAGS="-C target-feature=-crt-static -C linker=$WRAPPER -C linker-flavor=gcc
         --bin nilixctl \
         --bin nilix-net \
         --bin nilix-sh \
-        --bin nilix-run
+        --bin nilix-run \
+        --bin nilix-install
 
 cp "$SCRIPT_DIR/target/musl-dynamic/$TARGET/release/nilix-net" "$OUT_DIR/sbin/nilix-net"
+cp "$SCRIPT_DIR/target/musl-dynamic/$TARGET/release/nilix-install" "$OUT_DIR/sbin/nilix-install"
 cp "$SCRIPT_DIR/target/musl-dynamic/$TARGET/release/nilixctl"  "$OUT_DIR/usr/bin/nilixctl"
 cp "$SCRIPT_DIR/target/musl-dynamic/$TARGET/release/nilix-sh"  "$OUT_DIR/usr/bin/nilix-sh"
 cp "$SCRIPT_DIR/target/musl-dynamic/$TARGET/release/nilix-run" "$OUT_DIR/usr/bin/nilix-run"
-chmod 0755 "$OUT_DIR/sbin/nilix-net" "$OUT_DIR/usr/bin/nilixctl" "$OUT_DIR/usr/bin/nilix-sh" "$OUT_DIR/usr/bin/nilix-run"
+chmod 0755 "$OUT_DIR/sbin/nilix-net" "$OUT_DIR/sbin/nilix-install" "$OUT_DIR/usr/bin/nilixctl" "$OUT_DIR/usr/bin/nilix-sh" "$OUT_DIR/usr/bin/nilix-run"
 
 echo "=== Verifying ELF types, PT_INTERP, and pure musl DT_NEEDED ==="
-for bin in "$OUT_DIR/sbin/nilix-net" "$OUT_DIR/usr/bin/nilixctl" "$OUT_DIR/usr/bin/nilix-sh" "$OUT_DIR/usr/bin/nilix-run"; do
+for bin in "$OUT_DIR/sbin/nilix-net" "$OUT_DIR/sbin/nilix-install" "$OUT_DIR/usr/bin/nilixctl" "$OUT_DIR/usr/bin/nilix-sh" "$OUT_DIR/usr/bin/nilix-run"; do
     if ! readelf -h "$bin" | grep -q 'Type:[[:space:]]*DYN'; then
         echo "ERROR: $bin is not ET_DYN" >&2
         exit 1
