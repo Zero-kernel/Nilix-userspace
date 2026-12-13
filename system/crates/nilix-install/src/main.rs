@@ -16,7 +16,7 @@ mod mkfs_fat32;
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -291,14 +291,131 @@ fn open_verified_partition(
     Ok(f)
 }
 
+const LOOP_DEV_MAJOR: u32 = 7;
+
+fn estimate_live_rootfs_usage() -> Result<(u64, u64), String> {
+    fn walk_usage(
+        base: &Path,
+        cur: &Path,
+        skip_rel: &[&str],
+        blocks: &mut u64,
+        inodes: &mut u64,
+    ) -> io::Result<()> {
+        let meta = fs::symlink_metadata(cur)?;
+        *inodes += 1;
+        if meta.file_type().is_dir() {
+            *blocks += 1;
+            for entry in fs::read_dir(cur)? {
+                let entry = entry?;
+                let child = entry.path();
+                if let Ok(rel) = child.strip_prefix(base) {
+                    let rel_str = rel.to_string_lossy();
+                    if skip_rel.iter().any(|s| *s == rel_str.as_ref()) {
+                        continue;
+                    }
+                }
+                walk_usage(base, &child, skip_rel, blocks, inodes)?;
+            }
+        } else if meta.file_type().is_symlink() {
+            let target_len = fs::read_link(cur)?.as_os_str().len() as u64;
+            if target_len > 60 {
+                *blocks += target_len.div_ceil(4096);
+            }
+        } else if meta.file_type().is_file() {
+            let data_blocks = meta.len().div_ceil(4096);
+            // Account for single/double indirect blocks on files > 12 direct blocks.
+            let indirect = if data_blocks > 12 {
+                1 + (data_blocks - 12).div_ceil(1024)
+            } else {
+                0
+            };
+            *blocks += data_blocks + indirect;
+        }
+        Ok(())
+    }
+
+    let mut blocks = 32u64; // Reserve for /etc/{hostname,fstab,os-release,nilix-installed} + runtime dirs
+    let mut inodes = 32u64;
+    for dir in [
+        "bin", "sbin", "usr", "lib", "lib64", "etc", "opt", "var", "root", "home",
+    ] {
+        let src = Path::new("/").join(dir);
+        if !src.exists() {
+            continue;
+        }
+        let skip: &[&str] = match dir {
+            "etc" => &["nilix/boot-script.sh"],
+            "var" => &["log/nilix"],
+            _ => &[],
+        };
+        walk_usage(&src, &src, skip, &mut blocks, &mut inodes)
+            .map_err(|e| format!("failed estimating live rootfs size for /{}: {}", dir, e))?;
+    }
+    // Add 10% safety headroom for directory growth and metadata blocks.
+    blocks = blocks.saturating_add(blocks / 10).saturating_add(16);
+    Ok((blocks, inodes))
+}
+
+fn verify_gpt_guids_on_disk(disk_path: &str, layout: &gpt::GptLayout) -> Result<(), String> {
+    let mut f = File::open(disk_path)
+        .map_err(|e| format!("failed opening {} to verify written GPT: {}", disk_path, e))?;
+    f.seek(SeekFrom::Start(2 * 512))
+        .map_err(|e| format!("failed seeking GPT entries on {}: {}", disk_path, e))?;
+    let mut entries = [0u8; 256];
+    f.read_exact(&mut entries)
+        .map_err(|e| format!("failed reading GPT entries on {}: {}", disk_path, e))?;
+    if &entries[16..32] != &layout.esp_guid || &entries[128 + 16..128 + 32] != &layout.root_guid {
+        return Err(format!(
+            "GPT partition GUIDs on {} changed concurrently after BLKRRPART",
+            disk_path
+        ));
+    }
+    Ok(())
+}
+
 fn run_install(opts: &InstallOptions) -> Result<(), String> {
     validate_hostname(&opts.hostname)?;
     verify_live_install_source()?;
+    // Preflight optional `--target-boot-script` BEFORE erasing the target disk.
+    let target_script_bytes: Option<Vec<u8>> = if let Some(ref script_src) = opts.target_boot_script
+    {
+        let meta = fs::metadata(script_src).map_err(|e| {
+            format!(
+                "missing or unreadable --target-boot-script {}: {}",
+                script_src.display(),
+                e
+            )
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "--target-boot-script {} is not a regular file",
+                script_src.display()
+            ));
+        }
+        let data = fs::read(script_src).map_err(|e| {
+            format!(
+                "failed reading --target-boot-script {}: {}",
+                script_src.display(),
+                e
+            )
+        })?;
+        Some(data)
+    } else {
+        None
+    };
+
     let raw_disk_path = opts
         .disk
         .as_deref()
         .ok_or_else(|| "missing target disk (--disk /dev/vda)".to_string())?;
     let (disk_path, disk_leaf, disk_rdev) = verify_canonical_block_device(raw_disk_path)?;
+    let (disk_major, _) = decode_major_minor(disk_rdev);
+    if disk_major == LOOP_DEV_MAJOR {
+        return Err(format!(
+            "loop device {} is not supported as an installation target",
+            disk_path
+        ));
+    }
 
     let (disk_bytes, sector_size) = probe_disk_info(&disk_path)
         .map_err(|e| format!("failed to probe target disk {}: {}", disk_path, e))?;
@@ -309,14 +426,29 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         ));
     }
 
-    // Preflight GPT, FAT32, and Ext3 geometry BEFORE writing any sector on disk.
+    // Preflight GPT, FAT32, Ext3 geometry, and live-rootfs capacity BEFORE writing any sector.
     let (planned_esp_bytes, planned_root_bytes) =
         gpt::plan_gpt_sizes(disk_bytes, opts.esp_mb)
             .map_err(|e| format!("invalid partition layout for {}: {}", disk_path, e))?;
     mkfs_fat32::validate_fat32_geometry(planned_esp_bytes)
         .map_err(|e| format!("invalid ESP FAT32 geometry: {}", e))?;
-    mkfs_ext2::validate_ext3_geometry(planned_root_bytes)
+    let (usable_blocks, usable_inodes) = mkfs_ext2::usable_capacity(planned_root_bytes)
         .map_err(|e| format!("invalid Root Ext3 geometry: {}", e))?;
+    let (need_blocks, need_inodes) = estimate_live_rootfs_usage()?;
+    let script_blocks = target_script_bytes
+        .as_ref()
+        .map(|b| (b.len() as u64).div_ceil(4096))
+        .unwrap_or(0);
+    if need_blocks + script_blocks > usable_blocks || need_inodes > usable_inodes {
+        return Err(format!(
+            "planned root partition ({} MiB) is too small for live rootfs (need {} blocks / {} inodes, usable {} blocks / {} inodes)",
+            planned_root_bytes / (1024 * 1024),
+            need_blocks + script_blocks,
+            need_inodes,
+            usable_blocks,
+            usable_inodes
+        ));
+    }
 
     println!(
         "[nilix-install] Target disk: {} ({} MiB, {}-byte sectors)",
@@ -344,9 +476,15 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         if !opened_meta.file_type().is_block_device() || opened_meta.rdev() != disk_rdev {
             return Err(format!("{} changed identity after open", disk_path));
         }
+        let (maj, min) = decode_major_minor(opened_meta.rdev());
+        if maj == LOOP_DEV_MAJOR {
+            return Err(format!(
+                "loop device {} is not supported as an installation target",
+                disk_path
+            ));
+        }
         // Verify opened disk fd matches `/sys/block/<disk>/dev` so bind-mounted
         // aliases cannot write GPT to one disk while formatting partitions of another.
-        let (maj, min) = decode_major_minor(opened_meta.rdev());
         let expected_dev = format!("{}:{}", maj, min);
         let sys_disk_dev = read_sysfs_trimmed(&format!("/sys/block/{}/dev", disk_leaf))?;
         if sys_disk_dev != expected_dev {
@@ -392,23 +530,35 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         root_dev, layout.root_start_lba, layout.root_sectors, root_uuid
     );
 
-    // 2. Format ESP as FAT32 and Root as Ext3.
+    // Open and pin BOTH child partitions with O_EXCL simultaneously BEFORE
+    // running either mkfs, then verify the on-disk GPT GUIDs match `layout`
+    // while both children are pinned (blocking any concurrent disk re-partition).
+    let mut esp_file = open_verified_partition(
+        &disk_leaf,
+        &esp_dev,
+        layout.esp_start_lba,
+        layout.esp_sectors,
+        512,
+    )?;
+    let mut root_file = open_verified_partition(
+        &disk_leaf,
+        &root_dev,
+        layout.root_start_lba,
+        layout.root_sectors,
+        512,
+    )?;
+    verify_gpt_guids_on_disk(&disk_path, &layout)?;
+
+    // 2. Format ESP as FAT32 and Root as Ext3 while both children stay pinned.
     println!(
         "[nilix-install] [2/6] Formatting {} as FAT32 (NILIX_ESP)...",
         esp_dev
     );
     {
         let esp_bytes = layout.esp_sectors * 512;
-        let mut f = open_verified_partition(
-            &disk_leaf,
-            &esp_dev,
-            layout.esp_start_lba,
-            layout.esp_sectors,
-            512,
-        )?;
-        mkfs_fat32::format_fat32(&mut f, esp_bytes, "NILIX_ESP")
+        mkfs_fat32::format_fat32(&mut esp_file, esp_bytes, "NILIX_ESP")
             .map_err(|e| format!("FAT32 format failed on {}: {}", esp_dev, e))?;
-        let _ = sys::blk_flush_buf(f.as_raw_fd());
+        let _ = sys::blk_flush_buf(esp_file.as_raw_fd());
     }
 
     println!(
@@ -417,17 +567,14 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     );
     {
         let root_bytes = layout.root_sectors * 512;
-        let mut f = open_verified_partition(
-            &disk_leaf,
-            &root_dev,
-            layout.root_start_lba,
-            layout.root_sectors,
-            512,
-        )?;
-        mkfs_ext2::format_ext2(&mut f, root_bytes, "NILIX_ROOT")
+        mkfs_ext2::format_ext2(&mut root_file, root_bytes, "NILIX_ROOT")
             .map_err(|e| format!("Ext3 format failed on {}: {}", root_dev, e))?;
-        let _ = sys::blk_flush_buf(f.as_raw_fd());
+        let _ = sys::blk_flush_buf(root_file.as_raw_fd());
     }
+    // Release root_file only right before mounting root_dev; keep esp_file
+    // exclusively pinned across root mount/copy until right before ESP mount.
+    drop(root_file);
+    let mut esp_pin = Some(esp_file);
 
     // 3. Mount root Ext2 filesystem on /target.
     let target = Path::new(TARGET_MOUNT);
@@ -538,9 +685,9 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         )
         .map_err(|e| format!("failed writing /etc/nilix-installed: {}", e))?;
 
-        if let Some(ref script_src) = opts.target_boot_script {
+        if let Some(ref script_bytes) = target_script_bytes {
             let script_dst = target.join("etc/nilix/boot-script.sh");
-            copy_file_preserve_mode(script_src, &script_dst)
+            fs::write(&script_dst, script_bytes)
                 .map_err(|e| format!("failed installing target boot script: {}", e))?;
             fs::set_permissions(&script_dst, fs::Permissions::from_mode(0o755))
                 .map_err(|e| format!("failed chmod target boot script: {}", e))?;
@@ -552,6 +699,7 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
             esp_dev
         );
         let efi_mount = target.join("boot/efi");
+        drop(esp_pin.take());
         sys::mount_fs(&esp_dev, &efi_mount, "vfat", 0, None).map_err(|e| {
             format!(
                 "failed mounting ESP {} on {}: {}",
