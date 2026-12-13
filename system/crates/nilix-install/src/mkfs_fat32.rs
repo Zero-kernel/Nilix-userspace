@@ -28,8 +28,9 @@ fn choose_sectors_per_cluster(total_sectors: u32) -> io::Result<u8> {
     ))
 }
 
-/// Validate FAT32 partition geometry before writing anything to disk.
-pub fn validate_fat32_geometry(part_bytes: u64) -> io::Result<()> {
+/// Validate FAT32 partition geometry before writing anything to disk and
+/// return `(usable_data_clusters, cluster_size_bytes)` (excluding the root cluster).
+pub fn usable_data_clusters(part_bytes: u64) -> io::Result<(u64, u64)> {
     if part_bytes % SECTOR_SIZE as u64 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -57,7 +58,8 @@ pub fn validate_fat32_geometry(part_bytes: u64) -> io::Result<()> {
             "FAT32 cluster count below 65,525",
         ));
     }
-    Ok(())
+    let cluster_bytes = u64::from(spc) * u64::from(SECTOR_SIZE);
+    Ok((u64::from(data_clusters).saturating_sub(1), cluster_bytes))
 }
 
 /// Format a partition (or image file) of length `part_bytes` as FAT32.
