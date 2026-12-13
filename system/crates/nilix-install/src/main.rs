@@ -429,12 +429,30 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         ));
     }
 
-    // Preflight GPT, FAT32, Ext3 geometry, and live-rootfs capacity BEFORE writing any sector.
+    // Preflight GPT, FAT32, Ext3 geometry, and ESP + live-rootfs capacity BEFORE writing any sector.
     let (planned_esp_bytes, planned_root_bytes) =
         gpt::plan_gpt_sizes(disk_bytes, opts.esp_mb)
             .map_err(|e| format!("invalid partition layout for {}: {}", disk_path, e))?;
-    mkfs_fat32::validate_fat32_geometry(planned_esp_bytes)
-        .map_err(|e| format!("invalid ESP FAT32 geometry: {}", e))?;
+    let (usable_esp_clusters, esp_cluster_bytes) =
+        mkfs_fat32::usable_data_clusters(planned_esp_bytes)
+            .map_err(|e| format!("invalid ESP FAT32 geometry: {}", e))?;
+    let efi_len = fs::metadata("/boot/BOOTX64.EFI")
+        .map_err(|e| format!("failed to stat /boot/BOOTX64.EFI: {}", e))?
+        .len();
+    let kern_len = fs::metadata("/boot/kernel.elf")
+        .map_err(|e| format!("failed to stat /boot/kernel.elf: {}", e))?
+        .len();
+    // Reserve clusters for BOOTX64.EFI, kernel.elf, loader/nilix.cfg, plus EFI/EFI/BOOT/loader dirs.
+    let need_esp_clusters = efi_len.div_ceil(esp_cluster_bytes)
+        + kern_len.div_ceil(esp_cluster_bytes)
+        + 4096u64.div_ceil(esp_cluster_bytes)
+        + 16;
+    if need_esp_clusters > usable_esp_clusters {
+        return Err(format!(
+            "planned ESP ({} MiB) is too small for boot payloads (need {} clusters, usable {} clusters of {} bytes)",
+            opts.esp_mb, need_esp_clusters, usable_esp_clusters, esp_cluster_bytes
+        ));
+    }
     let (usable_blocks, usable_inodes) = mkfs_ext2::usable_capacity(planned_root_bytes)
         .map_err(|e| format!("invalid Root Ext3 geometry: {}", e))?;
     let (need_blocks, need_inodes) = estimate_live_rootfs_usage()?;
