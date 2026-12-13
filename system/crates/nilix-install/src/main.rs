@@ -26,7 +26,6 @@ use nilix_ipc::sys;
 const DEFAULT_ESP_MB: u64 = 36;
 const DEFAULT_HOSTNAME: &str = "nilix";
 const DEFAULT_BOOT_TIMEOUT: u32 = 3;
-const TARGET_MOUNT: &str = "/target";
 
 struct InstallOptions {
     auto: bool,
@@ -176,7 +175,11 @@ fn verify_live_install_source() -> Result<(), String> {
                 .to_string(),
         );
     }
-    for required in ["/boot/BOOTX64.EFI", "/boot/kernel.elf"] {
+    for required in [
+        "/boot/BOOTX64.EFI",
+        "/boot/kernel.elf",
+        "/sbin/nilix-init",
+    ] {
         let meta = fs::symlink_metadata(required).map_err(|e| {
             format!(
                 "missing live boot payload {} (must run from booted Live ISO): {}",
@@ -576,18 +579,23 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     drop(root_file);
     let mut esp_pin = Some(esp_file);
 
-    // 3. Mount root Ext2 filesystem on /target.
-    let target = Path::new(TARGET_MOUNT);
-    fs::create_dir_all(target)
-        .map_err(|e| format!("failed to create {}: {}", target.display(), e))?;
-    sys::mount_fs(&root_dev, target, "ext2", 0, None).map_err(|e| {
-        format!(
+    // 3. Mount root Ext3 filesystem on a unique per-process mount directory so
+    //    concurrent installations to distinct disks cannot stack on `/target`.
+    let target_buf = PathBuf::from(format!("/run/nilix-install-{}", std::process::id()));
+    let target = target_buf.as_path();
+    fs::create_dir_all("/run")
+        .map_err(|e| format!("failed to create /run: {}", e))?;
+    fs::create_dir(target)
+        .map_err(|e| format!("failed to create unique mount dir {}: {}", target.display(), e))?;
+    if let Err(e) = sys::mount_fs(&root_dev, target, "ext2", 0, None) {
+        let _ = fs::remove_dir(target);
+        return Err(format!(
             "failed to mount {} on {}: {}",
             root_dev,
             target.display(),
             e
-        )
-    })?;
+        ));
+    }
 
     let install_result = (|| -> Result<(), String> {
         // 4. Copy live FHS directories onto /target.
@@ -613,6 +621,25 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
                 .map_err(|e| format!("failed copying /{}: {}", dir, e))?;
             total_copied += n;
         }
+        // Verify the copied init binary exists and is non-empty before writing boot config.
+        let installed_init = target.join("sbin/nilix-init");
+        let init_meta = fs::symlink_metadata(&installed_init).map_err(|e| {
+            format!(
+                "installed init {} missing after copy: {}",
+                installed_init.display(),
+                e
+            )
+        })?;
+        if init_meta.file_type().is_symlink()
+            || !init_meta.file_type().is_file()
+            || init_meta.len() == 0
+        {
+            return Err(format!(
+                "installed init {} is not a non-empty regular file",
+                installed_init.display()
+            ));
+        }
+
         // Recreate runtime/mountpoint directories on installed rootfs.
         for dir in [
             "dev",
@@ -780,6 +807,7 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
 
     sys::sync_all();
     let umount_root = sys::umount_fs(target, 0);
+    let _ = fs::remove_dir(target);
     install_result?;
     umount_root.map_err(|e| format!("failed unmounting root {}: {}", target.display(), e))?;
     sys::sync_all();
