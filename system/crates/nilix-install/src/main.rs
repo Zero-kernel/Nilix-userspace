@@ -17,7 +17,7 @@ mod mkfs_fat32;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
-use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -153,7 +153,47 @@ fn copy_tree_recursive(src_root: &Path, dst_root: &Path, skip_rel: &[&str]) -> i
     Ok(copied)
 }
 
-fn verify_canonical_block_device(path: &str) -> Result<(String, u64), String> {
+const O_EXCL_FLAG: i32 = 0o200;
+
+fn decode_major_minor(rdev: u64) -> (u32, u32) {
+    let major = (((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff)) as u32;
+    let minor = ((rdev & 0xff) | ((rdev >> 12) & !0xff)) as u32;
+    (major, minor)
+}
+
+fn read_sysfs_trimmed(path: &str) -> Result<String, String> {
+    fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("failed to read {}: {}", path, e))
+}
+
+fn verify_live_install_source() -> Result<(), String> {
+    let etc_meta = fs::symlink_metadata("/etc")
+        .map_err(|e| format!("missing live source /etc directory: {}", e))?;
+    if etc_meta.file_type().is_symlink() || !etc_meta.file_type().is_dir() {
+        return Err(
+            "refusing to install from non-live root (/etc is a symlink; boot from Live ISO)"
+                .to_string(),
+        );
+    }
+    for required in ["/boot/EFI/BOOT/BOOTX64.EFI", "/boot/kernel.elf"] {
+        let meta = fs::symlink_metadata(required).map_err(|e| {
+            format!(
+                "missing live boot payload {} (must run from booted Live ISO): {}",
+                required, e
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
+            return Err(format!(
+                "live boot payload {} is not a non-empty regular file",
+                required
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_canonical_block_device(path: &str) -> Result<(String, String, u64), String> {
     let canon = fs::canonicalize(path)
         .map_err(|e| format!("failed to canonicalize target disk {}: {}", path, e))?;
     let canon_str = canon
@@ -177,14 +217,20 @@ fn verify_canonical_block_device(path: &str) -> Result<(String, u64), String> {
     if !meta.file_type().is_block_device() {
         return Err(format!("{} is not a block device", canon_str));
     }
-    Ok((canon_str, meta.rdev()))
+    let leaf = leaf.to_string();
+    Ok((canon_str, leaf, meta.rdev()))
 }
 
 fn open_verified_partition(
+    disk_leaf: &str,
     part_path: &str,
-    expected_bytes: u64,
+    expected_start_lba: u64,
+    expected_sectors: u64,
     expected_sector_size: u32,
 ) -> Result<File, String> {
+    let part_leaf = part_path
+        .strip_prefix("/dev/")
+        .ok_or_else(|| format!("invalid partition path {}", part_path))?;
     let meta = fs::symlink_metadata(part_path)
         .map_err(|e| format!("failed to stat partition {}: {}", part_path, e))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_block_device() {
@@ -196,8 +242,9 @@ fn open_verified_partition(
     let f = OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(O_EXCL_FLAG)
         .open(part_path)
-        .map_err(|e| format!("failed to open {}: {}", part_path, e))?;
+        .map_err(|e| format!("failed to open {} exclusively: {}", part_path, e))?;
     let fd_meta = f
         .metadata()
         .map_err(|e| format!("failed to fstat {}: {}", part_path, e))?;
@@ -207,6 +254,30 @@ fn open_verified_partition(
             part_path
         ));
     }
+    // Bind the opened partition fd directly to its parent disk and LBA range via sysfs.
+    let (maj, min) = decode_major_minor(fd_meta.rdev());
+    let expected_dev = format!("{}:{}", maj, min);
+    let sys_part_base = format!("/sys/block/{}/{}", disk_leaf, part_leaf);
+    let sys_dev = read_sysfs_trimmed(&format!("{}/dev", sys_part_base))?;
+    if sys_dev != expected_dev {
+        return Err(format!(
+            "partition {} rdev {} does not match {} ({})",
+            part_path, expected_dev, sys_part_base, sys_dev
+        ));
+    }
+    let sys_start: u64 = read_sysfs_trimmed(&format!("{}/start", sys_part_base))?
+        .parse()
+        .map_err(|_| format!("invalid sysfs start for {}", sys_part_base))?;
+    let sys_size: u64 = read_sysfs_trimmed(&format!("{}/size", sys_part_base))?
+        .parse()
+        .map_err(|_| format!("invalid sysfs size for {}", sys_part_base))?;
+    if sys_start != expected_start_lba || sys_size != expected_sectors {
+        return Err(format!(
+            "partition {} sysfs LBA range ({}+{}) does not match GPT ({}+{})",
+            part_path, sys_start, sys_size, expected_start_lba, expected_sectors
+        ));
+    }
+    let expected_bytes = expected_sectors * u64::from(expected_sector_size);
     let size = sys::blk_get_size64(f.as_raw_fd())
         .map_err(|e| format!("BLKGETSIZE64 failed on {}: {}", part_path, e))?;
     let ssz = sys::blk_get_sector_size(f.as_raw_fd())
@@ -222,11 +293,12 @@ fn open_verified_partition(
 
 fn run_install(opts: &InstallOptions) -> Result<(), String> {
     validate_hostname(&opts.hostname)?;
+    verify_live_install_source()?;
     let raw_disk_path = opts
         .disk
         .as_deref()
         .ok_or_else(|| "missing target disk (--disk /dev/vda)".to_string())?;
-    let (disk_path, disk_rdev) = verify_canonical_block_device(raw_disk_path)?;
+    let (disk_path, disk_leaf, disk_rdev) = verify_canonical_block_device(raw_disk_path)?;
 
     let (disk_bytes, sector_size) = probe_disk_info(&disk_path)
         .map_err(|e| format!("failed to probe target disk {}: {}", disk_path, e))?;
@@ -253,7 +325,8 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         sector_size
     );
 
-    // 1. Write Protective MBR + Primary/Backup UEFI GPT and trigger BLKRRPART.
+    // 1. Open target disk with O_EXCL (holding an unbroken exclusive whole-disk
+    //    lease across preflight, GPT write, sync_all, and final BLKRRPART).
     println!(
         "[nilix-install] [1/6] Writing GPT partition table (p1={} MiB ESP, p2=Root)...",
         opts.esp_mb
@@ -262,13 +335,25 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         let mut disk_file = OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(O_EXCL_FLAG)
             .open(&disk_path)
-            .map_err(|e| format!("failed to open {} for writing: {}", disk_path, e))?;
+            .map_err(|e| format!("failed to open {} exclusively: {}", disk_path, e))?;
         let opened_meta = disk_file
             .metadata()
             .map_err(|e| format!("failed to fstat {}: {}", disk_path, e))?;
         if !opened_meta.file_type().is_block_device() || opened_meta.rdev() != disk_rdev {
             return Err(format!("{} changed identity after open", disk_path));
+        }
+        // Verify opened disk fd matches `/sys/block/<disk>/dev` so bind-mounted
+        // aliases cannot write GPT to one disk while formatting partitions of another.
+        let (maj, min) = decode_major_minor(opened_meta.rdev());
+        let expected_dev = format!("{}:{}", maj, min);
+        let sys_disk_dev = read_sysfs_trimmed(&format!("/sys/block/{}/dev", disk_leaf))?;
+        if sys_disk_dev != expected_dev {
+            return Err(format!(
+                "target disk {} rdev {} does not match /sys/block/{}/dev ({})",
+                disk_path, expected_dev, disk_leaf, sys_disk_dev
+            ));
         }
         // Preflight durability barrier BEFORE writing GPT so disks without flush
         // support fail closed prior to modifying LBA 0.
@@ -278,9 +363,8 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
                 disk_path, e
             )
         })?;
-        // Preflight whole-disk eligibility and ensure no active mounts/open partitions
-        // exist before writing any sector on disk (rejects partitions with EINVAL,
-        // mounted/open disks with EBUSY, and unsupported devices with EOPNOTSUPP).
+        // Preflight whole-disk eligibility (rejects partitions with EINVAL and
+        // unsupported devices with EOPNOTSUPP) while holding O_EXCL.
         sys::blk_reread_partitions(disk_file.as_raw_fd()).map_err(|e| {
             format!(
                 "preflight BLKRRPART rejected {} (must be an unmounted whole disk with no open partitions): {}",
@@ -315,7 +399,13 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     );
     {
         let esp_bytes = layout.esp_sectors * 512;
-        let mut f = open_verified_partition(&esp_dev, esp_bytes, 512)?;
+        let mut f = open_verified_partition(
+            &disk_leaf,
+            &esp_dev,
+            layout.esp_start_lba,
+            layout.esp_sectors,
+            512,
+        )?;
         mkfs_fat32::format_fat32(&mut f, esp_bytes, "NILIX_ESP")
             .map_err(|e| format!("FAT32 format failed on {}: {}", esp_dev, e))?;
         let _ = sys::blk_flush_buf(f.as_raw_fd());
@@ -327,7 +417,13 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     );
     {
         let root_bytes = layout.root_sectors * 512;
-        let mut f = open_verified_partition(&root_dev, root_bytes, 512)?;
+        let mut f = open_verified_partition(
+            &disk_leaf,
+            &root_dev,
+            layout.root_start_lba,
+            layout.root_sectors,
+            512,
+        )?;
         mkfs_ext2::format_ext2(&mut f, root_bytes, "NILIX_ROOT")
             .map_err(|e| format!("Ext3 format failed on {}: {}", root_dev, e))?;
         let _ = sys::blk_flush_buf(f.as_raw_fd());
@@ -643,29 +739,62 @@ fn main() {
             "--auto" => opts.auto = true,
             "--disk" => {
                 i += 1;
-                opts.disk = args.get(i).cloned();
+                let Some(v) = args.get(i) else {
+                    eprintln!("[nilix-install] --disk requires a device path");
+                    print_usage();
+                    std::process::exit(2);
+                };
+                opts.disk = Some(v.clone());
             }
             "--hostname" => {
                 i += 1;
-                if let Some(v) = args.get(i) {
-                    opts.hostname = v.clone();
-                }
+                let Some(v) = args.get(i) else {
+                    eprintln!("[nilix-install] --hostname requires a value");
+                    print_usage();
+                    std::process::exit(2);
+                };
+                opts.hostname = v.clone();
             }
             "--esp-mb" => {
                 i += 1;
-                if let Some(v) = args.get(i).and_then(|s| s.parse::<u64>().ok()) {
-                    opts.esp_mb = v;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("[nilix-install] --esp-mb requires an integer size in MiB");
+                    print_usage();
+                    std::process::exit(2);
+                };
+                match raw.parse::<u64>() {
+                    Ok(v) => opts.esp_mb = v,
+                    Err(_) => {
+                        eprintln!("[nilix-install] invalid --esp-mb value '{}'", raw);
+                        print_usage();
+                        std::process::exit(2);
+                    }
                 }
             }
             "--boot-timeout" => {
                 i += 1;
-                if let Some(v) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
-                    opts.boot_timeout = v;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("[nilix-install] --boot-timeout requires an integer in seconds");
+                    print_usage();
+                    std::process::exit(2);
+                };
+                match raw.parse::<u32>() {
+                    Ok(v) => opts.boot_timeout = v,
+                    Err(_) => {
+                        eprintln!("[nilix-install] invalid --boot-timeout value '{}'", raw);
+                        print_usage();
+                        std::process::exit(2);
+                    }
                 }
             }
             "--target-boot-script" => {
                 i += 1;
-                opts.target_boot_script = args.get(i).map(PathBuf::from);
+                let Some(v) = args.get(i) else {
+                    eprintln!("[nilix-install] --target-boot-script requires a file path");
+                    print_usage();
+                    std::process::exit(2);
+                };
+                opts.target_boot_script = Some(PathBuf::from(v));
             }
             other => {
                 eprintln!("[nilix-install] unknown argument: {}", other);
