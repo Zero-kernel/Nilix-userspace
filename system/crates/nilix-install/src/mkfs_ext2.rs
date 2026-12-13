@@ -113,6 +113,23 @@ pub fn validate_ext3_geometry(part_bytes: u64) -> io::Result<(u32, u32)> {
     Ok((total_blocks, num_groups))
 }
 
+/// Return conservative `(usable_4k_blocks, usable_inodes)` available on an
+/// Ext3 filesystem formatted by [`format_ext2`] (after superblock, BGDT, bitmaps,
+/// inode tables, root/lost+found, and the 4 MiB internal JBD2 journal).
+pub fn usable_capacity(part_bytes: u64) -> io::Result<(u64, u64)> {
+    let (total_blocks, num_groups) = validate_ext3_geometry(part_bytes)?;
+    let bgdt_blocks = (num_groups * 32).div_ceil(BLOCK_SIZE);
+    let per_group_overhead = 1u64 + bgdt_blocks as u64 + 2 + INODE_TABLE_BLOCKS as u64;
+    let total_overhead = (num_groups as u64)
+        .saturating_mul(per_group_overhead)
+        .saturating_add(1024 + 1 + 2); // 4 MiB journal (1024) + indirect (1) + root/lost+found (2)
+    let usable_blocks = (total_blocks as u64).saturating_sub(total_overhead);
+    let usable_inodes = (num_groups as u64)
+        .saturating_mul(INODES_PER_GROUP as u64)
+        .saturating_sub(11);
+    Ok((usable_blocks, usable_inodes))
+}
+
 /// Format a partition (or image file) of length `part_bytes` as Ext3 (4 KiB blocks,
 /// 4 MiB internal JBD2 journal on inode 8).
 pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<()> {
