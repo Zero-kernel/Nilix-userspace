@@ -176,7 +176,7 @@ fn verify_live_install_source() -> Result<(), String> {
                 .to_string(),
         );
     }
-    for required in ["/boot/EFI/BOOT/BOOTX64.EFI", "/boot/kernel.elf"] {
+    for required in ["/boot/BOOTX64.EFI", "/boot/kernel.elf"] {
         let meta = fs::symlink_metadata(required).map_err(|e| {
             format!(
                 "missing live boot payload {} (must run from booted Live ISO): {}",
