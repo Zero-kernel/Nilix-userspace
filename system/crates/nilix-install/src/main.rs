@@ -347,7 +347,13 @@ fn estimate_live_rootfs_usage() -> Result<(u64, u64), String> {
             continue;
         }
         let skip: &[&str] = match dir {
-            "etc" => &["nilix/boot-script.sh"],
+            "etc" => &[
+                "nilix/boot-script.sh",
+                "hostname",
+                "fstab",
+                "os-release",
+                "nilix-installed",
+            ],
             "var" => &["log/nilix"],
             _ => &[],
         };
@@ -631,7 +637,13 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
             }
             let dst = target.join(dir);
             let skip: &[&str] = match dir {
-                "etc" => &["nilix/boot-script.sh"],
+                "etc" => &[
+                    "nilix/boot-script.sh",
+                    "hostname",
+                    "fstab",
+                    "os-release",
+                    "nilix-installed",
+                ],
                 "var" => &["log/nilix"],
                 _ => &[],
             };
