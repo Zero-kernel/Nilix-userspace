@@ -31,7 +31,7 @@ fn choose_sectors_per_cluster(total_sectors: u32) -> io::Result<u8> {
 /// Validate FAT32 partition geometry before writing anything to disk and
 /// return `(usable_data_clusters, cluster_size_bytes)` (excluding the root cluster).
 pub fn usable_data_clusters(part_bytes: u64) -> io::Result<(u64, u64)> {
-    if part_bytes % SECTOR_SIZE as u64 != 0 {
+    if !part_bytes.is_multiple_of(SECTOR_SIZE as u64) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "FAT32 partition size not sector-aligned",
@@ -64,7 +64,7 @@ pub fn usable_data_clusters(part_bytes: u64) -> io::Result<(u64, u64)> {
 
 /// Format a partition (or image file) of length `part_bytes` as FAT32.
 pub fn format_fat32(part: &mut File, part_bytes: u64, label: &str) -> io::Result<()> {
-    if part_bytes % SECTOR_SIZE as u64 != 0 {
+    if !part_bytes.is_multiple_of(SECTOR_SIZE as u64) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "FAT32 partition size not sector-aligned",

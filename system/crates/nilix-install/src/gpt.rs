@@ -109,7 +109,7 @@ fn build_gpt_header(
 /// Compute planned `(esp_bytes, root_bytes)` without writing to disk so the
 /// installer can validate both filesystems before touching LBA 0.
 pub fn plan_gpt_sizes(total_bytes: u64, esp_mb: u64) -> io::Result<(u64, u64)> {
-    if total_bytes % SECTOR_SIZE != 0 {
+    if !total_bytes.is_multiple_of(SECTOR_SIZE) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "disk size is not a multiple of 512 bytes",
@@ -145,7 +145,7 @@ pub fn plan_gpt_sizes(total_bytes: u64, esp_mb: u64) -> io::Result<(u64, u64)> {
 /// - Partition 1: `esp_mb` MiB EFI System Partition (1 MiB aligned)
 /// - Partition 2: remaining space Linux x86-64 Root Partition (1 MiB aligned)
 pub fn write_gpt_layout(disk: &mut File, total_bytes: u64, esp_mb: u64) -> io::Result<GptLayout> {
-    if total_bytes % SECTOR_SIZE != 0 {
+    if !total_bytes.is_multiple_of(SECTOR_SIZE) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "disk size is not a multiple of 512 bytes",

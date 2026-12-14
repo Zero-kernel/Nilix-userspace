@@ -175,11 +175,7 @@ fn verify_live_install_source() -> Result<(), String> {
                 .to_string(),
         );
     }
-    for required in [
-        "/boot/BOOTX64.EFI",
-        "/boot/kernel.elf",
-        "/sbin/nilix-init",
-    ] {
+    for required in ["/boot/BOOTX64.EFI", "/boot/kernel.elf", "/sbin/nilix-init"] {
         let meta = fs::symlink_metadata(required).map_err(|e| {
             format!(
                 "missing live boot payload {} (must run from booted Live ISO): {}",
@@ -215,8 +211,8 @@ fn verify_canonical_block_device(path: &str) -> Result<(String, String, u64), St
             path, canon_str
         ));
     }
-    let meta = fs::symlink_metadata(&canon)
-        .map_err(|e| format!("failed to stat {}: {}", canon_str, e))?;
+    let meta =
+        fs::symlink_metadata(&canon).map_err(|e| format!("failed to stat {}: {}", canon_str, e))?;
     if !meta.file_type().is_block_device() {
         return Err(format!("{} is not a block device", canon_str));
     }
@@ -373,7 +369,7 @@ fn verify_gpt_guids_on_disk(disk_path: &str, layout: &gpt::GptLayout) -> Result<
     let mut entries = [0u8; 256];
     f.read_exact(&mut entries)
         .map_err(|e| format!("failed reading GPT entries on {}: {}", disk_path, e))?;
-    if &entries[16..32] != &layout.esp_guid || &entries[128 + 16..128 + 32] != &layout.root_guid {
+    if entries[16..32] != layout.esp_guid || entries[128 + 16..128 + 32] != layout.root_guid {
         return Err(format!(
             "GPT partition GUIDs on {} changed concurrently after BLKRRPART",
             disk_path
@@ -436,9 +432,8 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     }
 
     // Preflight GPT, FAT32, Ext3 geometry, and ESP + live-rootfs capacity BEFORE writing any sector.
-    let (planned_esp_bytes, planned_root_bytes) =
-        gpt::plan_gpt_sizes(disk_bytes, opts.esp_mb)
-            .map_err(|e| format!("invalid partition layout for {}: {}", disk_path, e))?;
+    let (planned_esp_bytes, planned_root_bytes) = gpt::plan_gpt_sizes(disk_bytes, opts.esp_mb)
+        .map_err(|e| format!("invalid partition layout for {}: {}", disk_path, e))?;
     let (usable_esp_clusters, esp_cluster_bytes) =
         mkfs_fat32::usable_data_clusters(planned_esp_bytes)
             .map_err(|e| format!("invalid ESP FAT32 geometry: {}", e))?;
@@ -607,10 +602,14 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     //    concurrent installations to distinct disks cannot stack on `/target`.
     let target_buf = PathBuf::from(format!("/run/nilix-install-{}", std::process::id()));
     let target = target_buf.as_path();
-    fs::create_dir_all("/run")
-        .map_err(|e| format!("failed to create /run: {}", e))?;
-    fs::create_dir(target)
-        .map_err(|e| format!("failed to create unique mount dir {}: {}", target.display(), e))?;
+    fs::create_dir_all("/run").map_err(|e| format!("failed to create /run: {}", e))?;
+    fs::create_dir(target).map_err(|e| {
+        format!(
+            "failed to create unique mount dir {}: {}",
+            target.display(),
+            e
+        )
+    })?;
     if let Err(e) = sys::mount_fs(&root_dev, target, "ext2", 0, None) {
         let _ = fs::remove_dir(target);
         return Err(format!(
