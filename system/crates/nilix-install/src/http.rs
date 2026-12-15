@@ -398,10 +398,7 @@ fn http_request_stream(url: &str, method: &str) -> io::Result<HttpBodyReader> {
         let mut location: Option<String> = None;
 
         let mut header_count = 0usize;
-        loop {
-            let Some(line) = read_line_limited(&mut reader, MAX_LINE_BYTES)? else {
-                break;
-            };
+        while let Some(line) = read_line_limited(&mut reader, MAX_LINE_BYTES)? {
             if line == "\r\n" || line == "\n" {
                 break;
             }
