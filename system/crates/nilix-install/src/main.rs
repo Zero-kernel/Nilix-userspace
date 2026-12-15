@@ -10,7 +10,11 @@
 //!      configured with `root=PARTUUID=<root_partuuid>`
 //!   6. Syncs and cleanly unmounts both filesystems.
 
+mod font8x16;
 mod gpt;
+mod gui;
+mod gui_fb;
+mod gui_wayland;
 mod gzip;
 mod http;
 mod mkfs_ext2;
@@ -164,17 +168,17 @@ fn choose_auto_esp_mb(disk_bytes: u64, need_blocks: u64, need_inodes: u64) -> u6
     DEFAULT_ESP_MB
 }
 
-struct InstallOptions {
-    auto: bool,
-    disk: Option<String>,
-    hostname: String,
-    esp_mb: Option<u64>,
-    boot_timeout: u32,
-    target_boot_script: Option<PathBuf>,
-    profile: String,
-    pkgs: Option<Vec<String>>,
-    mirror: Option<String>,
-    payload_dir: Option<PathBuf>,
+pub struct InstallOptions {
+    pub auto: bool,
+    pub disk: Option<String>,
+    pub hostname: String,
+    pub esp_mb: Option<u64>,
+    pub boot_timeout: u32,
+    pub target_boot_script: Option<PathBuf>,
+    pub profile: String,
+    pub pkgs: Option<Vec<String>>,
+    pub mirror: Option<String>,
+    pub payload_dir: Option<PathBuf>,
 }
 
 fn format_partition_path(disk_path: &str, part_num: u32) -> String {
@@ -576,7 +580,10 @@ fn verify_gpt_guids_on_disk(disk_path: &str, layout: &gpt::GptLayout) -> Result<
     Ok(())
 }
 
-fn run_install(opts: &InstallOptions) -> Result<(), String> {
+pub fn run_install_with_progress(
+    opts: &InstallOptions,
+    on_event: &mut dyn FnMut(gui::InstallProgress),
+) -> Result<gui::InstallSummary, String> {
     validate_hostname(&opts.hostname)?;
     if !payload::is_valid_profile(&opts.profile) {
         return Err(format!(
@@ -729,6 +736,15 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
 
     // 1. Open target disk with O_EXCL (holding an unbroken exclusive whole-disk
     //    lease across preflight, GPT write, sync_all, and final BLKRRPART).
+    on_event(gui::InstallProgress::Stage {
+        step: 1,
+        total: 6,
+        percent: 5,
+        label: format!(
+            "Writing GPT partition table (p1={} MiB ESP, p2=Root)...",
+            esp_mb
+        ),
+    });
     println!(
         "[nilix-install] [1/6] Writing GPT partition table (p1={} MiB ESP, p2=Root)...",
         esp_mb
@@ -820,6 +836,12 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     verify_gpt_guids_on_disk(&disk_path, &layout)?;
 
     // 2. Format ESP as FAT32 and Root as Ext3 while both children stay pinned.
+    on_event(gui::InstallProgress::Stage {
+        step: 2,
+        total: 6,
+        percent: 10,
+        label: format!("Formatting {} as FAT32 (NILIX_ESP)...", esp_dev),
+    });
     println!(
         "[nilix-install] [2/6] Formatting {} as FAT32 (NILIX_ESP)...",
         esp_dev
@@ -831,6 +853,12 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         let _ = sys::blk_flush_buf(esp_file.as_raw_fd());
     }
 
+    on_event(gui::InstallProgress::Stage {
+        step: 3,
+        total: 6,
+        percent: 15,
+        label: format!("Formatting {} as Ext3 (NILIX_ROOT)...", root_dev),
+    });
     println!(
         "[nilix-install] [3/6] Formatting {} as Ext3 (NILIX_ROOT)...",
         root_dev
@@ -868,16 +896,43 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         ));
     }
 
+    let mut installed_items = 0usize;
+    let mut installed_wants_gui = false;
     let install_result = (|| -> Result<(), String> {
         // 4. Populate rootfs onto `/target` (GNU/glibc payload OR Live rootfs).
         let total_copied = if let Some(ref glibc_payload) = resolved_glibc_payload {
+            on_event(gui::InstallProgress::Stage {
+                step: 4,
+                total: 6,
+                percent: 16,
+                label: format!(
+                    "Extracting & verifying GNU/glibc 2.41 ({})...",
+                    effective_edition
+                ),
+            });
             println!(
                 "[nilix-install] [4/6] Installing GNU/glibc 2.41 ({}) rootfs to {}...",
                 effective_edition,
                 target.display()
             );
-            payload::install_glibc_payload(glibc_payload, target)?
+            payload::install_glibc_payload_with_progress(
+                glibc_payload,
+                target,
+                &mut |entries, bytes| {
+                    on_event(gui::InstallProgress::Extract {
+                        entries,
+                        bytes,
+                        est_bytes: 0,
+                    });
+                },
+            )?
         } else {
+            on_event(gui::InstallProgress::Stage {
+                step: 4,
+                total: 6,
+                percent: 25,
+                label: "Copying Live Nilix OS rootfs...".to_string(),
+            });
             println!(
                 "[nilix-install] [4/6] Copying Nilix OS rootfs to {}...",
                 target.display()
@@ -950,8 +1005,15 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         let _ = fs::set_permissions(target.join("tmp"), fs::Permissions::from_mode(0o1777));
         let _ = fs::set_permissions(target.join("dev/shm"), fs::Permissions::from_mode(0o1777));
 
+        installed_items = total_copied;
         // 5. Write installed system configuration (confined strictly inside `target`,
         //    never following symlinks placed by an archive).
+        on_event(gui::InstallProgress::Stage {
+            step: 5,
+            total: 6,
+            percent: 90,
+            label: format!("Writing system configuration ({} items)...", total_copied),
+        });
         println!(
             "[nilix-install] [5/6] Writing installed system configuration ({} items installed)...",
             total_copied
@@ -1104,6 +1166,12 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         }
 
         // 6. Mount ESP (FAT32) on /target/boot/efi and install bootloader + kernel + nilix.cfg.
+        on_event(gui::InstallProgress::Stage {
+            step: 6,
+            total: 6,
+            percent: 94,
+            label: format!("Installing UEFI bootloader & kernel to {}...", esp_dev),
+        });
         println!(
             "[nilix-install] [6/6] Installing UEFI bootloader and kernel to {}...",
             esp_dev
@@ -1157,6 +1225,7 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
 
             let wants_gui = target_script_bytes.is_none()
                 && edition_wants_gui_boot(&effective_edition, opts.pkgs.as_deref());
+            installed_wants_gui = wants_gui;
             let cfg_text = build_installed_nilix_cfg(
                 opts.boot_timeout,
                 &opts.hostname,
@@ -1190,6 +1259,10 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     umount_root.map_err(|e| format!("failed unmounting root {}: {}", target.display(), e))?;
     sys::sync_all();
 
+    on_event(gui::InstallProgress::Log(format!(
+        "Installed profile={} edition={} to {}",
+        opts.profile, effective_edition, disk_path
+    )));
     println!(
         "[nilix-install] Installed profile={} edition={} pkgs={}",
         opts.profile,
@@ -1204,7 +1277,17 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         "NILIX-INSTALL-COMPLETE disk={} esp={} root={} esp_partuuid={} root_partuuid={} hostname={}",
         disk_path, esp_dev, root_dev, esp_uuid, root_uuid, opts.hostname
     );
-    Ok(())
+    Ok(gui::InstallSummary {
+        disk: disk_path,
+        hostname: opts.hostname.clone(),
+        edition: effective_edition,
+        wants_gui: installed_wants_gui,
+        items: installed_items,
+    })
+}
+
+fn run_install(opts: &InstallOptions) -> Result<gui::InstallSummary, String> {
+    run_install_with_progress(opts, &mut |_| {})
 }
 
 fn run_interactive(opts: &mut InstallOptions) -> Result<(), String> {
@@ -1388,6 +1471,10 @@ fn main() {
         }
     }
 
+    let mut force_gui = false;
+    let mut force_wayland = false;
+    let mut force_fb = false;
+    let mut force_text = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -1397,6 +1484,10 @@ fn main() {
             }
             "--from-cmdline" => {}
             "--auto" => opts.auto = true,
+            "--gui" => force_gui = true,
+            "--wayland" => force_wayland = true,
+            "--fb" => force_fb = true,
+            "--text" => force_text = true,
             "--disk" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -1517,6 +1608,45 @@ fn main() {
                 disks.len()
             );
             std::process::exit(1);
+        }
+    }
+
+    if !opts.auto && !force_text {
+        let use_wayland = force_wayland || (!force_fb && gui_wayland::wayland_available());
+        let use_fb = !use_wayland
+            && (force_fb || force_gui || (from_cmdline && gui_fb::framebuffer_available()));
+        if use_wayland {
+            match gui_wayland::run_wayland_gui(&opts) {
+                Ok(gui::GuiExit::Reboot) => {
+                    println!("[nilix-install] Syncing filesystems and rebooting...");
+                    sys::sync_all();
+                    let _ = sys::sys_reboot(LINUX_REBOOT_CMD_RESTART);
+                    return;
+                }
+                Ok(gui::GuiExit::ExitToShell) => return,
+                Err(e) => {
+                    eprintln!("[nilix-install] Wayland GUI failed: {}", e);
+                    if force_wayland {
+                        std::process::exit(1);
+                    }
+                }
+            }
+        } else if use_fb {
+            match gui_fb::run_fb_gui(&opts) {
+                Ok(gui::GuiExit::Reboot) => {
+                    println!("[nilix-install] Syncing filesystems and rebooting...");
+                    sys::sync_all();
+                    let _ = sys::sys_reboot(LINUX_REBOOT_CMD_RESTART);
+                    return;
+                }
+                Ok(gui::GuiExit::ExitToShell) => return,
+                Err(e) => {
+                    eprintln!("[nilix-install] Framebuffer GUI unavailable ({}), falling back to text installer", e);
+                    if force_fb {
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
     }
 
