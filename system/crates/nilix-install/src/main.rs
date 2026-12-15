@@ -11,8 +11,13 @@
 //!   6. Syncs and cleanly unmounts both filesystems.
 
 mod gpt;
+mod gzip;
+mod http;
 mod mkfs_ext2;
 mod mkfs_fat32;
+mod payload;
+mod sha256;
+mod tar;
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -34,6 +39,10 @@ struct InstallOptions {
     esp_mb: u64,
     boot_timeout: u32,
     target_boot_script: Option<PathBuf>,
+    profile: String,
+    pkgs: Option<Vec<String>>,
+    mirror: Option<String>,
+    payload_dir: Option<PathBuf>,
 }
 
 fn format_partition_path(disk_path: &str, part_num: u32) -> String {
@@ -83,6 +92,63 @@ fn validate_hostname(name: &str) -> Result<(), String> {
     {
         return Err("hostname must contain only ASCII alphanumeric, '-', or '.'".to_string());
     }
+    Ok(())
+}
+
+fn write_regular_file_confined(
+    target: &Path,
+    rel: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    let mut cur = target.to_path_buf();
+    let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if comps.is_empty() || comps.contains(&"..") || comps.contains(&".") {
+        return Err(format!("invalid confined config path '{}'", rel));
+    }
+    for parent in &comps[..comps.len() - 1] {
+        cur.push(parent);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing config write through symlink parent '{}'",
+                    cur.display()
+                ));
+            }
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "expected directory at '{}' before writing '{}'",
+                    cur.display(),
+                    rel
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)
+                    .map_err(|ce| format!("failed creating '{}': {}", cur.display(), ce))?;
+            }
+            Err(e) => return Err(format!("failed stat '{}': {}", cur.display(), e)),
+        }
+    }
+    cur.push(comps[comps.len() - 1]);
+    if let Ok(meta) = fs::symlink_metadata(&cur) {
+        if meta.file_type().is_dir() {
+            return Err(format!(
+                "refusing to overwrite directory '{}' with file",
+                cur.display()
+            ));
+        }
+        fs::remove_file(&cur)
+            .map_err(|e| format!("failed removing existing '{}': {}", cur.display(), e))?;
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&cur)
+        .map_err(|e| format!("failed creating '{}': {}", cur.display(), e))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("failed writing '{}': {}", cur.display(), e))?;
     Ok(())
 }
 
@@ -380,6 +446,13 @@ fn verify_gpt_guids_on_disk(disk_path: &str, layout: &gpt::GptLayout) -> Result<
 
 fn run_install(opts: &InstallOptions) -> Result<(), String> {
     validate_hostname(&opts.hostname)?;
+    if !payload::is_valid_profile(&opts.profile) {
+        return Err(format!(
+            "unsupported --profile '{}' (expected one of: {})",
+            opts.profile,
+            payload::VALID_PROFILES.join(", ")
+        ));
+    }
     verify_live_install_source()?;
     // Preflight optional `--target-boot-script` BEFORE erasing the target disk.
     let target_script_bytes: Option<Vec<u8>> = if let Some(ref script_src) = opts.target_boot_script
@@ -409,6 +482,25 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         None
     };
 
+    let live_version = read_live_version_id("/etc/os-release");
+    let effective_edition = payload::resolve_effective_edition(&opts.profile, opts.pkgs.as_deref());
+    let is_glibc = effective_edition != "live";
+
+    // Preflight and resolve hybrid Offline ISO / Online Netinst GNU/glibc payload
+    // BEFORE touching a single sector on the target disk.
+    let resolved_glibc_payload = if is_glibc {
+        Some(payload::resolve_glibc_payload(
+            &live_version,
+            &opts.profile,
+            &effective_edition,
+            opts.pkgs.as_deref(),
+            opts.payload_dir.as_deref(),
+            opts.mirror.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     let raw_disk_path = opts
         .disk
         .as_deref()
@@ -431,7 +523,7 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         ));
     }
 
-    // Preflight GPT, FAT32, Ext3 geometry, and ESP + live-rootfs capacity BEFORE writing any sector.
+    // Preflight GPT, FAT32, Ext3 geometry, and ESP + rootfs capacity BEFORE writing any sector.
     let (planned_esp_bytes, planned_root_bytes) = gpt::plan_gpt_sizes(disk_bytes, opts.esp_mb)
         .map_err(|e| format!("invalid partition layout for {}: {}", disk_path, e))?;
     let (usable_esp_clusters, esp_cluster_bytes) =
@@ -456,15 +548,20 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     }
     let (usable_blocks, usable_inodes) = mkfs_ext2::usable_capacity(planned_root_bytes)
         .map_err(|e| format!("invalid Root Ext3 geometry: {}", e))?;
-    let (need_blocks, need_inodes) = estimate_live_rootfs_usage()?;
+    let (need_blocks, need_inodes) = if is_glibc {
+        payload::estimated_edition_requirements(&effective_edition)
+    } else {
+        estimate_live_rootfs_usage()?
+    };
     let script_blocks = target_script_bytes
         .as_ref()
         .map(|b| (b.len() as u64).div_ceil(4096))
         .unwrap_or(0);
     if need_blocks + script_blocks > usable_blocks || need_inodes > usable_inodes {
         return Err(format!(
-            "planned root partition ({} MiB) is too small for live rootfs (need {} blocks / {} inodes, usable {} blocks / {} inodes)",
+            "planned root partition ({} MiB) is too small for {} rootfs (need {} blocks / {} inodes, usable {} blocks / {} inodes)",
             planned_root_bytes / (1024 * 1024),
+            effective_edition,
             need_blocks + script_blocks,
             need_inodes,
             usable_blocks,
@@ -472,12 +569,27 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         ));
     }
 
+    let pkgs_display = match opts.pkgs.as_deref() {
+        None => "(profile defaults)".to_string(),
+        Some([]) => "none".to_string(),
+        Some(list) => list.join(","),
+    };
+    let source_display = resolved_glibc_payload
+        .as_ref()
+        .map(payload::ResolvedPayload::describe)
+        .unwrap_or_else(|| "Live ISO rootfs".to_string());
+
     println!(
         "[nilix-install] Target disk: {} ({} MiB, {}-byte sectors)",
         disk_path,
         disk_bytes / (1024 * 1024),
         sector_size
     );
+    println!(
+        "[nilix-install] Profile    : {} (edition={}, pkgs={})",
+        opts.profile, effective_edition, pkgs_display
+    );
+    println!("[nilix-install] Source     : {}", source_display);
 
     // 1. Open target disk with O_EXCL (holding an unbroken exclusive whole-disk
     //    lease across preflight, GPT write, sync_all, and final BLKRRPART).
@@ -621,35 +733,45 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     }
 
     let install_result = (|| -> Result<(), String> {
-        // 4. Copy live FHS directories onto /target.
-        println!(
-            "[nilix-install] [4/6] Copying Nilix OS rootfs to {}...",
-            target.display()
-        );
-        let mut total_copied = 0usize;
-        for dir in [
-            "bin", "sbin", "usr", "lib", "lib64", "etc", "opt", "var", "root", "home",
-        ] {
-            let src = Path::new("/").join(dir);
-            if !src.exists() {
-                continue;
+        // 4. Populate rootfs onto `/target` (GNU/glibc payload OR Live rootfs).
+        let total_copied = if let Some(ref glibc_payload) = resolved_glibc_payload {
+            println!(
+                "[nilix-install] [4/6] Installing GNU/glibc 2.41 ({}) rootfs to {}...",
+                effective_edition,
+                target.display()
+            );
+            payload::install_glibc_payload(glibc_payload, target)?
+        } else {
+            println!(
+                "[nilix-install] [4/6] Copying Nilix OS rootfs to {}...",
+                target.display()
+            );
+            let mut copied = 0usize;
+            for dir in [
+                "bin", "sbin", "usr", "lib", "lib64", "etc", "opt", "var", "root", "home",
+            ] {
+                let src = Path::new("/").join(dir);
+                if !src.exists() {
+                    continue;
+                }
+                let dst = target.join(dir);
+                let skip: &[&str] = match dir {
+                    "etc" => &[
+                        "nilix/boot-script.sh",
+                        "hostname",
+                        "fstab",
+                        "os-release",
+                        "nilix-installed",
+                    ],
+                    "var" => &["log/nilix"],
+                    _ => &[],
+                };
+                let n = copy_tree_recursive(&src, &dst, skip)
+                    .map_err(|e| format!("failed copying /{}: {}", dir, e))?;
+                copied += n;
             }
-            let dst = target.join(dir);
-            let skip: &[&str] = match dir {
-                "etc" => &[
-                    "nilix/boot-script.sh",
-                    "hostname",
-                    "fstab",
-                    "os-release",
-                    "nilix-installed",
-                ],
-                "var" => &["log/nilix"],
-                _ => &[],
-            };
-            let n = copy_tree_recursive(&src, &dst, skip)
-                .map_err(|e| format!("failed copying /{}: {}", dir, e))?;
-            total_copied += n;
-        }
+            copied
+        };
         // Verify the copied init binary exists and is non-empty before writing boot config.
         let installed_init = target.join("sbin/nilix-init");
         let init_meta = fs::symlink_metadata(&installed_init).map_err(|e| {
@@ -672,6 +794,8 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
         // Recreate runtime/mountpoint directories on installed rootfs.
         for dir in [
             "dev",
+            "dev/pts",
+            "dev/shm",
             "proc",
             "sys",
             "tmp",
@@ -679,6 +803,7 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
             "mnt",
             "boot",
             "boot/efi",
+            "etc/nilix",
             "var/log/nilix",
             "var/run",
         ] {
@@ -687,70 +812,159 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
                 .map_err(|e| format!("failed creating {}: {}", p.display(), e))?;
         }
         let _ = fs::set_permissions(target.join("tmp"), fs::Permissions::from_mode(0o1777));
+        let _ = fs::set_permissions(target.join("dev/shm"), fs::Permissions::from_mode(0o1777));
 
-        // 5. Write installed system configuration.
+        // 5. Write installed system configuration (confined strictly inside `target`,
+        //    never following symlinks placed by an archive).
         println!(
-            "[nilix-install] [5/6] Writing installed system configuration ({} items copied)...",
+            "[nilix-install] [5/6] Writing installed system configuration ({} items installed)...",
             total_copied
         );
-        fs::write(target.join("etc/hostname"), format!("{}\n", opts.hostname))
-            .map_err(|e| format!("failed writing /etc/hostname: {}", e))?;
-        fs::write(
-            target.join("etc/nilix/network.conf"),
-            format!(
-                "# Nilix OS Installed Network Configuration\n\
-                 interface = eth0\n\
-                 address = 10.0.2.15/24\n\
-                 gateway = 10.0.2.2\n\
-                 dns = 10.0.2.3\n\
-                 hostname = {}\n",
-                opts.hostname
-            ),
-        )
-        .map_err(|e| format!("failed writing /etc/nilix/network.conf: {}", e))?;
-        let live_version = read_live_version_id("/etc/os-release");
-        fs::write(
-            target.join("etc/os-release"),
-            format!(
-                "NAME=\"Nilix OS\"\n\
-                 ID=nilix\n\
-                 VERSION=\"{v} (Installed)\"\n\
-                 VERSION_ID=\"{v}\"\n\
-                 PRETTY_NAME=\"Nilix OS {v} Installed x86_64\"\n",
-                v = live_version
-            ),
-        )
-        .map_err(|e| format!("failed writing /etc/os-release: {}", e))?;
-        fs::write(
-            target.join("etc/fstab"),
+        write_regular_file_confined(
+            target,
+            "etc/hostname",
+            format!("{}\n", opts.hostname).as_bytes(),
+            0o644,
+        )?;
+        let net_conf_is_regular = fs::symlink_metadata(target.join("etc/nilix/network.conf"))
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if !is_glibc || !net_conf_is_regular {
+            write_regular_file_confined(
+                target,
+                "etc/nilix/network.conf",
+                format!(
+                    "# Nilix OS Installed Network Configuration\n\
+                     interface = eth0\n\
+                     address = 10.0.2.15/24\n\
+                     gateway = 10.0.2.2\n\
+                     dns = 10.0.2.3\n\
+                     hostname = {}\n",
+                    opts.hostname
+                )
+                .as_bytes(),
+                0o644,
+            )?;
+        }
+        let os_rel_is_regular = fs::symlink_metadata(target.join("etc/os-release"))
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if !is_glibc || !os_rel_is_regular {
+            write_regular_file_confined(
+                target,
+                "etc/os-release",
+                format!(
+                    "NAME=\"Nilix OS\"\n\
+                     ID=nilix\n\
+                     VERSION=\"{v} (Installed)\"\n\
+                     VERSION_ID=\"{v}\"\n\
+                     PRETTY_NAME=\"Nilix OS {v} Installed x86_64\"\n",
+                    v = live_version
+                )
+                .as_bytes(),
+                0o644,
+            )?;
+        }
+        write_regular_file_confined(
+            target,
+            "etc/fstab",
             format!(
                 "# /etc/fstab — generated by nilix-install\n\
                  PARTUUID={}  /          ext3  rw,relatime  0 1\n\
                  PARTUUID={}  /boot/efi  vfat  rw,umask=0077  0 2\n",
                 root_uuid, esp_uuid
-            ),
-        )
-        .map_err(|e| format!("failed writing /etc/fstab: {}", e))?;
-        fs::write(
-            target.join("etc/nilix-installed"),
+            )
+            .as_bytes(),
+            0o644,
+        )?;
+        let pkgs_record = match opts.pkgs.as_deref() {
+            None => "default".to_string(),
+            Some([]) => "none".to_string(),
+            Some(list) => list.join(","),
+        };
+        write_regular_file_confined(
+            target,
+            "etc/nilix-installed",
             format!(
                 "disk={}\n\
                  esp_dev={}\n\
                  root_dev={}\n\
                  esp_partuuid={}\n\
                  root_partuuid={}\n\
-                 hostname={}\n",
-                disk_path, esp_dev, root_dev, esp_uuid, root_uuid, opts.hostname
-            ),
-        )
-        .map_err(|e| format!("failed writing /etc/nilix-installed: {}", e))?;
+                 hostname={}\n\
+                 profile={}\n\
+                 edition={}\n\
+                 pkgs={}\n",
+                disk_path,
+                esp_dev,
+                root_dev,
+                esp_uuid,
+                root_uuid,
+                opts.hostname,
+                opts.profile,
+                effective_edition,
+                pkgs_record
+            )
+            .as_bytes(),
+            0o644,
+        )?;
+        write_regular_file_confined(
+            target,
+            "etc/nilix/install-profile.conf",
+            format!(
+                "profile={}\n\
+                 edition={}\n\
+                 pkgs={}\n\
+                 source={}\n",
+                opts.profile, effective_edition, pkgs_record, source_display
+            )
+            .as_bytes(),
+            0o644,
+        )?;
+
+        // Respect customized CLI-only package selection (when user explicitly disabled
+        // both `wayland` and `x11` in the UEFI package selector): if the extracted
+        // edition includes a GUI desktop autostart script, back it up and switch to
+        // a clean GNU bash interactive CLI session.
+        if is_glibc && target_script_bytes.is_none() {
+            if let Some(ref pkg_list) = opts.pkgs {
+                let wants_gui = pkg_list.iter().any(|p| p == "wayland" || p == "x11");
+                if !wants_gui {
+                    let desktop_script = target.join("etc/nilix/boot-script.sh");
+                    let is_real_file = fs::symlink_metadata(&desktop_script)
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false);
+                    if is_real_file {
+                        if let Ok(text) = fs::read_to_string(&desktop_script) {
+                            if text.contains("weston")
+                                || text.contains("Xorg")
+                                || text.contains("nilix-glibc-desktop")
+                            {
+                                let backup =
+                                    target.join("etc/nilix/boot-script.sh.desktop-disabled");
+                                let _ = fs::rename(&desktop_script, &backup);
+                                let cli_script = "#!/bin/sh\n\
+                                    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
+                                    export HOME=/root\n\
+                                    export TERM=xterm-256color\n\
+                                    cd /root 2>/dev/null || cd /\n\
+                                    if [ -x /bin/bash ]; then exec /bin/bash -i; fi\n\
+                                    exec /usr/bin/nilix-sh\n";
+                                write_regular_file_confined(
+                                    target,
+                                    "etc/nilix/boot-script.sh",
+                                    cli_script.as_bytes(),
+                                    0o755,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(ref script_bytes) = target_script_bytes {
-            let script_dst = target.join("etc/nilix/boot-script.sh");
-            fs::write(&script_dst, script_bytes)
-                .map_err(|e| format!("failed installing target boot script: {}", e))?;
-            fs::set_permissions(&script_dst, fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("failed chmod target boot script: {}", e))?;
+            write_regular_file_confined(target, "etc/nilix/boot-script.sh", script_bytes, 0o755)?;
         }
 
         // 6. Mount ESP (FAT32) on /target/boot/efi and install bootloader + kernel + nilix.cfg.
@@ -846,6 +1060,16 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
     sys::sync_all();
 
     println!(
+        "[nilix-install] Installed profile={} edition={} pkgs={}",
+        opts.profile,
+        effective_edition,
+        match opts.pkgs.as_deref() {
+            None => "default".to_string(),
+            Some([]) => "none".to_string(),
+            Some(list) => list.join(","),
+        }
+    );
+    println!(
         "NILIX-INSTALL-COMPLETE disk={} esp={} root={} esp_partuuid={} root_partuuid={} hostname={}",
         disk_path, esp_dev, root_dev, esp_uuid, root_uuid, opts.hostname
     );
@@ -854,8 +1078,22 @@ fn run_install(opts: &InstallOptions) -> Result<(), String> {
 
 fn run_interactive(opts: &mut InstallOptions) -> Result<(), String> {
     println!("============================================================");
-    println!("  Nilix OS Interactive UEFI Disk Installer");
+    println!("  Nilix OS Interactive UEFI Disk Installer (GNU/glibc 2.41)");
     println!("============================================================");
+    let effective_edition = payload::resolve_effective_edition(&opts.profile, opts.pkgs.as_deref());
+    let pkgs_display = match opts.pkgs.as_deref() {
+        None => "(profile defaults)".to_string(),
+        Some([]) => "none".to_string(),
+        Some(list) => list.join(","),
+    };
+    println!(
+        "  Profile  : {} (edition: {})",
+        opts.profile, effective_edition
+    );
+    println!("  Packages : {}", pkgs_display);
+    if let Some(ref m) = opts.mirror {
+        println!("  Mirror   : {}", m);
+    }
     let disks = discover_disks();
     if disks.is_empty() {
         return Err("no eligible target disks (>= 64 MiB) detected".to_string());
@@ -893,6 +1131,31 @@ fn run_interactive(opts: &mut InstallOptions) -> Result<(), String> {
         }
     }
 
+    if effective_edition != "live" && opts.payload_dir.is_none() && opts.mirror.is_none() {
+        // Probe once for an offline ISO9660 payload or configured default mirror.
+        let has_default_source = payload::resolve_glibc_payload(
+            &read_live_version_id("/etc/os-release"),
+            &opts.profile,
+            &effective_edition,
+            opts.pkgs.as_deref(),
+            None,
+            None,
+        )
+        .is_ok();
+        if !has_default_source {
+            print!("No offline ISO payload or mirror detected. Netinst HTTP mirror URL (or blank for Live rootfs): ");
+            let _ = io::stdout().flush();
+            if let Some(Ok(line)) = lines.next() {
+                let trimmed = line.trim().trim_end_matches('/');
+                if trimmed.is_empty() {
+                    opts.profile = "live".to_string();
+                } else {
+                    opts.mirror = Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+
     print!(
         "WARNING: All data on {} will be erased. Type YES to proceed: ",
         opts.disk.as_deref().unwrap_or("")
@@ -912,7 +1175,11 @@ fn run_interactive(opts: &mut InstallOptions) -> Result<(), String> {
 fn print_usage() {
     println!("Usage:");
     println!("  nilix-install list");
-    println!("  nilix-install [--auto] --disk <dev> [--hostname <name>] [--esp-mb <mb>] [--boot-timeout <secs>] [--target-boot-script <path>]");
+    println!("  nilix-install [--from-cmdline] [--auto] --disk <dev> [--profile <live|glibc-base|glibc-x11|glibc-wayland|glibc-workstation>]");
+    println!("                [--pkgs <csv|none>] [--mirror <http://...>] [--payload-dir <dir>] [--hostname <name>]");
+    println!(
+        "                [--esp-mb <mb>] [--boot-timeout <secs>] [--target-boot-script <path>]"
+    );
 }
 
 fn main() {
@@ -936,7 +1203,47 @@ fn main() {
         esp_mb: DEFAULT_ESP_MB,
         boot_timeout: DEFAULT_BOOT_TIMEOUT,
         target_boot_script: None,
+        profile: "live".to_string(),
+        pkgs: None,
+        mirror: None,
+        payload_dir: None,
     };
+
+    // If `--from-cmdline` is passed, seed defaults from `/proc/cmdline` first so
+    // explicit CLI flags can still override them.
+    if args.iter().any(|a| a == "--from-cmdline") {
+        if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
+            match payload::parse_cmdline_install_spec(&cmdline) {
+                Ok(spec) => {
+                    if let Some(p) = spec.profile {
+                        opts.profile = p;
+                    }
+                    if spec.pkgs.is_some() {
+                        opts.pkgs = spec.pkgs;
+                    }
+                    if spec.disk.is_some() {
+                        opts.disk = spec.disk;
+                    }
+                    if spec.auto {
+                        opts.auto = true;
+                    }
+                    if spec.mirror.is_some() {
+                        opts.mirror = spec.mirror;
+                    }
+                    if let Some(h) = spec.hostname {
+                        opts.hostname = h;
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[nilix-install] invalid /proc/cmdline install directive: {}",
+                        e
+                    );
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
 
     let mut i = 0usize;
     while i < args.len() {
@@ -945,6 +1252,7 @@ fn main() {
                 print_usage();
                 return;
             }
+            "--from-cmdline" => {}
             "--auto" => opts.auto = true,
             "--disk" => {
                 i += 1;
@@ -954,6 +1262,48 @@ fn main() {
                     std::process::exit(2);
                 };
                 opts.disk = Some(v.clone());
+            }
+            "--profile" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("[nilix-install] --profile requires a profile name");
+                    print_usage();
+                    std::process::exit(2);
+                };
+                opts.profile = v.clone();
+            }
+            "--pkgs" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("[nilix-install] --pkgs requires a comma-separated list or 'none'");
+                    print_usage();
+                    std::process::exit(2);
+                };
+                match payload::parse_pkgs_csv(v) {
+                    Ok(list) => opts.pkgs = Some(list),
+                    Err(e) => {
+                        eprintln!("[nilix-install] {}", e);
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--mirror" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("[nilix-install] --mirror requires an http:// URL");
+                    print_usage();
+                    std::process::exit(2);
+                };
+                opts.mirror = Some(v.trim_end_matches('/').to_string());
+            }
+            "--payload-dir" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    eprintln!("[nilix-install] --payload-dir requires a directory path");
+                    print_usage();
+                    std::process::exit(2);
+                };
+                opts.payload_dir = Some(PathBuf::from(v));
             }
             "--hostname" => {
                 i += 1;
@@ -1012,6 +1362,19 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if opts.auto && opts.disk.is_none() {
+        let disks = discover_disks();
+        if disks.len() == 1 {
+            opts.disk = Some(disks[0].0.clone());
+        } else {
+            eprintln!(
+                "[nilix-install] --auto without --disk requires exactly 1 eligible disk (found {})",
+                disks.len()
+            );
+            std::process::exit(1);
+        }
     }
 
     if !opts.auto {

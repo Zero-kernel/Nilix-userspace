@@ -10,9 +10,22 @@ use crate::gpt::generate_guid_v4;
 const BLOCK_SIZE: u32 = 4096;
 const INODE_SIZE: u16 = 128;
 const BLOCKS_PER_GROUP: u32 = 32_768; // 8 * 4096 bits = 128 MiB per group
-const INODES_PER_GROUP: u32 = 2_048; // 64 blocks of 128-byte inodes per group
-const INODE_TABLE_BLOCKS: u32 = (INODES_PER_GROUP * INODE_SIZE as u32) / BLOCK_SIZE; // 64
+const DEFAULT_INODES_PER_GROUP: u32 = 2_048; // 64 blocks of 128-byte inodes per group
+const LARGE_INODES_PER_GROUP: u32 = 4_096; // 128 blocks/group for >= 256 MiB GNU/glibc rootfs
 const FIRST_NON_RESERVED_INO: u32 = 11;
+
+fn choose_inodes_per_group(num_groups: u32) -> (u32, u32) {
+    // Use 4,096 inodes/group (128 table blocks = 512 KiB/group) for 256 MiB..16 GiB
+    // partitions so multi-language GNU/glibc workstation installs (34k+ inodes) fit
+    // with ample headroom while staying within the 64 MiB kernel inode-table ceiling.
+    let ipg = if (2..=128).contains(&num_groups) {
+        LARGE_INODES_PER_GROUP
+    } else {
+        DEFAULT_INODES_PER_GROUP
+    };
+    let table_blocks = (ipg * INODE_SIZE as u32) / BLOCK_SIZE;
+    (ipg, table_blocks)
+}
 
 const EXT2_SUPER_MAGIC: u16 = 0xEF53;
 const EXT2_VALID_FS: u16 = 1;
@@ -76,7 +89,7 @@ const MAX_KERNEL_INODE_TABLE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Validate Ext3 partition geometry against formatter and Nilix kernel limits
 /// before writing GPT or touching any sector on disk.
-pub fn validate_ext3_geometry(part_bytes: u64) -> io::Result<(u32, u32)> {
+fn validate_ext3_geometry_full(part_bytes: u64) -> io::Result<(u32, u32, u32, u32)> {
     let mut total_blocks = u32::try_from(part_bytes / BLOCK_SIZE as u64)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Ext3 volume exceeds 16 TiB"))?;
     if total_blocks < 2048 {
@@ -87,18 +100,22 @@ pub fn validate_ext3_geometry(part_bytes: u64) -> io::Result<(u32, u32)> {
     }
 
     let mut num_groups = total_blocks.div_ceil(BLOCKS_PER_GROUP);
+    let (mut inodes_per_group, mut inode_table_blocks) = choose_inodes_per_group(num_groups);
     let bgdt_blocks = (num_groups * 32).div_ceil(BLOCK_SIZE);
-    let min_group_blocks = 1 + bgdt_blocks + 2 + INODE_TABLE_BLOCKS + 16;
+    let min_group_blocks = 1 + bgdt_blocks + 2 + inode_table_blocks + 16;
 
     // Drop any runt trailing block group that cannot hold its metadata + minimum data blocks.
     let tail_blocks = total_blocks - (num_groups - 1) * BLOCKS_PER_GROUP;
     if num_groups > 1 && tail_blocks < min_group_blocks {
         num_groups -= 1;
         total_blocks = num_groups * BLOCKS_PER_GROUP;
+        let pair = choose_inodes_per_group(num_groups);
+        inodes_per_group = pair.0;
+        inode_table_blocks = pair.1;
     }
 
     let inode_table_bytes = (num_groups as u64)
-        .saturating_mul(INODE_TABLE_BLOCKS as u64)
+        .saturating_mul(inode_table_blocks as u64)
         .saturating_mul(BLOCK_SIZE as u64);
     if inode_table_bytes > MAX_KERNEL_INODE_TABLE_BYTES {
         return Err(io::Error::new(
@@ -110,22 +127,28 @@ pub fn validate_ext3_geometry(part_bytes: u64) -> io::Result<(u32, u32)> {
         ));
     }
 
-    Ok((total_blocks, num_groups))
+    Ok((
+        total_blocks,
+        num_groups,
+        inodes_per_group,
+        inode_table_blocks,
+    ))
 }
 
 /// Return conservative `(usable_4k_blocks, usable_inodes)` available on an
 /// Ext3 filesystem formatted by [`format_ext2`] (after superblock, BGDT, bitmaps,
 /// inode tables, root/lost+found, and the 4 MiB internal JBD2 journal).
 pub fn usable_capacity(part_bytes: u64) -> io::Result<(u64, u64)> {
-    let (total_blocks, num_groups) = validate_ext3_geometry(part_bytes)?;
+    let (total_blocks, num_groups, inodes_per_group, inode_table_blocks) =
+        validate_ext3_geometry_full(part_bytes)?;
     let bgdt_blocks = (num_groups * 32).div_ceil(BLOCK_SIZE);
-    let per_group_overhead = 1u64 + bgdt_blocks as u64 + 2 + INODE_TABLE_BLOCKS as u64;
+    let per_group_overhead = 1u64 + bgdt_blocks as u64 + 2 + inode_table_blocks as u64;
     let total_overhead = (num_groups as u64)
         .saturating_mul(per_group_overhead)
         .saturating_add(1024 + 1 + 2); // 4 MiB journal (1024) + indirect (1) + root/lost+found (2)
     let usable_blocks = (total_blocks as u64).saturating_sub(total_overhead);
     let usable_inodes = (num_groups as u64)
-        .saturating_mul(INODES_PER_GROUP as u64)
+        .saturating_mul(inodes_per_group as u64)
         .saturating_sub(11);
     Ok((usable_blocks, usable_inodes))
 }
@@ -133,9 +156,10 @@ pub fn usable_capacity(part_bytes: u64) -> io::Result<(u64, u64)> {
 /// Format a partition (or image file) of length `part_bytes` as Ext3 (4 KiB blocks,
 /// 4 MiB internal JBD2 journal on inode 8).
 pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<()> {
-    let (total_blocks, num_groups) = validate_ext3_geometry(part_bytes)?;
+    let (total_blocks, num_groups, inodes_per_group, inode_table_blocks) =
+        validate_ext3_geometry_full(part_bytes)?;
     let bgdt_blocks = (num_groups * 32).div_ceil(BLOCK_SIZE);
-    let total_inodes = num_groups * INODES_PER_GROUP;
+    let total_inodes = num_groups * inodes_per_group;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
@@ -165,7 +189,7 @@ pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<
         let bb_blk = start_blk + 1 + bgdt_blocks;
         let ib_blk = bb_blk + 1;
         let it_blk = ib_blk + 1;
-        let meta_blocks = 1 + bgdt_blocks + 2 + INODE_TABLE_BLOCKS;
+        let meta_blocks = 1 + bgdt_blocks + 2 + inode_table_blocks;
         let extra_data_blocks = if g == 0 { 2 + JOURNAL_TOTAL_BLOCKS } else { 0 }; // root dir + lost+found + JBD2 journal (1024 data + 1 indirect)
         let used_blocks = meta_blocks + extra_data_blocks;
         if used_blocks >= blocks {
@@ -177,9 +201,9 @@ pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<
         let free_blocks = (blocks - used_blocks) as u16;
         let (free_inodes, used_dirs) = if g == 0 {
             // Inodes 1..=10 reserved + inode 11 (/lost+found) allocated => 11 used.
-            ((INODES_PER_GROUP - 11) as u16, 2u16)
+            ((inodes_per_group - 11) as u16, 2u16)
         } else {
-            (INODES_PER_GROUP as u16, 0u16)
+            (inodes_per_group as u16, 0u16)
         };
         total_free_blocks += free_blocks as u32;
         total_free_inodes += free_inodes as u32;
@@ -208,7 +232,7 @@ pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<
     sb[28..32].copy_from_slice(&2u32.to_le_bytes()); // s_log_frag_size = 2
     sb[32..36].copy_from_slice(&BLOCKS_PER_GROUP.to_le_bytes()); // s_blocks_per_group
     sb[36..40].copy_from_slice(&BLOCKS_PER_GROUP.to_le_bytes()); // s_frags_per_group
-    sb[40..44].copy_from_slice(&INODES_PER_GROUP.to_le_bytes()); // s_inodes_per_group
+    sb[40..44].copy_from_slice(&inodes_per_group.to_le_bytes()); // s_inodes_per_group
     sb[44..48].copy_from_slice(&0u32.to_le_bytes()); // s_mtime
     sb[48..52].copy_from_slice(&now.to_le_bytes()); // s_wtime
     sb[52..54].copy_from_slice(&0u16.to_le_bytes()); // s_mnt_count
@@ -286,14 +310,14 @@ pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<
                 set_bit(&mut imap, bit);
             }
         }
-        for bit in (INODES_PER_GROUP as usize)..(BLOCK_SIZE as usize * 8) {
+        for bit in (inodes_per_group as usize)..(BLOCK_SIZE as usize * 8) {
             set_bit(&mut imap, bit);
         }
         part.write_all(&imap)?;
 
         // 5. Inode table (zeroed; group 0 populates inode 2 `/`, inode 8 `.journal`, inode 11 `/lost+found`).
         if g_idx == 0 {
-            let root_data_blk = g.it_blk + INODE_TABLE_BLOCKS;
+            let root_data_blk = g.it_blk + inode_table_blocks;
             let lf_data_blk = root_data_blk + 1;
             let journal_first_blk = lf_data_blk + 1;
             let journal_indirect_blk = journal_first_blk + JOURNAL_DATA_BLOCKS;
@@ -336,7 +360,7 @@ pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<
                 lf_data_blk,
             );
             part.write_all(&first_it_block)?;
-            for _ in 1..INODE_TABLE_BLOCKS {
+            for _ in 1..inode_table_blocks {
                 part.write_all(&zero_block)?;
             }
 
@@ -402,7 +426,7 @@ pub fn format_ext2(part: &mut File, part_bytes: u64, label: &str) -> io::Result<
             }
             part.write_all(&ind)?;
         } else {
-            for _ in 0..INODE_TABLE_BLOCKS {
+            for _ in 0..inode_table_blocks {
                 part.write_all(&zero_block)?;
             }
         }

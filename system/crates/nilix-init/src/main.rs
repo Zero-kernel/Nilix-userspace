@@ -860,9 +860,43 @@ fn parse_shebang(script: &Path) -> Option<(PathBuf, Option<String>)> {
     }
 }
 
+fn detect_cmdline_installer_mode() -> Option<bool> {
+    // Only auto-launch `nilix-install` from a booted Live ISO (`root=live`,
+    // `/etc` is a real directory rather than a `/mnt/etc` symlink, not already
+    // marked `/etc/nilix-installed`, and `/sbin/nilix-install` exists).
+    let etc_meta = fs::symlink_metadata("/etc").ok()?;
+    if etc_meta.file_type().is_symlink() || !etc_meta.file_type().is_dir() {
+        return None;
+    }
+    if Path::new("/etc/nilix-installed").exists() || !Path::new("/sbin/nilix-install").is_file() {
+        return None;
+    }
+    let cmdline = fs::read_to_string("/proc/cmdline").ok()?;
+    let mut is_live = false;
+    let mut has_install = false;
+    let mut is_auto = false;
+    for tok in cmdline.split_ascii_whitespace() {
+        if tok == "root=live" {
+            is_live = true;
+        } else if let Some(val) = tok.strip_prefix("nilix.install=") {
+            if !val.is_empty() {
+                has_install = true;
+            }
+        } else if let Some(val) = tok.strip_prefix("nilix.auto=") {
+            is_auto = matches!(val, "1" | "true" | "yes");
+        }
+    }
+    if is_live && has_install {
+        Some(is_auto)
+    } else {
+        None
+    }
+}
+
 fn spawn_session_child(
     boot_script: Option<&Path>,
     shell_override: Option<&Path>,
+    allow_cmdline_installer: bool,
 ) -> Option<(Child, bool)> {
     if let Some(script) = boot_script {
         if script.exists() {
@@ -891,6 +925,29 @@ fn spawn_session_child(
                     eprintln!(
                         "[nilix-init] failed to launch boot script {}: {}",
                         script.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
+
+    if allow_cmdline_installer && shell_override.is_none() {
+        if let Some(is_auto) = detect_cmdline_installer_mode() {
+            let mut cmd = Command::new("/sbin/nilix-install");
+            cmd.arg("--from-cmdline");
+            match cmd.spawn() {
+                Ok(child) => {
+                    println!(
+                        "[nilix-init] launched /sbin/nilix-install --from-cmdline (pid={}, auto={})",
+                        child.id(),
+                        is_auto
+                    );
+                    return Some((child, is_auto));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[nilix-init] failed to launch /sbin/nilix-install --from-cmdline: {}",
                         e
                     );
                 }
@@ -1073,9 +1130,11 @@ fn main() {
             boot_ready = true;
             println!("NILIX-INIT-READY");
             if effective_script.is_some() || cfg.shell_path.is_some() || sys::pid() == 1 {
-                if let Some((child, is_script)) =
-                    spawn_session_child(effective_script.as_deref(), cfg.shell_path.as_deref())
-                {
+                if let Some((child, is_script)) = spawn_session_child(
+                    effective_script.as_deref(),
+                    cfg.shell_path.as_deref(),
+                    sys::pid() == 1,
+                ) {
                     let pid = child.id() as i32;
                     // Drop the Child handle without waiting; our unified waitpid(-1) loop reaps it.
                     core::mem::forget(child);
@@ -1114,7 +1173,7 @@ fn main() {
                     } else if !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
                         // Respawn interactive shell unless shutting down.
                         if let Some((child, false)) =
-                            spawn_session_child(None, cfg.shell_path.as_deref())
+                            spawn_session_child(None, cfg.shell_path.as_deref(), false)
                         {
                             let pid = child.id() as i32;
                             core::mem::forget(child);
