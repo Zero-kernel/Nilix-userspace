@@ -1084,6 +1084,29 @@ pub fn run_install_with_progress(
             .as_bytes(),
             0o644,
         )?;
+        // Record exact retention budget derived from the actual installed ESP size.
+        let installed_keep_gens: usize = if esp_mb >= 256 {
+            5
+        } else if esp_mb >= 128 {
+            3
+        } else {
+            2
+        };
+        write_regular_file_confined(
+            target,
+            "etc/nilix/kernel.toml",
+            format!(
+                "# Nilix OS Rolling Kernel Policy (configured by nilix-install for {} MiB ESP)\n\
+                 channel = \"rolling\"\n\
+                 userspace_channel = \"verified\"\n\
+                 keep_generations = {}\n\
+                 auto_rollback = true\n\
+                 boot_tries = 3\n",
+                esp_mb, installed_keep_gens
+            )
+            .as_bytes(),
+            0o644,
+        )?;
         let pkgs_record = match opts.pkgs.as_deref() {
             None => "default".to_string(),
             Some([]) => "none".to_string(),

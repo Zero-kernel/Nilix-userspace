@@ -496,7 +496,7 @@ impl LocalKernelState {
         })
     }
 
-    fn save(&self, state_dir: &Path) -> Result<(), String> {
+    fn stage_save(&self, state_dir: &Path) -> Result<PathBuf, String> {
         fs::create_dir_all(state_dir)
             .map_err(|e| format!("failed creating {}: {}", state_dir.display(), e))?;
         let mut out = String::new();
@@ -569,10 +569,14 @@ impl LocalKernelState {
         out.push_str("  ]\n");
         out.push_str("}\n");
 
-        let dst = state_dir.join("index.json");
         let tmp = state_dir.join("index.json.tmp");
         write_file_synced(&tmp, out.as_bytes())?;
-        fs::rename(&tmp, &dst).map_err(|e| {
+        Ok(tmp)
+    }
+
+    fn commit_staged_save(tmp: &Path, state_dir: &Path) -> Result<(), String> {
+        let dst = state_dir.join("index.json");
+        fs::rename(tmp, &dst).map_err(|e| {
             format!(
                 "failed renaming {} -> {}: {}",
                 tmp.display(),
@@ -580,6 +584,11 @@ impl LocalKernelState {
                 e
             )
         })
+    }
+
+    fn save(&self, state_dir: &Path) -> Result<(), String> {
+        let tmp = self.stage_save(state_dir)?;
+        Self::commit_staged_save(&tmp, state_dir)
     }
 
     fn known_good(&self) -> Option<&GenerationRecord> {
@@ -656,38 +665,47 @@ pub fn keep_generations_for_esp_mb(esp_mb: u64) -> usize {
 
 /// Convert `statvfs` total data-cluster bytes to nominal ESP MiB.
 ///
-/// FAT32 `statvfs.f_blocks` excludes reserved sectors and FAT tables, so a
-/// formatted 256 MiB ESP reports ~251–254 MiB and a 128 MiB ESP reports ~126 MiB.
-/// Rounding up to the nearest 16 MiB boundary aligns `statvfs` with the nominal
-/// partition geometry used by image builders and `nilix-install`.
+/// FAT32 `statvfs.f_blocks` excludes reserved sectors and FAT tables (~1–2.5%
+/// of partition size on 36–512 MiB ESPs). Scaling by 1.025 compensates for that
+/// FAT32 metadata overhead without bumping custom sizes like 120 MiB (~119 MiB
+/// usable -> 122 MiB) across the 128 MiB threshold.
 pub fn nominal_esp_mb_from_statvfs_bytes(total_bytes: u64) -> u64 {
     if total_bytes == 0 {
         return 0;
     }
-    const ALIGN_BYTES: u64 = 16 * 1024 * 1024;
-    let rounded = total_bytes
-        .saturating_add(ALIGN_BYTES - 1)
-        .saturating_div(ALIGN_BYTES)
-        .saturating_mul(16);
-    rounded.max(1)
+    const MIB: u64 = 1024 * 1024;
+    let compensated = total_bytes.saturating_mul(1025) / 1000;
+    compensated
+        .saturating_add(MIB / 2)
+        .saturating_div(MIB)
+        .max(1)
 }
 
-fn parse_kernel_toml_keep_generations(config_path: &Path) -> Option<usize> {
+fn parse_kernel_toml_usize(config_path: &Path, key: &str) -> Option<usize> {
     let raw = fs::read_to_string(config_path).ok()?;
     for raw_line in raw.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
-        if let Some(rest) = line.strip_prefix("keep_generations") {
+        if let Some(rest) = line.strip_prefix(key) {
             let rest = rest.trim_start();
             if let Some(val_str) = rest.strip_prefix('=') {
                 if let Ok(n) = val_str.trim().parse::<usize>() {
-                    if (1..=MAX_BOOT_ENTRIES).contains(&n) {
-                        return Some(n);
-                    }
+                    return Some(n);
                 }
             }
         }
     }
     None
+}
+
+fn parse_kernel_toml_keep_generations(config_path: &Path) -> Option<usize> {
+    parse_kernel_toml_usize(config_path, "keep_generations")
+        .filter(|&n| (1..=MAX_BOOT_ENTRIES).contains(&n))
+}
+
+fn parse_kernel_toml_boot_tries(config_path: &Path) -> Option<u8> {
+    parse_kernel_toml_usize(config_path, "boot_tries")
+        .filter(|&n| (1..=9).contains(&n))
+        .map(|n| n as u8)
 }
 
 fn write_file_synced(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -1447,6 +1465,61 @@ fn atomic_install_boot_config(
     })
 }
 
+/// Stage and sync `index.json.tmp` BEFORE touching the ESP boot menu, then
+/// install `\loader\nilix.cfg` and commit `index.json`. If committing the state
+/// index fails after updating the ESP, restore the prior ESP config and tries.
+fn install_boot_config_and_commit_state(
+    paths: &CommonPaths,
+    state: &LocalKernelState,
+    cfg_text: &str,
+    tries_action: BootTriesAction<'_>,
+) -> Result<(), String> {
+    let loader_dir = paths.esp_dir.join("loader");
+    let cfg_path = loader_dir.join("nilix.cfg");
+    let tries_path = loader_dir.join("boot-tries.cfg");
+    let tries_bak = loader_dir.join("boot-tries.cfg.bak");
+
+    let prev_cfg = fs::read(&cfg_path).ok();
+    let prev_tries = fs::read(&tries_path).ok();
+    let prev_tries_bak = fs::read(&tries_bak).ok();
+
+    // 1. Write & sync candidate state index first so a read-only/full state FS
+    //    fails before mutating the ESP boot default.
+    let staged_tmp = state.stage_save(&paths.state_dir)?;
+
+    // 2. Atomically switch ESP boot menu (+ tries).
+    if let Err(e) = atomic_install_boot_config(&paths.esp_dir, cfg_text, tries_action) {
+        let _ = fs::remove_file(&staged_tmp);
+        return Err(e);
+    }
+
+    // 3. Commit candidate state index; restore prior ESP state if rename fails.
+    if let Err(e) = LocalKernelState::commit_staged_save(&staged_tmp, &paths.state_dir) {
+        let _ = fs::remove_file(&staged_tmp);
+        if let Some(ref old_cfg) = prev_cfg {
+            let _ = write_file_synced(&cfg_path, old_cfg);
+        }
+        match prev_tries {
+            Some(ref old_tries) => {
+                let _ = write_file_synced(&tries_path, old_tries);
+            }
+            None => {
+                let _ = fs::remove_file(&tries_path);
+            }
+        }
+        match prev_tries_bak {
+            Some(ref old_bak) => {
+                let _ = write_file_synced(&tries_bak, old_bak);
+            }
+            None => {
+                let _ = fs::remove_file(&tries_bak);
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Runtime `/proc/cmdline` inspection & CLI options
 // ============================================================================
@@ -1564,6 +1637,13 @@ impl CommonPaths {
             return cfg_keep.max(1);
         }
         keep_generations_for_esp_mb(self.effective_esp_mb())
+    }
+
+    fn effective_boot_tries(&self, tries_override: Option<u8>) -> u8 {
+        tries_override
+            .or_else(|| parse_kernel_toml_boot_tries(&self.config_path))
+            .unwrap_or(DEFAULT_BOOT_TRIES)
+            .clamp(1, 9)
     }
 }
 
@@ -2010,14 +2090,13 @@ fn cmd_update(
     state.last_sequence = verified.sequence;
     state.next_gen_seq = seq.saturating_add(1);
 
-    // Render & atomically install `\loader\nilix.cfg` (+ `.bak` + `boot-tries.cfg`).
+    // Render, stage state index, install ESP config, and commit state atomically.
     let cfg_text = render_schema_v2_boot_cfg(&state, &new_id, &effective_kg_id)?;
     let tries_action = match tries_pair {
         Some((id, count)) => BootTriesAction::Write(id, count),
         None => BootTriesAction::Remove,
     };
-    atomic_install_boot_config(&paths.esp_dir, &cfg_text, tries_action)?;
-    state.save(&paths.state_dir)?;
+    install_boot_config_and_commit_state(paths, &state, &cfg_text, tries_action)?;
 
     println!(
         "Staged kernel generation {} (version={}, role={}, sha256={}...)",
@@ -2067,8 +2146,7 @@ fn cmd_confirm(
             None => (kg_id.clone(), BootTriesAction::Remove),
         };
         let cfg_text = render_schema_v2_boot_cfg(&state, &def_id, &kg_id)?;
-        atomic_install_boot_config(&paths.esp_dir, &cfg_text, tries_action)?;
-        state.save(&paths.state_dir)?;
+        install_boot_config_and_commit_state(paths, &state, &cfg_text, tries_action)?;
         println!(
             "Confirmed rollback on {}: marked {} as tainted (changed={})",
             kg_id, failed_id, changed
@@ -2112,8 +2190,7 @@ fn cmd_confirm(
     state.generations[target_idx].tries = 0;
 
     let cfg_text = render_schema_v2_boot_cfg(&state, &running_id, &running_id)?;
-    atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::Remove)?;
-    state.save(&paths.state_dir)?;
+    install_boot_config_and_commit_state(paths, &state, &cfg_text, BootTriesAction::Remove)?;
 
     println!("Confirmed generation {} as new known-good.", running_id);
     Ok(())
@@ -2228,8 +2305,7 @@ fn cmd_rollback(paths: &CommonPaths, target_override: Option<&str>) -> Result<()
     }
 
     let cfg_text = render_schema_v2_boot_cfg(&state, &target_id, &target_id)?;
-    atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::Remove)?;
-    state.save(&paths.state_dir)?;
+    install_boot_config_and_commit_state(paths, &state, &cfg_text, BootTriesAction::Remove)?;
 
     println!(
         "Rolled back default boot entry to generation {}.",
@@ -2284,13 +2360,12 @@ fn run_gc_internal(
     let mut failed_removals: Vec<String> = Vec::new();
     for id in &remove_ids {
         let dir = paths.esp_dir.join("nilix/gen").join(id);
-        if dir.exists() {
-            match fs::remove_dir_all(&dir) {
-                Ok(()) => actually_removed.push(id.clone()),
-                Err(e) => failed_removals.push(format!("{} ({}): {}", id, dir.display(), e)),
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => actually_removed.push(id.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                actually_removed.push(id.clone());
             }
-        } else {
-            actually_removed.push(id.clone());
+            Err(e) => failed_removals.push(format!("{} ({}): {}", id, dir.display(), e)),
         }
     }
 
@@ -2305,13 +2380,15 @@ fn run_gc_internal(
                 .map(|g| g.id.clone())
                 .unwrap_or_else(|| kg_id.clone());
             let cfg_text = render_schema_v2_boot_cfg(state, &def_id, &kg_id)?;
-            atomic_install_boot_config(
-                &paths.esp_dir,
+            install_boot_config_and_commit_state(
+                paths,
+                state,
                 &cfg_text,
                 BootTriesAction::PreserveExisting,
             )?;
+        } else {
+            state.save(&paths.state_dir)?;
         }
-        state.save(&paths.state_dir)?;
     }
 
     if !failed_removals.is_empty() {
@@ -2373,9 +2450,10 @@ fn cmd_channel(paths: &CommonPaths, new_channel: Option<&str>) -> Result<(), Str
             state.channel = ch.to_string();
             state.save(&paths.state_dir)?;
             let keep_gens = paths.effective_keep_generations(None);
+            let boot_tries = paths.effective_boot_tries(None);
             let toml = format!(
-                "# Nilix OS Kernel Channel Configuration\nchannel = \"{}\"\nuserspace_channel = \"{}\"\nkeep_generations = {}\n",
-                state.channel, state.userspace_channel, keep_gens
+                "# Nilix OS Kernel Channel Configuration\nchannel = \"{}\"\nuserspace_channel = \"{}\"\nkeep_generations = {}\nauto_rollback = true\nboot_tries = {}\n",
+                state.channel, state.userspace_channel, keep_gens, boot_tries
             );
             let _ = write_file_synced(&paths.config_path, toml.as_bytes());
             println!("Kernel channel set to '{}'.", ch);
@@ -2442,8 +2520,7 @@ fn migrate_legacy_esp_into_state(
     state.next_gen_seq = 2;
 
     let cfg_text = render_schema_v2_boot_cfg(state, &gen_id, &gen_id)?;
-    atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::Remove)?;
-    state.save(&paths.state_dir)?;
+    install_boot_config_and_commit_state(paths, state, &cfg_text, BootTriesAction::Remove)?;
     Ok(())
 }
 
@@ -2504,7 +2581,7 @@ pub fn run_kernel_cli(args: &[String]) -> i32 {
     let mut explicit_pkg: Option<PathBuf> = None;
     let mut explicit_key: Option<PathBuf> = None;
     let mut channel_override: Option<String> = None;
-    let mut tries: u8 = DEFAULT_BOOT_TRIES;
+    let mut tries_override: Option<u8> = None;
     let mut allow_downgrade = false;
     let mut keep_override: Option<usize> = None;
     let mut gen_override: Option<String> = None;
@@ -2618,7 +2695,7 @@ pub fn run_kernel_cli(args: &[String]) -> i32 {
             "--tries" => {
                 i += 1;
                 match args.get(i).and_then(|v| v.parse::<u8>().ok()) {
-                    Some(t) if (1..=9).contains(&t) => tries = t,
+                    Some(t) if (1..=9).contains(&t) => tries_override = Some(t),
                     _ => {
                         eprintln!("nilixctl kernel: --tries must be 1..=9");
                         return 2;
@@ -2657,16 +2734,19 @@ pub fn run_kernel_cli(args: &[String]) -> i32 {
         "list" => cmd_list(&paths),
         "status" => cmd_status(&paths),
         "update" => match index_src.as_deref() {
-            Some(idx) => cmd_update(
-                &paths,
-                idx,
-                sig_src.as_deref(),
-                explicit_pkg.as_deref(),
-                explicit_key.as_deref(),
-                channel_override.as_deref(),
-                tries,
-                allow_downgrade,
-            ),
+            Some(idx) => {
+                let effective_tries = paths.effective_boot_tries(tries_override);
+                cmd_update(
+                    &paths,
+                    idx,
+                    sig_src.as_deref(),
+                    explicit_pkg.as_deref(),
+                    explicit_key.as_deref(),
+                    channel_override.as_deref(),
+                    effective_tries,
+                    allow_downgrade,
+                )
+            }
             None => Err("update requires --index <path|url>".to_string()),
         },
         "confirm" => cmd_confirm(
@@ -2823,20 +2903,22 @@ mod tests {
 
     #[test]
     fn fat32_statvfs_nominal_rounding_and_kernel_toml_policy() {
-        // Formatted 256 MiB FAT32 reports ~251-254 MiB data clusters -> nominal 256 MiB -> keep=5.
-        assert_eq!(nominal_esp_mb_from_statvfs_bytes(251 * 1024 * 1024), 256);
+        // Formatted 256 MiB FAT32 reports ~251-254 MiB data clusters -> keep=5.
         assert_eq!(
             keep_generations_for_esp_mb(nominal_esp_mb_from_statvfs_bytes(251 * 1024 * 1024)),
             5
         );
-        // Formatted 128 MiB FAT32 reports ~126 MiB -> nominal 128 MiB -> keep=3.
-        assert_eq!(nominal_esp_mb_from_statvfs_bytes(126 * 1024 * 1024), 128);
+        // Formatted 128 MiB FAT32 reports ~126 MiB -> keep=3.
         assert_eq!(
             keep_generations_for_esp_mb(nominal_esp_mb_from_statvfs_bytes(126 * 1024 * 1024)),
             3
         );
-        // Formatted 48 MiB FAT32 reports ~47 MiB -> nominal 48 MiB -> keep=2.
-        assert_eq!(nominal_esp_mb_from_statvfs_bytes(47 * 1024 * 1024), 48);
+        // Custom 120 MiB FAT32 reports ~119 MiB -> stays < 128 MiB -> keep=2!
+        assert_eq!(
+            keep_generations_for_esp_mb(nominal_esp_mb_from_statvfs_bytes(119 * 1024 * 1024)),
+            2
+        );
+        // Formatted 48 MiB FAT32 reports ~47 MiB -> keep=2.
         assert_eq!(
             keep_generations_for_esp_mb(nominal_esp_mb_from_statvfs_bytes(47 * 1024 * 1024)),
             2
@@ -2848,21 +2930,31 @@ mod tests {
         let toml_path = base.join("kernel.toml");
         fs::write(
             &toml_path,
-            "# policy\nchannel = \"rolling\"\nkeep_generations = 5 # nominal 256 MiB\n",
+            "# policy\nchannel = \"rolling\"\nkeep_generations = 5 # nominal 256 MiB\nboot_tries = 1\n",
         )
         .unwrap();
         assert_eq!(parse_kernel_toml_keep_generations(&toml_path), Some(5));
+        assert_eq!(parse_kernel_toml_boot_tries(&toml_path), Some(1));
         let paths = CommonPaths {
             esp_dir: base.clone(),
             esp_explicit: true,
             state_dir: base.clone(),
             keys_dir: base.clone(),
-            config_path: toml_path,
+            config_path: toml_path.clone(),
             esp_mb_override: None,
             cmdline_override: None,
         };
         assert_eq!(paths.effective_keep_generations(None), 5);
         assert_eq!(paths.effective_keep_generations(Some(2)), 2);
+        assert_eq!(paths.effective_boot_tries(None), 1);
+        assert_eq!(paths.effective_boot_tries(Some(4)), 4);
+
+        // Changing channel must preserve both keep_generations and boot_tries.
+        cmd_channel(&paths, Some("stable")).unwrap();
+        let updated_toml = fs::read_to_string(&toml_path).unwrap();
+        assert!(updated_toml.contains("channel = \"stable\""));
+        assert!(updated_toml.contains("keep_generations = 5"));
+        assert!(updated_toml.contains("boot_tries = 1"));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3155,6 +3247,46 @@ mod tests {
         assert!(cfg.contains("default g0003\n"));
         assert!(cfg.contains("known_good g0002\n"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn state_save_failure_leaves_esp_boot_config_untouched() {
+        let base = std::env::temp_dir().join(format!("nilixctl-stage-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let esp = base.join("esp");
+        fs::create_dir_all(esp.join("loader")).unwrap();
+        // Use a regular file as state_dir so creating `index.json.tmp` fails deterministically!
+        let bad_state_dir = base.join("not-a-dir");
+        fs::write(&bad_state_dir, b"blocker").unwrap();
+
+        let orig_cfg = "schema 2\ndefault g0001\nknown_good g0001\n";
+        fs::write(esp.join("loader/nilix.cfg"), orig_cfg).unwrap();
+
+        let paths = CommonPaths {
+            esp_dir: esp.clone(),
+            esp_explicit: true,
+            state_dir: bad_state_dir,
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(256),
+            cmdline_override: None,
+        };
+        let st = LocalKernelState::default_empty();
+        assert!(install_boot_config_and_commit_state(
+            &paths,
+            &st,
+            "schema 2\ndefault g0002\n",
+            BootTriesAction::Write("g0002", 3),
+        )
+        .is_err());
+
+        // ESP config and tries must be completely untouched!
+        assert_eq!(
+            fs::read_to_string(esp.join("loader/nilix.cfg")).unwrap(),
+            orig_cfg
+        );
+        assert!(!esp.join("loader/boot-tries.cfg").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }
