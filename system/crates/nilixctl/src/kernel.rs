@@ -630,40 +630,46 @@ extern "C" {
 
 const LOCK_EX: i32 = 2;
 
-struct EspLockGuard {
+struct DirLockGuard {
     _file: File,
 }
 
-/// Acquire an exclusive advisory lock for mutating operations on the same ESP
-/// so concurrent `update`, `gc`, `confirm`, `rollback`, and `migrate` serialize.
-fn acquire_esp_lock(esp_dir: &Path) -> Result<EspLockGuard, String> {
-    let loader_dir = esp_dir.join("loader");
-    fs::create_dir_all(&loader_dir)
-        .map_err(|e| format!("failed creating {}: {}", loader_dir.display(), e))?;
-    let lock_path = loader_dir.join(".nilix-kernel.lock");
+/// Acquire an exclusive advisory lock inside `dir` so concurrent mutating
+/// `nilixctl kernel` commands serialize cleanly.
+fn acquire_dir_lock(dir: &Path, lock_name: &str) -> Result<DirLockGuard, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("failed creating {}: {}", dir.display(), e))?;
+    let lock_path = dir.join(lock_name);
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(&lock_path)
-        .map_err(|e| format!("failed opening ESP lock {}: {}", lock_path.display(), e))?;
+        .map_err(|e| format!("failed opening lock {}: {}", lock_path.display(), e))?;
     let fd = file.as_raw_fd();
     loop {
         let rc = unsafe { flock(fd, LOCK_EX) };
         if rc == 0 {
-            return Ok(EspLockGuard { _file: file });
+            return Ok(DirLockGuard { _file: file });
         }
         let err = std::io::Error::last_os_error();
         if err.kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
         return Err(format!(
-            "failed acquiring exclusive ESP lock {}: {}",
+            "failed acquiring exclusive lock {}: {}",
             lock_path.display(),
             err
         ));
     }
+}
+
+fn acquire_state_lock(state_dir: &Path) -> Result<DirLockGuard, String> {
+    acquire_dir_lock(state_dir, ".nilix-kernel.lock")
+}
+
+fn acquire_esp_lock(esp_dir: &Path) -> Result<DirLockGuard, String> {
+    acquire_dir_lock(&esp_dir.join("loader"), ".nilix-kernel.lock")
 }
 
 fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -691,13 +697,13 @@ fn collect_boot_cfg_referenced_gens(esp_dir: &Path) -> Result<BTreeSet<String>, 
                 if let Some(rest) = line.strip_prefix(prefix) {
                     if let Some(tok) = rest.split_ascii_whitespace().next() {
                         if !tok.is_empty() {
-                            ids.insert(tok.to_string());
+                            ids.insert(tok.to_ascii_lowercase());
                         }
                     }
                 }
             }
             if let Some(rest) = line.strip_prefix("kernel ") {
-                let norm = rest.trim().replace('\\', "/");
+                let norm = rest.trim().replace('\\', "/").to_ascii_lowercase();
                 if let Some(after) = norm.strip_prefix("/nilix/gen/") {
                     if let Some(gen_id) = after.split('/').next() {
                         if !gen_id.is_empty() {
@@ -2060,6 +2066,7 @@ fn cmd_update(
     allow_downgrade: bool,
 ) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _state_lock = acquire_state_lock(&paths.state_dir)?;
     let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let trusted_keys = load_trusted_pubkeys(explicit_key, &paths.keys_dir)?;
@@ -2292,6 +2299,7 @@ fn cmd_confirm(
     rollback_override: Option<&str>,
 ) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _state_lock = acquire_state_lock(&paths.state_dir)?;
     let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
@@ -2432,6 +2440,7 @@ fn verify_generation_on_esp(esp_dir: &Path, gen: &GenerationRecord) -> Result<()
 
 fn cmd_rollback(paths: &CommonPaths, target_override: Option<&str>) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _state_lock = acquire_state_lock(&paths.state_dir)?;
     let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let target_id = if let Some(id) = target_override {
@@ -2551,9 +2560,15 @@ fn run_gc_internal(
                         Ok(s) => s,
                         Err(_) => continue,
                     };
-                    let is_indexed = state.generations.iter().any(|g| g.id == name);
-                    let is_running = running_id.as_deref() == Some(name.as_str());
-                    let is_referenced = cfg_refs.contains(&name);
+                    let name_lower = name.to_ascii_lowercase();
+                    let is_indexed = state
+                        .generations
+                        .iter()
+                        .any(|g| g.id.eq_ignore_ascii_case(&name_lower));
+                    let is_running = running_id
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(&name_lower));
+                    let is_referenced = cfg_refs.contains(&name_lower);
                     if !is_indexed && !is_running && !is_referenced {
                         let path = entry.path();
                         match fs::remove_dir_all(&path) {
@@ -2634,6 +2649,7 @@ fn run_gc_internal(
 
 fn cmd_gc(paths: &CommonPaths, keep_override: Option<usize>) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _state_lock = acquire_state_lock(&paths.state_dir)?;
     let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let removed = run_gc_internal(&mut state, paths, keep_override)?;
@@ -2650,6 +2666,7 @@ fn cmd_gc(paths: &CommonPaths, keep_override: Option<usize>) -> Result<(), Strin
 }
 
 fn cmd_pin(paths: &CommonPaths, target_id: &str, pin: bool) -> Result<(), String> {
+    let _state_lock = acquire_state_lock(&paths.state_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let g = state
         .generations
@@ -2667,6 +2684,11 @@ fn cmd_pin(paths: &CommonPaths, target_id: &str, pin: bool) -> Result<(), String
 }
 
 fn cmd_channel(paths: &CommonPaths, new_channel: Option<&str>) -> Result<(), String> {
+    let _state_lock = if new_channel.is_some() {
+        Some(acquire_state_lock(&paths.state_dir)?)
+    } else {
+        None
+    };
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     match new_channel {
         None => {
@@ -2759,6 +2781,7 @@ fn migrate_legacy_esp_into_state(
 
 fn cmd_migrate(paths: &CommonPaths) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _state_lock = acquire_state_lock(&paths.state_dir)?;
     let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     if !state.generations.is_empty() {
@@ -3592,6 +3615,49 @@ mod tests {
         let removed_empty = run_gc_internal(&mut empty_st, &orphan_paths, None).unwrap();
         assert!(removed_empty.is_empty());
         assert!(orphan_esp.join("nilix/gen/g0001/kernel.elf").is_file());
+
+        // Verify FAT32 8.3 uppercase directory `G0001` matches lowercase `g0001` in index
+        // and is NOT deleted during orphan cleanup, while true orphan `G9999` IS deleted.
+        let fat_case_esp = base.join("esp-fat-case");
+        fs::create_dir_all(fat_case_esp.join("loader")).unwrap();
+        fs::create_dir_all(fat_case_esp.join("nilix/gen/G0001")).unwrap();
+        fs::write(
+            fat_case_esp.join("nilix/gen/G0001/kernel.elf"),
+            b"known-good",
+        )
+        .unwrap();
+        fs::create_dir_all(fat_case_esp.join("nilix/gen/G9999")).unwrap();
+        fs::write(fat_case_esp.join("nilix/gen/G9999/kernel.elf"), b"orphan").unwrap();
+        let fat_state_dir = base.join("fat-case-state");
+        let mut fat_st = LocalKernelState::default_empty();
+        fat_st.generations.push(GenerationRecord {
+            id: "g0001".to_string(),
+            seq: 1,
+            version: "1.5.0".to_string(),
+            channel: "rolling".to_string(),
+            role: GenRole::KnownGood,
+            kernel_sha256: "a".repeat(64),
+            initramfs_sha256: None,
+            bootinfo_version: 4,
+            kernel_abi_level: 14,
+            tries: 0,
+            pinned: false,
+            published_at: "2026-12-16T00:00:00Z".to_string(),
+        });
+        fat_st.save(&fat_state_dir).unwrap();
+        let fat_paths = CommonPaths {
+            esp_dir: fat_case_esp.clone(),
+            esp_explicit: true,
+            state_dir: fat_state_dir,
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(256),
+            cmdline_override: Some("nilix.gen=g0001".to_string()),
+        };
+        let removed_case = run_gc_internal(&mut fat_st, &fat_paths, None).unwrap();
+        assert_eq!(removed_case, vec!["G9999"]);
+        assert!(fat_case_esp.join("nilix/gen/G0001/kernel.elf").is_file());
+        assert!(!fat_case_esp.join("nilix/gen/G9999").exists());
 
         // Verify `restore_esp_boot_state` restores tries + tries.bak + active EFI.
         fs::remove_file(&tries_path).unwrap();
