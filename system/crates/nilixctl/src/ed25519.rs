@@ -360,8 +360,7 @@ impl Fe {
         let carry = (t4 >> 51) as u64;
 
         let r0 = r0 + carry * 19;
-        let r1 = r1 + (r0 >> 51);
-        Fe([r0 & MASK51, r1, r2, r3, r4])
+        Self::reduce_limbs([r0, r1, r2, r3, r4])
     }
 
     fn sq(self) -> Fe {
