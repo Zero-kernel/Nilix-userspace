@@ -2177,6 +2177,13 @@ fn cmd_update(
 
     // Capacity check + pre-GC on tight ESPs (e.g., legacy 48 MiB).
     let keep = paths.effective_keep_generations(None);
+    let fallback_kernel = paths.esp_dir.join("nilix/fallback/kernel.elf");
+    let need_fallback_copy = !fallback_kernel.is_file();
+    let fallback_needed = if need_fallback_copy {
+        unpacked.kernel_bytes.len() as u64
+    } else {
+        0
+    };
     let efi_needed = unpacked
         .bootloader_bytes
         .as_ref()
@@ -2192,6 +2199,7 @@ fn cmd_update(
         )
         .saturating_mul(3)
         / 2
+        + fallback_needed
         + efi_needed;
     if let Some((_, avail)) = fs_space_bytes(&paths.esp_dir) {
         if avail < needed_bytes {
@@ -2219,7 +2227,6 @@ fn cmd_update(
     let new_id = format!("g{:04}", seq);
     let gen_root = paths.esp_dir.join("nilix/gen");
     let gen_dir = gen_root.join(&new_id);
-    let fallback_kernel = paths.esp_dir.join("nilix/fallback/kernel.elf");
     let efi_new_path = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.new");
     let mut created_gen_dir = false;
     let mut created_fallback = false;
@@ -2251,9 +2258,15 @@ fn cmd_update(
         }
 
         // Seed `\nilix\fallback\kernel.elf` if not yet present on ESP.
-        if !fallback_kernel.is_file() {
-            write_file_synced(&fallback_kernel, &unpacked.kernel_bytes)?;
+        // Mark `created_fallback` BEFORE writing so partial short writes are
+        // cleaned up on error and cannot leave a truncated recovery kernel.
+        if need_fallback_copy {
             created_fallback = true;
+            copy_and_verify_sha256(
+                &unpacked.kernel_bytes,
+                &fallback_kernel,
+                &unpacked.kernel_sha256,
+            )?;
         }
 
         // Optional bootloader update: write, sync & SHA-256 verify sibling `.new`,
@@ -2845,7 +2858,7 @@ fn migrate_legacy_esp_into_state(
 
         if !fallback_kernel.is_file() {
             created_fallback = true;
-            write_file_synced(&fallback_kernel, &kbytes)?;
+            copy_and_verify_sha256(&kbytes, &fallback_kernel, &ksha)?;
         }
 
         next_state.generations.push(GenerationRecord {
