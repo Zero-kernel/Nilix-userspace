@@ -2376,6 +2376,19 @@ fn cmd_confirm(
         .map(str::to_string)
         .or_else(|| parse_cmdline_kv(&cmdline, "nilix.rollback_from"));
 
+    let target_idx = state
+        .generations
+        .iter()
+        .position(|g| g.id == running_id)
+        .ok_or_else(|| format!("running generation '{}' not found in state", running_id))?;
+
+    if state.generations[target_idx].role == GenRole::Tainted {
+        return Err(format!(
+            "refusing to confirm tainted generation '{}'",
+            running_id
+        ));
+    }
+
     // Case 1: Booted via automatic rollback from a failed generation -> taint the failed one!
     if let Some(failed_id) = rollback_from {
         let mut changed = false;
@@ -2407,21 +2420,9 @@ fn cmd_confirm(
     }
 
     // Case 2: Running generation is `staged` -> promote to `known-good` and clear tries!
-    let target_idx = state
-        .generations
-        .iter()
-        .position(|g| g.id == running_id)
-        .ok_or_else(|| format!("running generation '{}' not found in state", running_id))?;
-
     if state.generations[target_idx].role == GenRole::KnownGood {
         println!("Generation {} is already confirmed known-good.", running_id);
         return Ok(());
-    }
-    if state.generations[target_idx].role == GenRole::Tainted {
-        return Err(format!(
-            "refusing to confirm tainted generation '{}'",
-            running_id
-        ));
     }
     if state.generations[target_idx].role != GenRole::Staged {
         println!(
@@ -2821,32 +2822,71 @@ fn migrate_legacy_esp_into_state(
     }
 
     let gen_id = "g0001".to_string();
-    let gen_dir = paths.esp_dir.join("nilix/gen").join(&gen_id);
-    copy_and_verify_sha256(&kbytes, &gen_dir.join("kernel.elf"), &ksha)?;
-
+    let gen_root = paths.esp_dir.join("nilix/gen");
+    let gen_dir = gen_root.join(&gen_id);
     let fallback_kernel = paths.esp_dir.join("nilix/fallback/kernel.elf");
-    if !fallback_kernel.is_file() {
-        write_file_synced(&fallback_kernel, &kbytes)?;
+    let mut created_gen_dir = false;
+    let mut created_fallback = false;
+    let mut next_state = state.clone();
+
+    let res = (|| -> Result<(), String> {
+        fs::create_dir_all(&gen_root)
+            .map_err(|e| format!("failed creating {}: {}", gen_root.display(), e))?;
+        fs::create_dir(&gen_dir).map_err(|e| {
+            format!(
+                "refusing to overwrite existing generation directory {}: {}",
+                gen_dir.display(),
+                e
+            )
+        })?;
+        created_gen_dir = true;
+
+        copy_and_verify_sha256(&kbytes, &gen_dir.join("kernel.elf"), &ksha)?;
+
+        if !fallback_kernel.is_file() {
+            created_fallback = true;
+            write_file_synced(&fallback_kernel, &kbytes)?;
+        }
+
+        next_state.generations.push(GenerationRecord {
+            id: gen_id.clone(),
+            seq: 1,
+            version: "legacy-migrated".to_string(),
+            channel: next_state.channel.clone(),
+            role: GenRole::KnownGood,
+            kernel_sha256: ksha,
+            initramfs_sha256: None,
+            bootinfo_version: EXPECTED_BOOTINFO_VERSION,
+            kernel_abi_level: 14,
+            tries: 0,
+            pinned: false,
+            published_at: String::new(),
+        });
+        next_state.next_gen_seq = 2;
+
+        let cfg_text = render_schema_v2_boot_cfg(&next_state, &gen_id, &gen_id)?;
+        install_boot_config_and_commit_state(
+            paths,
+            &next_state,
+            &cfg_text,
+            BootTriesAction::Remove,
+        )?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        // Clean up any partial migration artifacts so retries are never blocked
+        // by `esp_has_managed_layout`.
+        if created_gen_dir {
+            let _ = fs::remove_dir_all(&gen_dir);
+        }
+        if created_fallback {
+            let _ = fs::remove_file(&fallback_kernel);
+        }
+        return Err(e);
     }
 
-    state.generations.push(GenerationRecord {
-        id: gen_id.clone(),
-        seq: 1,
-        version: "legacy-migrated".to_string(),
-        channel: state.channel.clone(),
-        role: GenRole::KnownGood,
-        kernel_sha256: ksha,
-        initramfs_sha256: None,
-        bootinfo_version: EXPECTED_BOOTINFO_VERSION,
-        kernel_abi_level: 14,
-        tries: 0,
-        pinned: false,
-        published_at: String::new(),
-    });
-    state.next_gen_seq = 2;
-
-    let cfg_text = render_schema_v2_boot_cfg(state, &gen_id, &gen_id)?;
-    install_boot_config_and_commit_state(paths, state, &cfg_text, BootTriesAction::Remove)?;
+    *state = next_state;
     Ok(())
 }
 
@@ -3465,6 +3505,53 @@ mod tests {
         let mut empty_st = LocalKernelState::default_empty();
         assert!(migrate_legacy_esp_into_state(&paths, &mut empty_st).is_err());
         assert!(esp.join("nilix/gen/g0001/kernel.elf").is_file());
+
+        // Rollback confirmation with an empty state directory must fail BEFORE touching ESP!
+        let empty_state_dir = base.join("empty-state-confirm");
+        fs::create_dir_all(&empty_state_dir).unwrap();
+        let orig_cfg = fs::read_to_string(esp.join("loader/nilix.cfg")).unwrap();
+        fs::write(esp.join("loader/boot-tries.cfg"), "g0003 0\n").unwrap();
+        let bad_confirm_paths = CommonPaths {
+            esp_dir: esp.clone(),
+            esp_explicit: true,
+            state_dir: empty_state_dir,
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(256),
+            cmdline_override: None,
+        };
+        assert!(cmd_confirm(&bad_confirm_paths, Some("g0001"), Some("g0003")).is_err());
+        assert_eq!(
+            fs::read_to_string(esp.join("loader/nilix.cfg")).unwrap(),
+            orig_cfg
+        );
+        assert_eq!(
+            fs::read_to_string(esp.join("loader/boot-tries.cfg")).unwrap(),
+            "g0003 0\n"
+        );
+
+        // Failed legacy migration must clean up partial g0001 + fallback so retries work!
+        let retry_esp = base.join("retry-esp");
+        fs::create_dir_all(retry_esp.join("loader")).unwrap();
+        fs::write(retry_esp.join("kernel.elf"), b"\x7fELFretry-legacy").unwrap();
+        let bad_state_file = base.join("blocker-state-file");
+        fs::write(&bad_state_file, b"not-a-dir").unwrap();
+        let fail_mig_paths = CommonPaths {
+            esp_dir: retry_esp.clone(),
+            esp_explicit: true,
+            state_dir: bad_state_file,
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(256),
+            cmdline_override: None,
+        };
+        let mut retry_st = LocalKernelState::default_empty();
+        assert!(migrate_legacy_esp_into_state(&fail_mig_paths, &mut retry_st).is_err());
+        assert!(!retry_esp.join("nilix/gen/g0001").exists());
+        assert!(!retry_esp.join("nilix/fallback/kernel.elf").exists());
+        assert!(!esp_has_managed_layout(&retry_esp).unwrap());
+        assert!(retry_st.generations.is_empty());
+
         let _ = fs::remove_dir_all(&base);
     }
 
