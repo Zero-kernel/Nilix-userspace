@@ -566,11 +566,19 @@ pub fn run_wayland_gui(opts: &InstallOptions) -> Result<GuiExit, String> {
                     let _ = send_wl_msg(fd, &finish_wl_msg(xdg_wm_base_id, 3, &pb), None);
                 }
             } else if obj == xdg_surface_id && op == 0 {
-                // xdg_surface.configure(serial) -> ack_configure(serial)
+                // xdg_surface.configure(serial) -> ack_configure(serial) + set_window_geometry
                 if let Some(serial) = read_u32(body, 0) {
                     let mut ab = Vec::new();
                     push_u32(&mut ab, serial);
                     let _ = send_wl_msg(fd, &finish_wl_msg(xdg_surface_id, 4, &ab), None);
+                    if !configured {
+                        let mut gb = Vec::new();
+                        push_u32(&mut gb, 0); // x
+                        push_u32(&mut gb, 0); // y
+                        push_u32(&mut gb, WIN_W as u32);
+                        push_u32(&mut gb, WIN_H as u32);
+                        let _ = send_wl_msg(fd, &finish_wl_msg(xdg_surface_id, 3, &gb), None);
+                    }
                     configured = true;
                     gui.dirty = true;
                 }

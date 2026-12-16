@@ -220,7 +220,7 @@ pub fn extract_tar_with_progress<R: Read>(
     on_progress: &mut dyn FnMut(usize, u64),
 ) -> io::Result<ExtractStats> {
     let mut hdr = [0u8; 512];
-    let mut scratch = vec![0u8; 65_536];
+    let mut scratch = vec![0u8; 262_144];
     let mut next_long_name: Option<String> = None;
     let mut next_long_link: Option<String> = None;
     let mut next_pax_size: Option<u64> = None;
@@ -228,6 +228,7 @@ pub fn extract_tar_with_progress<R: Read>(
         entries: 0,
         bytes: 0,
     };
+    let mut last_progress_bytes = 0u64;
     let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
     let mut last_parent: Option<PathBuf> = None;
 
@@ -431,7 +432,10 @@ pub fn extract_tar_with_progress<R: Read>(
         }
 
         stats.entries += 1;
-        if stats.entries.is_multiple_of(100) {
+        if stats.entries.is_multiple_of(25)
+            || stats.bytes.saturating_sub(last_progress_bytes) >= 4 * 1024 * 1024
+        {
+            last_progress_bytes = stats.bytes;
             on_progress(stats.entries, stats.bytes);
         }
         if stats.entries.is_multiple_of(500) {

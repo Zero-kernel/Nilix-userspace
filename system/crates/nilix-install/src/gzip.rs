@@ -76,9 +76,11 @@ impl Crc32 {
     }
 }
 
+const GZIP_READ_BUF_BYTES: usize = 131_072; // 128 KiB: aligns with AHCI ATAPI DMA transfers
+
 struct BitReader<R: Read> {
     inner: R,
-    buf: [u8; 16_384],
+    buf: Vec<u8>,
     pos: usize,
     end: usize,
     bit_buf: u64,
@@ -89,7 +91,7 @@ impl<R: Read> BitReader<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
-            buf: [0u8; 16_384],
+            buf: vec![0u8; GZIP_READ_BUF_BYTES],
             pos: 0,
             end: 0,
             bit_buf: 0,
