@@ -670,11 +670,10 @@ impl InstallerGui {
                                     est_bytes,
                                 } => {
                                     let mib = bytes / (1024 * 1024);
-                                    let frac = if est_bytes > 0 {
-                                        ((bytes.min(est_bytes) * 70) / est_bytes) as u8
-                                    } else {
-                                        35
-                                    };
+                                    let frac = (bytes.min(est_bytes) * 70)
+                                        .checked_div(est_bytes)
+                                        .unwrap_or(35)
+                                        as u8;
                                     *percent = (*percent).max(16u8.saturating_add(frac).min(88));
                                     *detail = format!(
                                         "Extracted {} entries ({} MiB written & verifying SHA-256)...",
