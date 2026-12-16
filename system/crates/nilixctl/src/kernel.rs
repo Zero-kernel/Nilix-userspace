@@ -1891,7 +1891,7 @@ fn cmd_update(
         + efi_needed;
     if let Some((_, avail)) = fs_space_bytes(&paths.esp_dir) {
         if avail < needed_bytes {
-            let _ = run_gc_internal(&mut state, paths, Some(keep.saturating_sub(1).max(1)));
+            run_gc_internal(&mut state, paths, Some(keep.saturating_sub(1).max(1)))?;
             if let Some((_, avail_after)) = fs_space_bytes(&paths.esp_dir) {
                 if avail_after < needed_bytes {
                     return Err(format!(
@@ -2059,8 +2059,15 @@ fn cmd_confirm(
             .known_good()
             .map(|g| g.id.clone())
             .unwrap_or_else(|| running_id.clone());
-        let cfg_text = render_schema_v2_boot_cfg(&state, &kg_id, &kg_id)?;
-        atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::Remove)?;
+        // If an unrelated generation is still `staged` (e.g. user manually booted
+        // a damaged `previous` entry from the menu), keep that staged generation as
+        // default and preserve its active `boot-tries.cfg` counter.
+        let (def_id, tries_action) = match state.staged().map(|g| g.id.clone()) {
+            Some(staged_id) => (staged_id, BootTriesAction::PreserveExisting),
+            None => (kg_id.clone(), BootTriesAction::Remove),
+        };
+        let cfg_text = render_schema_v2_boot_cfg(&state, &def_id, &kg_id)?;
+        atomic_install_boot_config(&paths.esp_dir, &cfg_text, tries_action)?;
         state.save(&paths.state_dir)?;
         println!(
             "Confirmed rollback on {}: marked {} as tainted (changed={})",
@@ -2112,17 +2119,77 @@ fn cmd_confirm(
     Ok(())
 }
 
+fn verify_generation_on_esp(esp_dir: &Path, gen: &GenerationRecord) -> Result<(), String> {
+    if gen.role == GenRole::Tainted {
+        return Err(format!(
+            "refusing to rollback to tainted generation '{}'",
+            gen.id
+        ));
+    }
+    let gen_dir = esp_dir.join("nilix/gen").join(&gen.id);
+    let kernel_path = gen_dir.join("kernel.elf");
+    if !kernel_path.is_file() {
+        return Err(format!(
+            "cannot rollback to {}: {} missing on ESP",
+            gen.id,
+            kernel_path.display()
+        ));
+    }
+    let expected_kernel = parse_hex_bytes::<32>(&gen.kernel_sha256)
+        .ok_or_else(|| format!("generation '{}' has invalid recorded kernel_sha256", gen.id))?;
+    let actual_kernel = sha256_file(&kernel_path)
+        .map_err(|e| format!("failed reading {}: {}", kernel_path.display(), e))?;
+    if !constant_time_eq(&actual_kernel, &expected_kernel) {
+        return Err(format!(
+            "cannot rollback to {}: kernel SHA-256 mismatch on ESP (expected {}, got {})",
+            gen.id,
+            gen.kernel_sha256,
+            to_hex(&actual_kernel)
+        ));
+    }
+    if let Some(ref initrd_hex) = gen.initramfs_sha256 {
+        let initrd_path = gen_dir.join("initramfs.cpio");
+        if !initrd_path.is_file() {
+            return Err(format!(
+                "cannot rollback to {}: {} missing on ESP",
+                gen.id,
+                initrd_path.display()
+            ));
+        }
+        let expected_initrd = parse_hex_bytes::<32>(initrd_hex).ok_or_else(|| {
+            format!(
+                "generation '{}' has invalid recorded initramfs_sha256",
+                gen.id
+            )
+        })?;
+        let actual_initrd = sha256_file(&initrd_path)
+            .map_err(|e| format!("failed reading {}: {}", initrd_path.display(), e))?;
+        if !constant_time_eq(&actual_initrd, &expected_initrd) {
+            return Err(format!(
+                "cannot rollback to {}: initramfs SHA-256 mismatch on ESP",
+                gen.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_rollback(paths: &CommonPaths, target_override: Option<&str>) -> Result<(), String> {
     paths.require_writable_esp()?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let target_id = if let Some(id) = target_override {
-        if !state.generations.iter().any(|g| g.id == id) {
-            return Err(format!("generation '{}' not found", id));
-        }
+        let rec = state
+            .generations
+            .iter()
+            .find(|g| g.id == id)
+            .ok_or_else(|| format!("generation '{}' not found", id))?;
+        verify_generation_on_esp(&paths.esp_dir, rec)?;
         id.to_string()
     } else if let Some(kg) = state.known_good() {
-        // If already on known_good and no staged entry exists, pick newest previous generation.
+        // If a staged update exists, roll back to verified known-good.
+        // Otherwise pick the newest verified `previous` generation (or fall back to known-good).
         if state.staged().is_some() {
+            verify_generation_on_esp(&paths.esp_dir, kg)?;
             kg.id.clone()
         } else {
             let mut prevs: Vec<&GenerationRecord> = state
@@ -2131,28 +2198,24 @@ fn cmd_rollback(paths: &CommonPaths, target_override: Option<&str>) -> Result<()
                 .filter(|g| g.role == GenRole::Previous)
                 .collect();
             prevs.sort_by_key(|a| std::cmp::Reverse(a.seq));
-            prevs
-                .first()
-                .map(|g| g.id.clone())
-                .unwrap_or_else(|| kg.id.clone())
+            let mut chosen: Option<String> = None;
+            for cand in prevs {
+                if verify_generation_on_esp(&paths.esp_dir, cand).is_ok() {
+                    chosen = Some(cand.id.clone());
+                    break;
+                }
+            }
+            match chosen {
+                Some(id) => id,
+                None => {
+                    verify_generation_on_esp(&paths.esp_dir, kg)?;
+                    kg.id.clone()
+                }
+            }
         }
     } else {
         return Err("no rollback target available".to_string());
     };
-
-    // Verify target kernel file still exists on ESP before switching default!
-    let target_kernel = paths
-        .esp_dir
-        .join("nilix/gen")
-        .join(&target_id)
-        .join("kernel.elf");
-    if !target_kernel.is_file() {
-        return Err(format!(
-            "cannot rollback to {}: {} missing on ESP",
-            target_id,
-            target_kernel.display()
-        ));
-    }
 
     for g in &mut state.generations {
         if g.id == target_id {
@@ -2217,26 +2280,47 @@ fn run_gc_internal(
         return Ok(remove_ids);
     }
 
+    let mut actually_removed: Vec<String> = Vec::new();
+    let mut failed_removals: Vec<String> = Vec::new();
     for id in &remove_ids {
         let dir = paths.esp_dir.join("nilix/gen").join(id);
-        if dir.is_dir() {
-            let _ = fs::remove_dir_all(&dir);
+        if dir.exists() {
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => actually_removed.push(id.clone()),
+                Err(e) => failed_removals.push(format!("{} ({}): {}", id, dir.display(), e)),
+            }
+        } else {
+            actually_removed.push(id.clone());
         }
     }
-    state
-        .generations
-        .retain(|g| !remove_ids.iter().any(|r| r == &g.id));
 
-    if let Some(kg_id) = state.known_good().map(|g| g.id.clone()) {
-        let def_id = state
-            .staged()
-            .map(|g| g.id.clone())
-            .unwrap_or_else(|| kg_id.clone());
-        let cfg_text = render_schema_v2_boot_cfg(state, &def_id, &kg_id)?;
-        atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::PreserveExisting)?;
+    if !actually_removed.is_empty() {
+        state
+            .generations
+            .retain(|g| !actually_removed.iter().any(|r| r == &g.id));
+
+        if let Some(kg_id) = state.known_good().map(|g| g.id.clone()) {
+            let def_id = state
+                .staged()
+                .map(|g| g.id.clone())
+                .unwrap_or_else(|| kg_id.clone());
+            let cfg_text = render_schema_v2_boot_cfg(state, &def_id, &kg_id)?;
+            atomic_install_boot_config(
+                &paths.esp_dir,
+                &cfg_text,
+                BootTriesAction::PreserveExisting,
+            )?;
+        }
+        state.save(&paths.state_dir)?;
     }
-    state.save(&paths.state_dir)?;
-    Ok(remove_ids)
+
+    if !failed_removals.is_empty() {
+        return Err(format!(
+            "failed deleting generation directory on ESP (kept tracked in state): {}",
+            failed_removals.join("; ")
+        ));
+    }
+    Ok(actually_removed)
 }
 
 fn cmd_gc(paths: &CommonPaths, keep_override: Option<usize>) -> Result<(), String> {
@@ -2955,6 +3039,122 @@ mod tests {
         assert_eq!(st.generations[0].role, GenRole::KnownGood);
         assert!(esp.join("nilix/gen/g0001/kernel.elf").is_file());
         assert!(esp.join("nilix/fallback/kernel.elf").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rollback_rejects_tainted_and_corrupt_targets_and_confirm_preserves_unrelated_staged() {
+        let base = std::env::temp_dir().join(format!("nilixctl-rb-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let esp = base.join("esp");
+        let state_dir = base.join("state");
+        fs::create_dir_all(esp.join("loader")).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let good_bytes = b"\x7fELFgood-kernel-bytes";
+        let good_sha = to_hex(&Sha256::digest(good_bytes));
+        let corrupt_bytes = b"\x7fELFcorrupt-kernel-bytes";
+
+        for (id, payload) in [
+            ("g0001", corrupt_bytes.as_slice()),
+            ("g0002", good_bytes.as_slice()),
+            ("g0003", good_bytes.as_slice()),
+            ("g0004", corrupt_bytes.as_slice()),
+        ] {
+            let d = esp.join("nilix/gen").join(id);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("kernel.elf"), payload).unwrap();
+        }
+
+        let mut st = LocalKernelState::default_empty();
+        st.generations = vec![
+            GenerationRecord {
+                id: "g0001".to_string(),
+                seq: 1,
+                version: "1.5.0.1".to_string(),
+                channel: "rolling".to_string(),
+                role: GenRole::Previous,
+                kernel_sha256: good_sha.clone(), // mismatch on disk!
+                initramfs_sha256: None,
+                bootinfo_version: 4,
+                kernel_abi_level: 14,
+                tries: 0,
+                pinned: false,
+                published_at: "2026-12-16T00:00:00Z".to_string(),
+            },
+            GenerationRecord {
+                id: "g0002".to_string(),
+                seq: 2,
+                version: "1.5.0.2".to_string(),
+                channel: "rolling".to_string(),
+                role: GenRole::KnownGood,
+                kernel_sha256: good_sha.clone(),
+                initramfs_sha256: None,
+                bootinfo_version: 4,
+                kernel_abi_level: 14,
+                tries: 0,
+                pinned: false,
+                published_at: "2026-12-16T00:00:00Z".to_string(),
+            },
+            GenerationRecord {
+                id: "g0003".to_string(),
+                seq: 3,
+                version: "1.5.0.3".to_string(),
+                channel: "rolling".to_string(),
+                role: GenRole::Staged,
+                kernel_sha256: good_sha.clone(),
+                initramfs_sha256: None,
+                bootinfo_version: 4,
+                kernel_abi_level: 14,
+                tries: 2,
+                pinned: false,
+                published_at: "2026-12-16T00:00:00Z".to_string(),
+            },
+            GenerationRecord {
+                id: "g0004".to_string(),
+                seq: 4,
+                version: "1.5.0.4".to_string(),
+                channel: "rolling".to_string(),
+                role: GenRole::Tainted,
+                kernel_sha256: to_hex(&Sha256::digest(corrupt_bytes)),
+                initramfs_sha256: None,
+                bootinfo_version: 4,
+                kernel_abi_level: 14,
+                tries: 0,
+                pinned: false,
+                published_at: "2026-12-16T00:00:00Z".to_string(),
+            },
+        ];
+        st.next_gen_seq = 5;
+        st.save(&state_dir).unwrap();
+        let tries_path = esp.join("loader/boot-tries.cfg");
+        fs::write(&tries_path, "g0003 2\n").unwrap();
+
+        let paths = CommonPaths {
+            esp_dir: esp.clone(),
+            esp_explicit: true,
+            state_dir: state_dir.clone(),
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(256),
+            cmdline_override: None,
+        };
+
+        // 1. Rollback must reject tainted g0004 AND corrupt g0001.
+        assert!(cmd_rollback(&paths, Some("g0004")).is_err());
+        assert!(cmd_rollback(&paths, Some("g0001")).is_err());
+
+        // 2. Confirming rollback from failed menu choice g0001 must taint g0001
+        //    while keeping unrelated staged g0003 as default AND preserving boot-tries.cfg!
+        cmd_confirm(&paths, Some("g0002"), Some("g0001")).unwrap();
+        let st_after = LocalKernelState::load(&state_dir).unwrap();
+        assert_eq!(st_after.generations[0].role, GenRole::Tainted);
+        assert_eq!(st_after.generations[2].role, GenRole::Staged);
+        assert_eq!(fs::read_to_string(&tries_path).unwrap(), "g0003 2\n");
+        let cfg = fs::read_to_string(esp.join("loader/nilix.cfg")).unwrap();
+        assert!(cfg.contains("default g0003\n"));
+        assert!(cfg.contains("known_good g0002\n"));
+
         let _ = fs::remove_dir_all(&base);
     }
 }
