@@ -740,6 +740,7 @@ struct UnpackedNkpkg {
     initramfs_bytes: Option<Vec<u8>>,
     initramfs_sha256: Option<String>,
     bootloader_bytes: Option<Vec<u8>>,
+    bootloader_sha256: Option<String>,
 }
 
 fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
@@ -984,8 +985,12 @@ fn unpack_and_verify_nkpkg(
         return Err("boot/kernel.elf is not a valid 64-bit x86_64 ELF".to_string());
     }
 
+    let bootloader_sha256 = files_obj
+        .get("boot/BOOTX64.EFI")
+        .and_then(JsonVal::as_str)
+        .map(|s| s.to_lowercase());
     let bootloader_bytes = members.remove("boot/BOOTX64.EFI");
-    if bootloader_bytes.is_some() && !files_obj.contains_key("boot/BOOTX64.EFI") {
+    if bootloader_bytes.is_some() && bootloader_sha256.is_none() {
         return Err("boot/BOOTX64.EFI present in archive without manifest digest".to_string());
     }
     if bootinfo_version != EXPECTED_BOOTINFO_VERSION && bootloader_bytes.is_none() {
@@ -1014,6 +1019,7 @@ fn unpack_and_verify_nkpkg(
         initramfs_bytes,
         initramfs_sha256,
         bootloader_bytes,
+        bootloader_sha256,
     })
 }
 
@@ -1853,12 +1859,25 @@ fn cmd_update(
         return Err("manifest ABI metadata does not match signed channel index".to_string());
     }
 
+    // If this ESP still uses a legacy ISO-install layout (`\kernel.elf` without
+    // managed generations), automatically migrate it into `g0001` (known-good +
+    // fallback + preserved `root=PARTUUID` & `nilix.gui=1`) BEFORE staging the
+    // downloaded kernel so the first update always has a verified rollback target.
+    if state.generations.is_empty() && paths.esp_dir.join("kernel.elf").is_file() {
+        migrate_legacy_esp_into_state(paths, &mut state)?;
+    }
+
     // Ensure there is a known-good rollback baseline before staging a new generation.
     // If this is the first managed generation on an empty state, seed it directly as known-good.
     let existing_kg_id = state.known_good().map(|g| g.id.clone());
 
     // Capacity check + pre-GC on tight ESPs (e.g., legacy 48 MiB).
     let keep = paths.effective_keep_generations(None);
+    let efi_needed = unpacked
+        .bootloader_bytes
+        .as_ref()
+        .map(|b| (b.len() as u64).saturating_mul(2))
+        .unwrap_or(0);
     let needed_bytes = (unpacked.kernel_bytes.len() as u64)
         .saturating_add(
             unpacked
@@ -1868,7 +1887,8 @@ fn cmd_update(
                 .unwrap_or(0),
         )
         .saturating_mul(3)
-        / 2;
+        / 2
+        + efi_needed;
     if let Some((_, avail)) = fs_space_bytes(&paths.esp_dir) {
         if avail < needed_bytes {
             let _ = run_gc_internal(&mut state, paths, Some(keep.saturating_sub(1).max(1)));
@@ -1913,16 +1933,34 @@ fn cmd_update(
         write_file_synced(&fallback_kernel, &unpacked.kernel_bytes)?;
     }
 
-    // Optional bootloader update (keep `.bak` first!).
-    if let Some(ref efi_bytes) = unpacked.bootloader_bytes {
+    // Optional bootloader update: write, sync & SHA-256 verify sibling `.new`
+    // BEFORE backing up and atomically renaming over `EFI/BOOT/BOOTX64.EFI`.
+    if let (Some(ref efi_bytes), Some(ref efi_sha)) =
+        (&unpacked.bootloader_bytes, &unpacked.bootloader_sha256)
+    {
         let efi_path = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI");
+        let efi_new = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.new");
         let efi_bak = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.bak");
+        copy_and_verify_sha256(efi_bytes, &efi_new, efi_sha)?;
         if efi_path.is_file() {
-            if let Ok(old_efi) = fs::read(&efi_path) {
-                write_file_synced(&efi_bak, &old_efi)?;
+            let old_efi = fs::read(&efi_path)
+                .map_err(|e| format!("failed reading existing {}: {}", efi_path.display(), e))?;
+            if !old_efi.is_empty() {
+                if let Err(e) = write_file_synced(&efi_bak, &old_efi) {
+                    let _ = fs::remove_file(&efi_new);
+                    return Err(e);
+                }
             }
         }
-        write_file_synced(&efi_path, efi_bytes)?;
+        if let Err(e) = fs::rename(&efi_new, &efi_path) {
+            let _ = fs::remove_file(&efi_new);
+            return Err(format!(
+                "failed atomically replacing {} -> {}: {}",
+                efi_new.display(),
+                efi_path.display(),
+                e
+            ));
+        }
     }
 
     // Write human-readable `meta.toml` inside the ESP generation directory.
@@ -2047,6 +2085,15 @@ fn cmd_confirm(
             "refusing to confirm tainted generation '{}'",
             running_id
         ));
+    }
+    if state.generations[target_idx].role != GenRole::Staged {
+        println!(
+            "Generation {} has role '{}'; skipping automatic promotion (use 'nilixctl kernel rollback {}' to switch default).",
+            running_id,
+            state.generations[target_idx].role.as_str(),
+            running_id
+        );
+        return Ok(());
     }
 
     for g in &mut state.generations {
@@ -2253,16 +2300,10 @@ fn cmd_channel(paths: &CommonPaths, new_channel: Option<&str>) -> Result<(), Str
     }
 }
 
-fn cmd_migrate(paths: &CommonPaths) -> Result<(), String> {
-    paths.require_writable_esp()?;
-    let mut state = LocalKernelState::load(&paths.state_dir)?;
-    if !state.generations.is_empty() {
-        println!(
-            "Already migrated ({} generations managed).",
-            state.generations.len()
-        );
-        return Ok(());
-    }
+fn migrate_legacy_esp_into_state(
+    paths: &CommonPaths,
+    state: &mut LocalKernelState,
+) -> Result<(), String> {
     let legacy_kernel = paths.esp_dir.join("kernel.elf");
     if !legacy_kernel.is_file() {
         return Err(format!(
@@ -2274,7 +2315,7 @@ fn cmd_migrate(paths: &CommonPaths) -> Result<(), String> {
         .map_err(|e| format!("failed reading {}: {}", legacy_kernel.display(), e))?;
     let ksha = to_hex(&Sha256::digest(&kbytes));
 
-    // Extract root=PARTUUID from existing legacy nilix.cfg if present.
+    // Extract root=PARTUUID and nilix.gui=1 from existing legacy nilix.cfg if present.
     let legacy_cfg_path = paths.esp_dir.join("loader/nilix.cfg");
     if let Ok(legacy_cfg) = fs::read_to_string(&legacy_cfg_path) {
         for line in legacy_cfg.lines() {
@@ -2316,9 +2357,23 @@ fn cmd_migrate(paths: &CommonPaths) -> Result<(), String> {
     });
     state.next_gen_seq = 2;
 
-    let cfg_text = render_schema_v2_boot_cfg(&state, &gen_id, &gen_id)?;
+    let cfg_text = render_schema_v2_boot_cfg(state, &gen_id, &gen_id)?;
     atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::Remove)?;
     state.save(&paths.state_dir)?;
+    Ok(())
+}
+
+fn cmd_migrate(paths: &CommonPaths) -> Result<(), String> {
+    paths.require_writable_esp()?;
+    let mut state = LocalKernelState::load(&paths.state_dir)?;
+    if !state.generations.is_empty() {
+        println!(
+            "Already migrated ({} generations managed).",
+            state.generations.len()
+        );
+        return Ok(());
+    }
+    migrate_legacy_esp_into_state(paths, &mut state)?;
     println!("Migrated legacy \\kernel.elf into managed generation g0001 (known-good).");
     Ok(())
 }
@@ -2806,6 +2861,100 @@ mod tests {
             Path::new("/boot/efi"),
             "/dev/vda2 / ext3 rw 0 0\n"
         ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confirm_does_not_promote_previous_generation_or_clear_staged_tries() {
+        let base =
+            std::env::temp_dir().join(format!("nilixctl-prev-confirm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let esp = base.join("esp");
+        let state_dir = base.join("state");
+        fs::create_dir_all(esp.join("loader")).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let mut st = LocalKernelState::default_empty();
+        for (seq, role, tries) in [
+            (1, GenRole::Previous, 0),
+            (2, GenRole::KnownGood, 0),
+            (3, GenRole::Staged, 2),
+        ] {
+            let id = format!("g{:04}", seq);
+            st.generations.push(GenerationRecord {
+                id,
+                seq,
+                version: format!("1.5.0.{}", seq),
+                channel: "rolling".to_string(),
+                role,
+                kernel_sha256: "a".repeat(64),
+                initramfs_sha256: None,
+                bootinfo_version: 4,
+                kernel_abi_level: 14,
+                tries,
+                pinned: false,
+                published_at: "2026-12-16T00:00:00Z".to_string(),
+            });
+        }
+        st.next_gen_seq = 4;
+        st.save(&state_dir).unwrap();
+        let tries_path = esp.join("loader/boot-tries.cfg");
+        fs::write(&tries_path, "g0003 2\n").unwrap();
+
+        let paths = CommonPaths {
+            esp_dir: esp.clone(),
+            esp_explicit: true,
+            state_dir: state_dir.clone(),
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(256),
+            cmdline_override: Some("nilix.gen=g0001".to_string()),
+        };
+        cmd_confirm(&paths, None, None).unwrap();
+
+        // Roles and active staged boot-tries.cfg must remain untouched!
+        let reloaded = LocalKernelState::load(&state_dir).unwrap();
+        assert_eq!(reloaded.generations[0].role, GenRole::Previous);
+        assert_eq!(reloaded.generations[1].role, GenRole::KnownGood);
+        assert_eq!(reloaded.generations[2].role, GenRole::Staged);
+        assert_eq!(fs::read_to_string(&tries_path).unwrap(), "g0003 2\n");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_esp_auto_migrates_preserving_uuid_and_gui() {
+        let base = std::env::temp_dir().join(format!("nilixctl-legacy-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let esp = base.join("esp");
+        let state_dir = base.join("state");
+        fs::create_dir_all(esp.join("loader")).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(esp.join("kernel.elf"), b"\x7fELFlegacy-kernel-bytes").unwrap();
+        fs::write(
+            esp.join("loader/nilix.cfg"),
+            "timeout 3\ndefault 0\nentry Nilix\n    kernel \\kernel.elf\n    cmdline console=ttyS0 selftest=0 root=PARTUUID=deadbeef-1111-2222-3333-444455556666 init=/mnt/sbin/nilix-init nilix.gui=1\n",
+        )
+        .unwrap();
+
+        let paths = CommonPaths {
+            esp_dir: esp.clone(),
+            esp_explicit: true,
+            state_dir: state_dir.clone(),
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(256),
+            cmdline_override: None,
+        };
+        let mut st = LocalKernelState::load(&state_dir).unwrap();
+        migrate_legacy_esp_into_state(&paths, &mut st).unwrap();
+
+        assert_eq!(st.root_partuuid, "deadbeef-1111-2222-3333-444455556666");
+        assert!(st.base_cmdline.contains("nilix.gui=1"));
+        assert_eq!(st.generations.len(), 1);
+        assert_eq!(st.generations[0].id, "g0001");
+        assert_eq!(st.generations[0].role, GenRole::KnownGood);
+        assert!(esp.join("nilix/gen/g0001/kernel.elf").is_file());
+        assert!(esp.join("nilix/fallback/kernel.elf").is_file());
         let _ = fs::remove_dir_all(&base);
     }
 }
