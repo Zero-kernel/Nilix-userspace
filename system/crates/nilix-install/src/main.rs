@@ -886,14 +886,21 @@ pub fn run_install_with_progress(
             e
         )
     })?;
-    if let Err(e) = sys::mount_fs(&root_dev, target, "ext2", 0, None) {
-        let _ = fs::remove_dir(target);
-        return Err(format!(
-            "failed to mount {} on {}: {}",
-            root_dev,
-            target.display(),
-            e
-        ));
+    if let Err(fast_err) = sys::mount_fs(&root_dev, target, "ext2", 0, Some("nojournal,nobarrier"))
+    {
+        println!(
+            "[nilix-install] note: fast install mount options unavailable ({}), falling back to default ext2 mount",
+            fast_err
+        );
+        if let Err(e) = sys::mount_fs(&root_dev, target, "ext2", 0, None) {
+            let _ = fs::remove_dir(target);
+            return Err(format!(
+                "failed to mount {} on {}: {}",
+                root_dev,
+                target.display(),
+                e
+            ));
+        }
     }
 
     let mut installed_items = 0usize;
