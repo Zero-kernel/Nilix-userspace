@@ -378,6 +378,55 @@ fn format_partition_dev_path(disk_name: &str, part_num: u32) -> String {
     }
 }
 
+fn is_whole_disk_dev_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    // Standard virtio/SCSI/IDE/Xen whole disks: vda..vdz, sda..sdz, hda..hdz, xvda..xvdz
+    if (name.starts_with("vd") || name.starts_with("sd") || name.starts_with("hd"))
+        && b.len() >= 3
+        && b[2..].iter().all(|c| c.is_ascii_lowercase())
+    {
+        return true;
+    }
+    if name.starts_with("xvd") && b.len() >= 4 && b[3..].iter().all(|c| c.is_ascii_lowercase()) {
+        return true;
+    }
+    // NVMe namespaces: nvme<ctrl>n<ns> (without trailing p<part>)
+    if let Some(rest) = name.strip_prefix("nvme") {
+        if let Some((ctrl, ns)) = rest.split_once('n') {
+            if !ctrl.is_empty()
+                && ctrl.bytes().all(|c| c.is_ascii_digit())
+                && !ns.is_empty()
+                && ns.bytes().all(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn discover_whole_disk_devices() -> Vec<String> {
+    let mut disks: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/dev") {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                if is_whole_disk_dev_name(&name) {
+                    disks.push(name);
+                }
+            }
+        }
+    }
+    for fallback in [
+        "vda", "vdb", "vdc", "vdd", "sda", "sdb", "sdc", "sdd", "nvme0n1", "nvme1n1", "hda", "xvda",
+    ] {
+        if !disks.iter().any(|d| d == fallback) {
+            disks.push(fallback.to_string());
+        }
+    }
+    disks.sort();
+    disks
+}
+
 fn resolve_esp_source_device(source: &str) -> Option<String> {
     if source.starts_with("/dev/") {
         return Some(source.to_string());
@@ -389,14 +438,11 @@ fn resolve_esp_source_device(source: &str) -> Option<String> {
     if target_uuid.is_empty() {
         return None;
     }
-    const CANDIDATE_DISKS: &[&str] = &[
-        "vda", "vdb", "vdc", "sda", "sdb", "sdc", "nvme0n1", "nvme1n1", "hda", "xvda",
-    ];
-    for disk in CANDIDATE_DISKS {
+    for disk in discover_whole_disk_devices() {
         let dev_path = format!("/dev/{}", disk);
         if let Ok(mut file) = fs::File::open(&dev_path) {
             if let Some(part_num) = find_gpt_part_index_for_uuid(&mut file, &target_uuid) {
-                return Some(format_partition_dev_path(disk, part_num));
+                return Some(format_partition_dev_path(&disk, part_num));
             }
         }
     }
@@ -2255,7 +2301,14 @@ mod tests {
             ))
         );
         assert_eq!(format_partition_dev_path("vda", 1), "/dev/vda1");
+        assert_eq!(format_partition_dev_path("sdd", 1), "/dev/sdd1");
         assert_eq!(format_partition_dev_path("nvme0n1", 1), "/dev/nvme0n1p1");
+        assert!(is_whole_disk_dev_name("sdd"));
+        assert!(is_whole_disk_dev_name("vda"));
+        assert!(is_whole_disk_dev_name("nvme0n1"));
+        assert!(!is_whole_disk_dev_name("sdd1"));
+        assert!(!is_whole_disk_dev_name("nvme0n1p1"));
+        assert!(!is_whole_disk_dev_name("ttyS0"));
 
         // Build minimal synthetic GPT image with partition 1 having unique GUID aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.
         let mut disk = vec![0u8; 4 * 512];
