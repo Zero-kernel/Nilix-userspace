@@ -7,9 +7,10 @@
 //! confirmation, manual rollback, and capacity-aware garbage collection
 //! (256 MiB default -> 5 generations; legacy 48 MiB -> 2 generations).
 
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -624,6 +625,90 @@ struct StatVfs {
 
 extern "C" {
     fn statvfs(path: *const core::ffi::c_char, buf: *mut StatVfs) -> i32;
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+const LOCK_EX: i32 = 2;
+
+struct EspLockGuard {
+    _file: File,
+}
+
+/// Acquire an exclusive advisory lock for mutating operations on the same ESP
+/// so concurrent `update`, `gc`, `confirm`, `rollback`, and `migrate` serialize.
+fn acquire_esp_lock(esp_dir: &Path) -> Result<EspLockGuard, String> {
+    let loader_dir = esp_dir.join("loader");
+    fs::create_dir_all(&loader_dir)
+        .map_err(|e| format!("failed creating {}: {}", loader_dir.display(), e))?;
+    let lock_path = loader_dir.join(".nilix-kernel.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("failed opening ESP lock {}: {}", lock_path.display(), e))?;
+    let fd = file.as_raw_fd();
+    loop {
+        let rc = unsafe { flock(fd, LOCK_EX) };
+        if rc == 0 {
+            return Ok(EspLockGuard { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!(
+            "failed acquiring exclusive ESP lock {}: {}",
+            lock_path.display(),
+            err
+        ));
+    }
+}
+
+fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("failed reading {}: {}", path.display(), e)),
+    }
+}
+
+fn collect_boot_cfg_referenced_gens(esp_dir: &Path) -> Result<BTreeSet<String>, String> {
+    let mut ids = BTreeSet::new();
+    for rel in ["loader/nilix.cfg", "loader/nilix.cfg.bak"] {
+        let path = esp_dir.join(rel);
+        let Some(bytes) = read_optional_file(&path)? else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            for prefix in ["default ", "known_good ", "id "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    if let Some(tok) = rest.split_ascii_whitespace().next() {
+                        if !tok.is_empty() {
+                            ids.insert(tok.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(rest) = line.strip_prefix("kernel ") {
+                let norm = rest.trim().replace('\\', "/");
+                if let Some(after) = norm.strip_prefix("/nilix/gen/") {
+                    if let Some(gen_id) = after.split('/').next() {
+                        if !gen_id.is_empty() {
+                            ids.insert(gen_id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// Query `(total_bytes, available_bytes)` for a directory via `statvfs`.
@@ -1528,11 +1613,11 @@ fn install_boot_config_and_commit_state_with_efi(
     let efi_path = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI");
     let efi_bak = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.bak");
 
-    let prev_cfg = fs::read(&cfg_path).ok();
-    let prev_tries = fs::read(&tries_path).ok();
-    let prev_tries_bak = fs::read(&tries_bak).ok();
+    let prev_cfg = read_optional_file(&cfg_path)?;
+    let prev_tries = read_optional_file(&tries_path)?;
+    let prev_tries_bak = read_optional_file(&tries_bak)?;
     let prev_efi = if staged_efi.is_some() {
-        fs::read(&efi_path).ok()
+        read_optional_file(&efi_path)?
     } else {
         None
     };
@@ -1975,6 +2060,7 @@ fn cmd_update(
     allow_downgrade: bool,
 ) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let trusted_keys = load_trusted_pubkeys(explicit_key, &paths.keys_dir)?;
 
@@ -2206,6 +2292,7 @@ fn cmd_confirm(
     rollback_override: Option<&str>,
 ) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
     let running_id = gen_override
@@ -2345,6 +2432,7 @@ fn verify_generation_on_esp(esp_dir: &Path, gen: &GenerationRecord) -> Result<()
 
 fn cmd_rollback(paths: &CommonPaths, target_override: Option<&str>) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let target_id = if let Some(id) = target_override {
         let rec = state
@@ -2444,31 +2532,63 @@ fn run_gc_internal(
         }
     }
 
-    // Also reclaim any orphaned/unindexed generation directories left behind by an
-    // interrupted update (e.g., power loss) so ESP space cannot leak permanently.
+    // Reclaim orphaned/unindexed generation directories ONLY when a reliable
+    // non-empty state index exists on disk, while protecting any generation
+    // still referenced by `\loader\nilix.cfg` or `\loader\nilix.cfg.bak`.
     let mut orphan_removed: Vec<String> = Vec::new();
-    let gen_root = paths.esp_dir.join("nilix/gen");
-    if let Ok(entries) = fs::read_dir(&gen_root) {
-        for entry in entries.flatten() {
-            if let Ok(name) = entry.file_name().into_string() {
-                let is_indexed = state.generations.iter().any(|g| g.id == name);
-                let is_running = running_id.as_deref() == Some(name.as_str());
-                if !is_indexed && !is_running {
-                    let path = entry.path();
-                    if fs::remove_dir_all(&path).is_ok() {
-                        orphan_removed.push(name);
+    let mut failed_removals: Vec<String> = Vec::new();
+    let has_reliable_index =
+        !state.generations.is_empty() && paths.state_dir.join("index.json").is_file();
+    if has_reliable_index {
+        let cfg_refs = collect_boot_cfg_referenced_gens(&paths.esp_dir)?;
+        let gen_root = paths.esp_dir.join("nilix/gen");
+        match fs::read_dir(&gen_root) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let entry = entry_res
+                        .map_err(|e| format!("failed iterating {}: {}", gen_root.display(), e))?;
+                    let name = match entry.file_name().into_string() {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    let is_indexed = state.generations.iter().any(|g| g.id == name);
+                    let is_running = running_id.as_deref() == Some(name.as_str());
+                    let is_referenced = cfg_refs.contains(&name);
+                    if !is_indexed && !is_running && !is_referenced {
+                        let path = entry.path();
+                        match fs::remove_dir_all(&path) {
+                            Ok(()) => orphan_removed.push(name),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                failed_removals.push(format!(
+                                    "{} ({}): {}",
+                                    name,
+                                    path.display(),
+                                    e
+                                ));
+                            }
+                        }
                     }
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("failed reading {}: {}", gen_root.display(), e));
             }
         }
     }
 
     if remove_ids.is_empty() {
+        if !failed_removals.is_empty() {
+            return Err(format!(
+                "failed deleting orphan generation directory on ESP: {}",
+                failed_removals.join("; ")
+            ));
+        }
         return Ok(orphan_removed);
     }
 
     let mut actually_removed: Vec<String> = Vec::new();
-    let mut failed_removals: Vec<String> = Vec::new();
     for id in &remove_ids {
         let dir = paths.esp_dir.join("nilix/gen").join(id);
         match fs::remove_dir_all(&dir) {
@@ -2514,6 +2634,7 @@ fn run_gc_internal(
 
 fn cmd_gc(paths: &CommonPaths, keep_override: Option<usize>) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let removed = run_gc_internal(&mut state, paths, keep_override)?;
     if removed.is_empty() {
@@ -2638,6 +2759,7 @@ fn migrate_legacy_esp_into_state(
 
 fn cmd_migrate(paths: &CommonPaths) -> Result<(), String> {
     paths.require_writable_esp()?;
+    let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     if !state.generations.is_empty() {
         println!(
@@ -3417,36 +3539,72 @@ mod tests {
         .is_err());
         assert_eq!(fs::read(&active_efi).unwrap(), b"OLD_EFI_V1");
 
-        // Verify that if `atomic_install_boot_config` fails mid-way after removing
-        // `boot-tries.cfg`, BOTH `boot-tries.cfg` and `boot-tries.cfg.bak` AND
-        // `BOOTX64.EFI` are restored cleanly!
+        // Verify unreadable snapshot (e.g., directory at EFI path) aborts BEFORE
+        // modifying the ESP so rollback never deletes an unreadable active binary.
         let good_state_dir = base.join("good-state");
         fs::create_dir_all(&good_state_dir).unwrap();
         let tries_path = esp.join("loader/boot-tries.cfg");
         let tries_bak = esp.join("loader/boot-tries.cfg.bak");
         fs::write(&tries_path, "g0002 0\n").unwrap();
         fs::write(&tries_bak, "g0002 1\n").unwrap();
-        // Replace `loader/nilix.cfg` with a non-empty directory so `fs::rename(cfg_new, cfg_path)` fails!
-        fs::remove_file(esp.join("loader/nilix.cfg")).unwrap();
-        fs::create_dir_all(esp.join("loader/nilix.cfg/blocker")).unwrap();
 
-        let paths2 = CommonPaths {
-            esp_dir: esp.clone(),
+        let efi_dir_blocker = base.join("esp-bad-efi");
+        fs::create_dir_all(efi_dir_blocker.join("loader")).unwrap();
+        fs::create_dir_all(efi_dir_blocker.join("EFI/BOOT/BOOTX64.EFI")).unwrap();
+        let staged_efi2 = efi_dir_blocker.join("EFI/BOOT/BOOTX64.EFI.new");
+        fs::write(&staged_efi2, b"NEW_EFI").unwrap();
+        let bad_efi_paths = CommonPaths {
+            esp_dir: efi_dir_blocker.clone(),
             esp_explicit: true,
-            state_dir: good_state_dir,
+            state_dir: good_state_dir.clone(),
             keys_dir: base.join("keys"),
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: None,
         };
         assert!(install_boot_config_and_commit_state_with_efi(
-            &paths2,
+            &bad_efi_paths,
             &st,
             "schema 2\ndefault g0001\n",
             BootTriesAction::Remove,
-            Some(&staged_efi),
+            Some(&staged_efi2),
         )
         .is_err());
+        assert!(efi_dir_blocker.join("EFI/BOOT/BOOTX64.EFI").is_dir());
+
+        // Verify GC with missing/empty state index NEVER deletes generations on ESP!
+        let orphan_esp = base.join("esp-orphan");
+        fs::create_dir_all(orphan_esp.join("loader")).unwrap();
+        fs::create_dir_all(orphan_esp.join("nilix/gen/g0001")).unwrap();
+        fs::write(orphan_esp.join("nilix/gen/g0001/kernel.elf"), b"keep-me").unwrap();
+        let empty_state_dir = base.join("empty-state");
+        fs::create_dir_all(&empty_state_dir).unwrap();
+        let mut empty_st = LocalKernelState::default_empty();
+        let orphan_paths = CommonPaths {
+            esp_dir: orphan_esp.clone(),
+            esp_explicit: true,
+            state_dir: empty_state_dir,
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(256),
+            cmdline_override: None,
+        };
+        let removed_empty = run_gc_internal(&mut empty_st, &orphan_paths, None).unwrap();
+        assert!(removed_empty.is_empty());
+        assert!(orphan_esp.join("nilix/gen/g0001/kernel.elf").is_file());
+
+        // Verify `restore_esp_boot_state` restores tries + tries.bak + active EFI.
+        fs::remove_file(&tries_path).unwrap();
+        fs::remove_file(&tries_bak).unwrap();
+        fs::write(&active_efi, b"NEW_EFI_V2").unwrap();
+        restore_esp_boot_state(
+            &esp,
+            Some(orig_cfg.as_bytes()),
+            Some(b"g0002 0\n"),
+            Some(b"g0002 1\n"),
+            Some(b"OLD_EFI_V1"),
+            true,
+        );
         assert_eq!(fs::read_to_string(&tries_path).unwrap(), "g0002 0\n");
         assert_eq!(fs::read_to_string(&tries_bak).unwrap(), "g0002 1\n");
         assert_eq!(fs::read(&active_efi).unwrap(), b"OLD_EFI_V1");
