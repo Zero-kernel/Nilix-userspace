@@ -717,6 +717,44 @@ fn collect_boot_cfg_referenced_gens(esp_dir: &Path) -> Result<BTreeSet<String>, 
     Ok(ids)
 }
 
+/// Detect whether the ESP already contains a managed Schema v2 boot menu or any
+/// generation subdirectories under `\nilix\gen\`. Used to refuse overwriting an
+/// already-managed ESP when `/var/lib/nilix/generations/index.json` is missing.
+fn esp_has_managed_layout(esp_dir: &Path) -> Result<bool, String> {
+    let gen_root = esp_dir.join("nilix/gen");
+    match fs::read_dir(&gen_root) {
+        Ok(mut entries) => {
+            if let Some(first) = entries.next() {
+                first.map_err(|e| format!("failed reading {}: {}", gen_root.display(), e))?;
+                return Ok(true);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("failed reading {}: {}", gen_root.display(), e)),
+    }
+
+    for rel in ["loader/nilix.cfg", "loader/nilix.cfg.bak"] {
+        let path = esp_dir.join(rel);
+        let Some(bytes) = read_optional_file(&path)? else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line == "schema 2"
+                || line.to_ascii_lowercase().contains("\\nilix\\gen\\")
+                || line.to_ascii_lowercase().contains("/nilix/gen/")
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Query `(total_bytes, available_bytes)` for a directory via `statvfs`.
 fn fs_space_bytes(path: &Path) -> Option<(u64, u64)> {
     let mut cpath = path.to_string_lossy().as_bytes().to_vec();
@@ -2116,12 +2154,21 @@ fn cmd_update(
         return Err("manifest ABI metadata does not match signed channel index".to_string());
     }
 
-    // If this ESP still uses a legacy ISO-install layout (`\kernel.elf` without
-    // managed generations), automatically migrate it into `g0001` (known-good +
-    // fallback + preserved `root=PARTUUID` & `nilix.gui=1`) BEFORE staging the
-    // downloaded kernel so the first update always has a verified rollback target.
-    if state.generations.is_empty() && paths.esp_dir.join("kernel.elf").is_file() {
-        migrate_legacy_esp_into_state(paths, &mut state)?;
+    // If the state index is empty on an ESP that already has a managed Schema v2
+    // layout or existing generation directories, refuse to overwrite or reset it!
+    if state.generations.is_empty() {
+        if esp_has_managed_layout(&paths.esp_dir)? {
+            return Err(format!(
+                "refusing update on {}: ESP already has a managed Schema v2 menu or generation directories, but state index in {} is missing/empty",
+                paths.esp_dir.display(),
+                paths.state_dir.display()
+            ));
+        }
+        // Legitimate first update on a legacy ISO-install ESP (`\kernel.elf` only):
+        // auto-migrate into `g0001` (known-good + fallback + preserved root PARTUUID).
+        if paths.esp_dir.join("kernel.elf").is_file() {
+            migrate_legacy_esp_into_state(paths, &mut state)?;
+        }
     }
 
     // Ensure there is a known-good rollback baseline before staging a new generation.
@@ -2170,12 +2217,27 @@ fn cmd_update(
             .unwrap_or(1),
     );
     let new_id = format!("g{:04}", seq);
-    let gen_dir = paths.esp_dir.join("nilix/gen").join(&new_id);
+    let gen_root = paths.esp_dir.join("nilix/gen");
+    let gen_dir = gen_root.join(&new_id);
     let fallback_kernel = paths.esp_dir.join("nilix/fallback/kernel.elf");
     let efi_new_path = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.new");
+    let mut created_gen_dir = false;
     let mut created_fallback = false;
 
     let stage_and_commit = (|| -> Result<GenRole, String> {
+        // Reserve the new generation directory exclusively so staging can never
+        // truncate an existing generation on ESP (including case-insensitive FAT32).
+        fs::create_dir_all(&gen_root)
+            .map_err(|e| format!("failed creating {}: {}", gen_root.display(), e))?;
+        fs::create_dir(&gen_dir).map_err(|e| {
+            format!(
+                "refusing to overwrite existing generation directory {}: {}",
+                gen_dir.display(),
+                e
+            )
+        })?;
+        created_gen_dir = true;
+
         // Copy & read-back verify kernel.elf (+ optional initramfs.cpio).
         copy_and_verify_sha256(
             &unpacked.kernel_bytes,
@@ -2273,8 +2335,11 @@ fn cmd_update(
     let new_role = match stage_and_commit {
         Ok(role) => role,
         Err(e) => {
-            // Reclaim any uncommitted ESP files so a failed update never leaks space.
-            let _ = fs::remove_dir_all(&gen_dir);
+            // Reclaim ONLY files created by this update so existing generations
+            // are never deleted on error.
+            if created_gen_dir {
+                let _ = fs::remove_dir_all(&gen_dir);
+            }
             let _ = fs::remove_file(&efi_new_path);
             if created_fallback {
                 let _ = fs::remove_file(&fallback_kernel);
@@ -2721,6 +2786,12 @@ fn migrate_legacy_esp_into_state(
     paths: &CommonPaths,
     state: &mut LocalKernelState,
 ) -> Result<(), String> {
+    if esp_has_managed_layout(&paths.esp_dir)? {
+        return Err(format!(
+            "refusing legacy migration on {}: ESP already has a managed Schema v2 menu or generation directories",
+            paths.esp_dir.display()
+        ));
+    }
     let legacy_kernel = paths.esp_dir.join("kernel.elf");
     if !legacy_kernel.is_file() {
         return Err(format!(
@@ -3388,6 +3459,12 @@ mod tests {
         assert_eq!(st.generations[0].role, GenRole::KnownGood);
         assert!(esp.join("nilix/gen/g0001/kernel.elf").is_file());
         assert!(esp.join("nilix/fallback/kernel.elf").is_file());
+
+        // Once managed, an empty state index must REFUSE re-migration and protect existing gens!
+        assert!(esp_has_managed_layout(&esp).unwrap());
+        let mut empty_st = LocalKernelState::default_empty();
+        assert!(migrate_legacy_esp_into_state(&paths, &mut empty_st).is_err());
+        assert!(esp.join("nilix/gen/g0001/kernel.elf").is_file());
         let _ = fs::remove_dir_all(&base);
     }
 
