@@ -138,7 +138,7 @@ pub fn estimated_edition_requirements(edition: &str) -> (u64, u64) {
     match edition {
         "glibc-base" => (45_000, 5_500),          // ~176 MiB, ~4.5k inodes
         "glibc-x11" => (170_000, 16_000),         // ~664 MiB, ~14k inodes
-        "glibc-wayland" => (360_000, 32_000),     // ~1.40 GiB (Desktop + Firefox + Rescue), ~28k inodes
+        "glibc-wayland" => (360_000, 32_000), // ~1.40 GiB (Desktop + Firefox + Rescue), ~28k inodes
         "glibc-workstation" => (720_000, 52_000), // ~2.81 GiB (Full Dev + Apps), ~45k inodes
         _ => (45_000, 5_500),
     }
