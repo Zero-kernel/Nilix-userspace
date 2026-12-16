@@ -9,10 +9,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Once;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ed25519::{parse_pubkey_text, parse_sig_text, verify_ed25519};
 use crate::sha256::{constant_time_eq, parse_hex_bytes, sha256_file, to_hex, Sha256};
@@ -640,7 +640,7 @@ fn fs_space_bytes(path: &Path) -> Option<(u64, u64)> {
     ))
 }
 
-/// Compute retention budget from ESP size (Decision #1):
+/// Compute retention budget from nominal ESP size (Decision #1):
 /// - `< 128 MiB` (legacy 48 MiB ESP) -> `2`
 /// - `128..255 MiB`                  -> `3`
 /// - `>= 256 MiB` (default 256 MiB)  -> `5`
@@ -652,6 +652,42 @@ pub fn keep_generations_for_esp_mb(esp_mb: u64) -> usize {
     } else {
         2
     }
+}
+
+/// Convert `statvfs` total data-cluster bytes to nominal ESP MiB.
+///
+/// FAT32 `statvfs.f_blocks` excludes reserved sectors and FAT tables, so a
+/// formatted 256 MiB ESP reports ~251–254 MiB and a 128 MiB ESP reports ~126 MiB.
+/// Rounding up to the nearest 16 MiB boundary aligns `statvfs` with the nominal
+/// partition geometry used by image builders and `nilix-install`.
+pub fn nominal_esp_mb_from_statvfs_bytes(total_bytes: u64) -> u64 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    const ALIGN_BYTES: u64 = 16 * 1024 * 1024;
+    let rounded = total_bytes
+        .saturating_add(ALIGN_BYTES - 1)
+        .saturating_div(ALIGN_BYTES)
+        .saturating_mul(16);
+    rounded.max(1)
+}
+
+fn parse_kernel_toml_keep_generations(config_path: &Path) -> Option<usize> {
+    let raw = fs::read_to_string(config_path).ok()?;
+    for raw_line in raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix("keep_generations") {
+            let rest = rest.trim_start();
+            if let Some(val_str) = rest.strip_prefix('=') {
+                if let Ok(n) = val_str.trim().parse::<usize>() {
+                    if (1..=MAX_BOOT_ENTRIES).contains(&n) {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn write_file_synced(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -812,44 +848,28 @@ fn parse_ustar_bytes(tar_data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Strin
 fn decompress_nkpkg_to_tar(pkg_path: &Path) -> Result<Vec<u8>, String> {
     let raw_bytes = fs::read(pkg_path)
         .map_err(|e| format!("failed reading package {}: {}", pkg_path.display(), e))?;
-    // Zstandard magic: 28 B5 2F FD
+    // Zstandard magic: 28 B5 2F FD — decode natively in pure Rust (`ruzstd`)
+    // so minimal musl rootfs images need no external `zstd` binary.
     if raw_bytes.len() >= 4 && raw_bytes[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        let mut child = Command::new("zstd")
-            .args(["-dc", "--"])
-            .arg(pkg_path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
+        let mut decoder = ruzstd::StreamingDecoder::new(Cursor::new(&raw_bytes))
+            .map_err(|e| format!("zstd header error in {}: {}", pkg_path.display(), e))?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = decoder.read(&mut buf).map_err(|e| {
                 format!(
-                    "failed spawning zstd to unpack {}: {}",
+                    "zstd decompression failed for {}: {}",
                     pkg_path.display(),
                     e
                 )
             })?;
-
-        let mut stdout = child.stdout.take().ok_or("zstd stdout missing")?;
-        let mut out = Vec::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = stdout
-                .read(&mut buf)
-                .map_err(|e| format!("error reading zstd output: {}", e))?;
             if n == 0 {
                 break;
             }
             if (out.len() + n) as u64 > MAX_NKPKG_TOTAL_BYTES {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err("decompressed nkpkg exceeds 128 MiB safety bound".to_string());
             }
             out.extend_from_slice(&buf[..n]);
-        }
-        let status = child
-            .wait()
-            .map_err(|e| format!("zstd wait failed: {}", e))?;
-        if !status.success() {
-            return Err(format!("zstd decompression failed with status {}", status));
         }
         Ok(out)
     } else {
@@ -1349,10 +1369,17 @@ fn render_schema_v2_boot_cfg(
     Ok(out)
 }
 
+#[derive(Copy, Clone, Debug)]
+enum BootTriesAction<'a> {
+    Write(&'a str, u8),
+    Remove,
+    PreserveExisting,
+}
+
 fn atomic_install_boot_config(
     esp_dir: &Path,
     cfg_text: &str,
-    tries_entry: Option<(&str, u8)>,
+    tries_action: BootTriesAction<'_>,
 ) -> Result<(), String> {
     let loader_dir = esp_dir.join("loader");
     fs::create_dir_all(&loader_dir)
@@ -1374,26 +1401,33 @@ fn atomic_install_boot_config(
         }
     }
 
-    // 3. Update or clear `\loader\boot-tries.cfg` (preserving `.bak` when overwriting).
+    // 3. Update, clear, or preserve `\loader\boot-tries.cfg`.
     let tries_path = loader_dir.join("boot-tries.cfg");
     let tries_bak = loader_dir.join("boot-tries.cfg.bak");
-    if let Some((id, count)) = tries_entry {
-        if tries_path.is_file() {
-            if let Ok(prev) = fs::read(&tries_path) {
-                if !prev.is_empty() {
-                    let _ = write_file_synced(&tries_bak, &prev);
+    match tries_action {
+        BootTriesAction::Write(id, count) => {
+            if tries_path.is_file() {
+                if let Ok(prev) = fs::read(&tries_path) {
+                    if !prev.is_empty() {
+                        let _ = write_file_synced(&tries_bak, &prev);
+                    }
                 }
             }
+            let body = format!(
+                "# Nilix boot-tries state (staged by nilixctl)\n{} {}\n",
+                id,
+                count.min(9)
+            );
+            write_file_synced(&tries_path, body.as_bytes())?;
         }
-        let body = format!(
-            "# Nilix boot-tries state (staged by nilixctl)\n{} {}\n",
-            id,
-            count.min(9)
-        );
-        write_file_synced(&tries_path, body.as_bytes())?;
-    } else {
-        let _ = fs::remove_file(&tries_path);
-        let _ = fs::remove_file(&tries_bak);
+        BootTriesAction::Remove => {
+            let _ = fs::remove_file(&tries_path);
+            let _ = fs::remove_file(&tries_bak);
+        }
+        BootTriesAction::PreserveExisting => {
+            // GC rewrites nilix.cfg only; never clobber the bootloader's
+            // decremented retry counter for an in-flight staged boot.
+        }
     }
 
     // 4. Atomically swap `nilix.cfg.new` -> `nilix.cfg`.
@@ -1432,11 +1466,34 @@ fn read_proc_cmdline(override_cmdline: Option<&str>) -> String {
 
 struct CommonPaths {
     esp_dir: PathBuf,
+    esp_explicit: bool,
     state_dir: PathBuf,
     keys_dir: PathBuf,
     config_path: PathBuf,
     esp_mb_override: Option<u64>,
     cmdline_override: Option<String>,
+}
+
+fn proc_mounts_has_writable_esp(esp_dir: &Path, mounts_text: &str) -> bool {
+    let target = fs::canonicalize(esp_dir).unwrap_or_else(|_| esp_dir.to_path_buf());
+    let target_str = target.to_string_lossy();
+    let raw_str = esp_dir.to_string_lossy();
+    for line in mounts_text.lines() {
+        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let mnt = parts[1];
+        let fstype = parts[2];
+        let opts = parts[3];
+        let matches_path = mnt == target_str.as_ref() || mnt == raw_str.as_ref();
+        let is_fat = matches!(fstype, "vfat" | "fat32" | "msdos");
+        let is_ro = opts.split(',').any(|o| o == "ro");
+        if matches_path && is_fat && !is_ro {
+            return true;
+        }
+    }
+    false
 }
 
 impl CommonPaths {
@@ -1448,6 +1505,7 @@ impl CommonPaths {
             .unwrap_or_else(|| PathBuf::from(DEFAULT_ESP_DIRS[0]));
         Self {
             esp_dir,
+            esp_explicit: false,
             state_dir: PathBuf::from(DEFAULT_STATE_DIR),
             keys_dir: PathBuf::from(DEFAULT_KEYS_DIR),
             config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
@@ -1456,36 +1514,158 @@ impl CommonPaths {
         }
     }
 
+    fn require_writable_esp(&self) -> Result<(), String> {
+        if self.esp_explicit {
+            return Ok(());
+        }
+        let has_esp_layout =
+            self.esp_dir.join("EFI").is_dir() || self.esp_dir.join("loader").is_dir();
+        if !has_esp_layout {
+            return Err(format!(
+                "ESP is not mounted at {} (missing EFI/ and loader/ directories); mount the FAT32 ESP writable or pass --esp <dir>",
+                self.esp_dir.display()
+            ));
+        }
+        if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+            if !proc_mounts_has_writable_esp(&self.esp_dir, &mounts) {
+                return Err(format!(
+                    "ESP at {} is not a writable mounted FAT32 filesystem in /proc/mounts; refusing implicit write",
+                    self.esp_dir.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn effective_esp_mb(&self) -> u64 {
         if let Some(mb) = self.esp_mb_override {
             return mb;
         }
         if let Some((total, _)) = fs_space_bytes(&self.esp_dir) {
-            return total / (1024 * 1024);
+            return nominal_esp_mb_from_statvfs_bytes(total);
         }
         256
     }
+
+    fn effective_keep_generations(&self, keep_override: Option<usize>) -> usize {
+        if let Some(k) = keep_override {
+            return k.max(1);
+        }
+        if let Some(mb) = self.esp_mb_override {
+            return keep_generations_for_esp_mb(mb);
+        }
+        if let Some(cfg_keep) = parse_kernel_toml_keep_generations(&self.config_path) {
+            return cfg_keep.max(1);
+        }
+        keep_generations_for_esp_mb(self.effective_esp_mb())
+    }
+}
+
+fn ensure_rustls_crypto_provider() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    });
+}
+
+fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
+    ensure_rustls_crypto_provider();
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .build()
+        .into()
+}
+
+fn fetch_http_bytes(url: &str, timeout_secs: u64, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let agent = build_http_agent(timeout_secs);
+    let resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("HTTP fetch failed for {}: {}", url, e))?;
+    let mut reader = resp.into_body().into_reader();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("error reading HTTP response from {}: {}", url, e))?;
+        if n == 0 {
+            break;
+        }
+        if (out.len() + n) as u64 > max_bytes {
+            return Err(format!(
+                "remote payload from {} exceeds {}-byte safety bound",
+                url, max_bytes
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+fn is_http_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+fn derive_sig_location(index_src: &str) -> String {
+    if is_http_url(index_src) {
+        if let Some(qpos) = index_src.find(['?', '#']) {
+            return format!("{}.sig{}", &index_src[..qpos], &index_src[qpos..]);
+        }
+    }
+    format!("{}.sig", index_src)
+}
+
+fn join_relative_url(base_url: &str, rel: &str) -> Result<String, String> {
+    if is_http_url(rel) {
+        return Ok(rel.to_string());
+    }
+    if rel.is_empty() || rel.bytes().any(|b| b <= 0x20 || b == b'\\') {
+        return Err(format!("invalid relative package URL '{}'", rel));
+    }
+    let clean_base = base_url.split(['?', '#']).next().unwrap_or(base_url);
+    let scheme_end = clean_base
+        .find("://")
+        .ok_or_else(|| format!("malformed base URL '{}'", base_url))?;
+    let after_scheme = &clean_base[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find('/')
+        .map(|i| scheme_end + 3 + i)
+        .unwrap_or(clean_base.len());
+    let origin = &clean_base[..authority_end];
+
+    let rel_path_only = rel.split(['?', '#']).next().unwrap_or(rel);
+    if rel_path_only.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "relative package URL '{}' contains disallowed '..' traversal",
+            rel
+        ));
+    }
+
+    if rel.starts_with('/') {
+        return Ok(format!("{}{}", origin, rel));
+    }
+
+    let trimmed = rel.trim_start_matches("./");
+    let base_dir = match clean_base[authority_end..].rfind('/') {
+        Some(pos) => &clean_base[..authority_end + pos + 1],
+        None => return Ok(format!("{}/{}", origin, trimmed)),
+    };
+    Ok(format!("{}{}", base_dir, trimmed))
 }
 
 fn fetch_bytes_from_path_or_url(src: &str) -> Result<Vec<u8>, String> {
+    if is_http_url(src) {
+        return fetch_http_bytes(src, 60, MAX_NKPKG_TOTAL_BYTES);
+    }
     let p = Path::new(src);
     if p.is_file() {
         return fs::read(p).map_err(|e| format!("failed reading {}: {}", p.display(), e));
-    }
-    if src.starts_with("http://") || src.starts_with("https://") {
-        let out = Command::new("curl")
-            .args(["-fsSL", "--max-time", "60", src])
-            .output()
-            .map_err(|e| format!("failed running curl for {}: {}", src, e))?;
-        if !out.status.success() {
-            return Err(format!(
-                "curl download failed for {} ({}): {}",
-                src,
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        return Ok(out.stdout);
     }
     Err(format!(
         "source '{}' is neither a local file nor http(s) URL",
@@ -1505,6 +1685,19 @@ fn resolve_package_path(
         }
         return Ok(p.to_path_buf());
     }
+    if is_http_url(pkg_url) || is_http_url(index_src) {
+        let resolved_url = if is_http_url(pkg_url) {
+            pkg_url.to_string()
+        } else {
+            join_relative_url(index_src, pkg_url)?
+        };
+        fs::create_dir_all(cache_dir)
+            .map_err(|e| format!("failed creating cache dir {}: {}", cache_dir.display(), e))?;
+        let dst = cache_dir.join("staged.nkpkg.tar.zst");
+        let payload = fetch_http_bytes(&resolved_url, 120, MAX_NKPKG_TOTAL_BYTES)?;
+        write_file_synced(&dst, &payload)?;
+        return Ok(dst);
+    }
     // Local file path directly or relative to index.json directory.
     let direct = Path::new(pkg_url);
     if direct.is_file() {
@@ -1522,21 +1715,6 @@ fn resolve_package_path(
             return Ok(sibling);
         }
     }
-    if pkg_url.starts_with("http://") || pkg_url.starts_with("https://") {
-        fs::create_dir_all(cache_dir)
-            .map_err(|e| format!("failed creating cache dir {}: {}", cache_dir.display(), e))?;
-        let dst = cache_dir.join("staged.nkpkg.tar.zst");
-        let status = Command::new("curl")
-            .args(["-fsSL", "--max-time", "120", "-o"])
-            .arg(&dst)
-            .arg(pkg_url)
-            .status()
-            .map_err(|e| format!("failed running curl for {}: {}", pkg_url, e))?;
-        if !status.success() {
-            return Err(format!("failed downloading package from {}", pkg_url));
-        }
-        return Ok(dst);
-    }
     Err(format!("unable to resolve package '{}'", pkg_url))
 }
 
@@ -1549,7 +1727,7 @@ fn cmd_list(paths: &CommonPaths) -> Result<(), String> {
     let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
     let running = parse_cmdline_kv(&cmdline, "nilix.gen");
     let esp_mb = paths.effective_esp_mb();
-    let keep = keep_generations_for_esp_mb(esp_mb);
+    let keep = paths.effective_keep_generations(None);
 
     println!(
         "Channel: {} (userspace: {})  LastSeq: {}  ESP: {} MiB (keep={})",
@@ -1607,7 +1785,7 @@ fn cmd_status(paths: &CommonPaths) -> Result<(), String> {
     println!(
         "ESP Capacity       : {} MiB (keep_generations={})",
         esp_mb,
-        keep_generations_for_esp_mb(esp_mb)
+        paths.effective_keep_generations(None)
     );
     if let Some(rb) = rollback_from {
         println!("Rollback Notice    : booted via auto-rollback from {}", rb);
@@ -1626,13 +1804,14 @@ fn cmd_update(
     tries: u8,
     allow_downgrade: bool,
 ) -> Result<(), String> {
+    paths.require_writable_esp()?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let trusted_keys = load_trusted_pubkeys(explicit_key, &paths.keys_dir)?;
 
     let index_bytes = fetch_bytes_from_path_or_url(index_src)?;
     let sig_location = sig_src
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{}.sig", index_src));
+        .unwrap_or_else(|| derive_sig_location(index_src));
     let sig_bytes = fetch_bytes_from_path_or_url(&sig_location)?;
     let sig_text =
         core::str::from_utf8(&sig_bytes).map_err(|_| "signature file is not valid UTF-8")?;
@@ -1679,8 +1858,7 @@ fn cmd_update(
     let existing_kg_id = state.known_good().map(|g| g.id.clone());
 
     // Capacity check + pre-GC on tight ESPs (e.g., legacy 48 MiB).
-    let esp_mb = paths.effective_esp_mb();
-    let keep = keep_generations_for_esp_mb(esp_mb);
+    let keep = paths.effective_keep_generations(None);
     let needed_bytes = (unpacked.kernel_bytes.len() as u64)
         .saturating_add(
             unpacked
@@ -1796,7 +1974,11 @@ fn cmd_update(
 
     // Render & atomically install `\loader\nilix.cfg` (+ `.bak` + `boot-tries.cfg`).
     let cfg_text = render_schema_v2_boot_cfg(&state, &new_id, &effective_kg_id)?;
-    atomic_install_boot_config(&paths.esp_dir, &cfg_text, tries_pair)?;
+    let tries_action = match tries_pair {
+        Some((id, count)) => BootTriesAction::Write(id, count),
+        None => BootTriesAction::Remove,
+    };
+    atomic_install_boot_config(&paths.esp_dir, &cfg_text, tries_action)?;
     state.save(&paths.state_dir)?;
 
     println!(
@@ -1814,6 +1996,7 @@ fn cmd_confirm(
     gen_override: Option<&str>,
     rollback_override: Option<&str>,
 ) -> Result<(), String> {
+    paths.require_writable_esp()?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
     let running_id = gen_override
@@ -1839,7 +2022,7 @@ fn cmd_confirm(
             .map(|g| g.id.clone())
             .unwrap_or_else(|| running_id.clone());
         let cfg_text = render_schema_v2_boot_cfg(&state, &kg_id, &kg_id)?;
-        atomic_install_boot_config(&paths.esp_dir, &cfg_text, None)?;
+        atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::Remove)?;
         state.save(&paths.state_dir)?;
         println!(
             "Confirmed rollback on {}: marked {} as tainted (changed={})",
@@ -1875,7 +2058,7 @@ fn cmd_confirm(
     state.generations[target_idx].tries = 0;
 
     let cfg_text = render_schema_v2_boot_cfg(&state, &running_id, &running_id)?;
-    atomic_install_boot_config(&paths.esp_dir, &cfg_text, None)?;
+    atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::Remove)?;
     state.save(&paths.state_dir)?;
 
     println!("Confirmed generation {} as new known-good.", running_id);
@@ -1883,6 +2066,7 @@ fn cmd_confirm(
 }
 
 fn cmd_rollback(paths: &CommonPaths, target_override: Option<&str>) -> Result<(), String> {
+    paths.require_writable_esp()?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let target_id = if let Some(id) = target_override {
         if !state.generations.iter().any(|g| g.id == id) {
@@ -1934,7 +2118,7 @@ fn cmd_rollback(paths: &CommonPaths, target_override: Option<&str>) -> Result<()
     }
 
     let cfg_text = render_schema_v2_boot_cfg(&state, &target_id, &target_id)?;
-    atomic_install_boot_config(&paths.esp_dir, &cfg_text, None)?;
+    atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::Remove)?;
     state.save(&paths.state_dir)?;
 
     println!(
@@ -1949,10 +2133,8 @@ fn run_gc_internal(
     paths: &CommonPaths,
     keep_override: Option<usize>,
 ) -> Result<Vec<String>, String> {
-    let esp_mb = paths.effective_esp_mb();
-    let keep = keep_override
-        .unwrap_or_else(|| keep_generations_for_esp_mb(esp_mb))
-        .max(1);
+    paths.require_writable_esp()?;
+    let keep = paths.effective_keep_generations(keep_override);
     let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
     let running_id = parse_cmdline_kv(&cmdline, "nilix.gen");
 
@@ -2003,22 +2185,22 @@ fn run_gc_internal(
             .staged()
             .map(|g| g.id.clone())
             .unwrap_or_else(|| kg_id.clone());
-        let tries_pair = state.staged().map(|g| (g.id.as_str(), g.tries.clamp(1, 9)));
         let cfg_text = render_schema_v2_boot_cfg(state, &def_id, &kg_id)?;
-        atomic_install_boot_config(&paths.esp_dir, &cfg_text, tries_pair)?;
+        atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::PreserveExisting)?;
     }
     state.save(&paths.state_dir)?;
     Ok(remove_ids)
 }
 
 fn cmd_gc(paths: &CommonPaths, keep_override: Option<usize>) -> Result<(), String> {
+    paths.require_writable_esp()?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     let removed = run_gc_internal(&mut state, paths, keep_override)?;
     if removed.is_empty() {
         println!(
             "No obsolete generations to reclaim (ESP={} MiB, keep={}).",
             paths.effective_esp_mb(),
-            keep_override.unwrap_or_else(|| keep_generations_for_esp_mb(paths.effective_esp_mb()))
+            paths.effective_keep_generations(keep_override)
         );
     } else {
         println!("Reclaimed generations: {}", removed.join(", "));
@@ -2059,9 +2241,10 @@ fn cmd_channel(paths: &CommonPaths, new_channel: Option<&str>) -> Result<(), Str
             }
             state.channel = ch.to_string();
             state.save(&paths.state_dir)?;
+            let keep_gens = paths.effective_keep_generations(None);
             let toml = format!(
-                "# Nilix OS Kernel Channel Configuration\nchannel = \"{}\"\nuserspace_channel = \"{}\"\n",
-                state.channel, state.userspace_channel
+                "# Nilix OS Kernel Channel Configuration\nchannel = \"{}\"\nuserspace_channel = \"{}\"\nkeep_generations = {}\n",
+                state.channel, state.userspace_channel, keep_gens
             );
             let _ = write_file_synced(&paths.config_path, toml.as_bytes());
             println!("Kernel channel set to '{}'.", ch);
@@ -2071,6 +2254,7 @@ fn cmd_channel(paths: &CommonPaths, new_channel: Option<&str>) -> Result<(), Str
 }
 
 fn cmd_migrate(paths: &CommonPaths) -> Result<(), String> {
+    paths.require_writable_esp()?;
     let mut state = LocalKernelState::load(&paths.state_dir)?;
     if !state.generations.is_empty() {
         println!(
@@ -2133,7 +2317,7 @@ fn cmd_migrate(paths: &CommonPaths) -> Result<(), String> {
     state.next_gen_seq = 2;
 
     let cfg_text = render_schema_v2_boot_cfg(&state, &gen_id, &gen_id)?;
-    atomic_install_boot_config(&paths.esp_dir, &cfg_text, None)?;
+    atomic_install_boot_config(&paths.esp_dir, &cfg_text, BootTriesAction::Remove)?;
     state.save(&paths.state_dir)?;
     println!("Migrated legacy \\kernel.elf into managed generation g0001 (known-good).");
     Ok(())
@@ -2158,6 +2342,7 @@ fn print_kernel_usage() {
            --esp DIR            ESP mount path (default: auto-detect /boot/efi)\n\
            --state DIR          State directory (default: /var/lib/nilix/generations)\n\
            --keys DIR           Trusted pubkey directory (default: /etc/nilix/keys)\n\
+           --config PATH        Kernel policy file (default: /etc/nilix/kernel.toml)\n\
            --key PATH           Explicit Ed25519 pubkey file (e.g. dev.pub)\n\
            --esp-mb N           Override detected ESP size in MiB (for testing)\n\
            --cmdline STR        Override /proc/cmdline (for testing)"
@@ -2194,8 +2379,18 @@ pub fn run_kernel_cli(args: &[String]) -> i32 {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     paths.esp_dir = PathBuf::from(v);
+                    paths.esp_explicit = true;
                 } else {
                     eprintln!("nilixctl kernel: --esp requires a path");
+                    return 2;
+                }
+            }
+            "--config" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    paths.config_path = PathBuf::from(v);
+                } else {
+                    eprintln!("nilixctl kernel: --config requires a path");
                     return 2;
                 }
             }
@@ -2455,9 +2650,14 @@ mod tests {
         }
         st.next_gen_seq = 7;
 
+        // Pre-seed a decremented boot-tries.cfg (g0006 0) to verify GC preserves it!
+        let tries_file = esp.join("loader/boot-tries.cfg");
+        fs::write(&tries_file, "g0006 0\n").unwrap();
+
         // Legacy 48 MiB ESP -> keep=2: g0006(staged), g0005(known-good), g0001(pinned) all protected!
         let paths = CommonPaths {
             esp_dir: esp.clone(),
+            esp_explicit: true,
             state_dir: state_dir.clone(),
             keys_dir: base.join("keys"),
             config_path: base.join("kernel.toml"),
@@ -2471,11 +2671,141 @@ mod tests {
         assert!(esp.join("nilix/gen/g0001/kernel.elf").is_file());
         assert!(!esp.join("nilix/gen/g0002").exists());
 
+        // GC must NEVER clobber the bootloader's decremented boot-tries.cfg!
+        assert_eq!(fs::read_to_string(&tries_file).unwrap(), "g0006 0\n");
+
         let cfg = fs::read_to_string(esp.join("loader/nilix.cfg")).unwrap();
         assert!(cfg.contains("schema 2"));
         assert!(cfg.contains("default g0006"));
         assert!(cfg.contains("known_good g0005"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fat32_statvfs_nominal_rounding_and_kernel_toml_policy() {
+        // Formatted 256 MiB FAT32 reports ~251-254 MiB data clusters -> nominal 256 MiB -> keep=5.
+        assert_eq!(nominal_esp_mb_from_statvfs_bytes(251 * 1024 * 1024), 256);
+        assert_eq!(
+            keep_generations_for_esp_mb(nominal_esp_mb_from_statvfs_bytes(251 * 1024 * 1024)),
+            5
+        );
+        // Formatted 128 MiB FAT32 reports ~126 MiB -> nominal 128 MiB -> keep=3.
+        assert_eq!(nominal_esp_mb_from_statvfs_bytes(126 * 1024 * 1024), 128);
+        assert_eq!(
+            keep_generations_for_esp_mb(nominal_esp_mb_from_statvfs_bytes(126 * 1024 * 1024)),
+            3
+        );
+        // Formatted 48 MiB FAT32 reports ~47 MiB -> nominal 48 MiB -> keep=2.
+        assert_eq!(nominal_esp_mb_from_statvfs_bytes(47 * 1024 * 1024), 48);
+        assert_eq!(
+            keep_generations_for_esp_mb(nominal_esp_mb_from_statvfs_bytes(47 * 1024 * 1024)),
+            2
+        );
+
+        let base = std::env::temp_dir().join(format!("nilixctl-toml-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let toml_path = base.join("kernel.toml");
+        fs::write(
+            &toml_path,
+            "# policy\nchannel = \"rolling\"\nkeep_generations = 5 # nominal 256 MiB\n",
+        )
+        .unwrap();
+        assert_eq!(parse_kernel_toml_keep_generations(&toml_path), Some(5));
+        let paths = CommonPaths {
+            esp_dir: base.clone(),
+            esp_explicit: true,
+            state_dir: base.clone(),
+            keys_dir: base.clone(),
+            config_path: toml_path,
+            esp_mb_override: None,
+            cmdline_override: None,
+        };
+        assert_eq!(paths.effective_keep_generations(None), 5);
+        assert_eq!(paths.effective_keep_generations(Some(2)), 2);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn join_relative_url_handles_remote_indexes_and_blocks_traversal() {
+        assert_eq!(
+            join_relative_url(
+                "https://mirror.nilix.org/kernels/rolling/index.json",
+                "nilix-kernel-1.5.0.nkpkg.tar.zst"
+            )
+            .unwrap(),
+            "https://mirror.nilix.org/kernels/rolling/nilix-kernel-1.5.0.nkpkg.tar.zst"
+        );
+        assert_eq!(
+            join_relative_url(
+                "https://mirror.nilix.org/kernels/rolling/index.json?v=1",
+                "./pkg/k.nkpkg.tar.zst"
+            )
+            .unwrap(),
+            "https://mirror.nilix.org/kernels/rolling/pkg/k.nkpkg.tar.zst"
+        );
+        assert_eq!(
+            join_relative_url(
+                "https://mirror.nilix.org/kernels/rolling/index.json",
+                "/pool/k.nkpkg.tar.zst"
+            )
+            .unwrap(),
+            "https://mirror.nilix.org/pool/k.nkpkg.tar.zst"
+        );
+        assert_eq!(
+            join_relative_url(
+                "https://mirror.nilix.org/kernels/rolling/index.json",
+                "https://cdn.nilix.org/k.nkpkg.tar.zst"
+            )
+            .unwrap(),
+            "https://cdn.nilix.org/k.nkpkg.tar.zst"
+        );
+        assert!(join_relative_url(
+            "https://mirror.nilix.org/kernels/rolling/index.json",
+            "../secret.nkpkg.tar.zst"
+        )
+        .is_err());
+        assert_eq!(
+            derive_sig_location("https://mirror.nilix.org/rolling/index.json?token=1"),
+            "https://mirror.nilix.org/rolling/index.json.sig?token=1"
+        );
+    }
+
+    #[test]
+    fn implicit_unmounted_esp_is_rejected_and_proc_mounts_checked() {
+        let base = std::env::temp_dir().join(format!("nilixctl-esp-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let unmounted = base.join("boot/efi");
+        fs::create_dir_all(&unmounted).unwrap();
+        let paths = CommonPaths {
+            esp_dir: unmounted.clone(),
+            esp_explicit: false,
+            state_dir: base.join("state"),
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: None,
+            cmdline_override: Some("nilix.gen=g0002".to_string()),
+        };
+        assert!(paths.require_writable_esp().is_err());
+        assert!(cmd_confirm(&paths, Some("g0002"), None).is_err());
+        assert!(!unmounted.join("loader").exists());
+
+        let mounts_rw =
+            "/dev/vda2 / ext3 rw,relatime 0 0\n/dev/vda1 /boot/efi vfat rw,umask=0077 0 0\n";
+        let mounts_ro = "/dev/vda1 /boot/efi vfat ro,umask=0077 0 0\n";
+        assert!(proc_mounts_has_writable_esp(
+            Path::new("/boot/efi"),
+            mounts_rw
+        ));
+        assert!(!proc_mounts_has_writable_esp(
+            Path::new("/boot/efi"),
+            mounts_ro
+        ));
+        assert!(!proc_mounts_has_writable_esp(
+            Path::new("/boot/efi"),
+            "/dev/vda2 / ext3 rw 0 0\n"
+        ));
         let _ = fs::remove_dir_all(&base);
     }
 }
