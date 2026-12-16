@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -431,6 +432,210 @@ static int bench_tcp_loopback(void) {
     return 0;
 }
 
+static int bench_wakeup_saturated(void) {
+    const int n_spinners = 3;
+    const int n_sleepers = 32;
+    const uint64_t warmup = 30;
+    const uint64_t seg = 100;
+    const uint64_t rounds = warmup + seg * 3;
+
+    int sleep_pipe[2];
+    int p1[2], p2[2];
+    if (pipe(sleep_pipe) != 0 || pipe(p1) != 0 || pipe(p2) != 0) {
+        perror("pipe");
+        return 1;
+    }
+
+    pid_t sleepers[32];
+    pid_t spinners[3];
+    int spawned_sleepers = 0;
+    int spawned_spinners = 0;
+    for (int i = 0; i < n_sleepers; i++) {
+        pid_t sp = fork();
+        if (sp < 0) {
+            perror("fork sleeper");
+            goto fail;
+        }
+        if (sp == 0) {
+            close(sleep_pipe[1]);
+            close(p1[0]); close(p1[1]);
+            close(p2[0]); close(p2[1]);
+            uint8_t dummy = 0;
+            ssize_t r = read(sleep_pipe[0], &dummy, 1);
+            (void)r;
+            close(sleep_pipe[0]);
+            _exit(0);
+        }
+        sleepers[spawned_sleepers++] = sp;
+    }
+    close(sleep_pipe[0]);
+    sleep_pipe[0] = -1;
+
+    for (int i = 0; i < n_spinners; i++) {
+        pid_t sp = fork();
+        if (sp < 0) {
+            perror("fork spinner");
+            goto fail;
+        }
+        if (sp == 0) {
+            close(sleep_pipe[1]);
+            close(p1[0]); close(p1[1]);
+            close(p2[0]); close(p2[1]);
+            volatile uint64_t acc = (uint64_t)i;
+            for (;;) {
+                acc = acc + 1;
+                if (acc == 0) break;
+            }
+            _exit(0);
+        }
+        spinners[spawned_spinners++] = sp;
+    }
+
+    pid_t pong = fork();
+    if (pong < 0) {
+        perror("fork pong");
+        goto fail;
+    }
+    if (pong == 0) {
+        close(sleep_pipe[1]);
+        close(p1[1]);
+        close(p2[0]);
+        uint8_t b = 0;
+        for (uint64_t i = 0; i < rounds; i++) {
+            if (read_all(p1[0], &b, 1) != 0) _exit(2);
+            if (write_all(p2[1], &b, 1) != 0) _exit(3);
+        }
+        _exit(0);
+    }
+    close(p1[0]); p1[0] = -1;
+    close(p2[1]); p2[1] = -1;
+
+    uint8_t b = 0x5a;
+    for (uint64_t w = 0; w < warmup; w++) {
+        if (write_all(p1[1], &b, 1) != 0 || read_all(p2[0], &b, 1) != 0) goto fail_pong;
+    }
+    uint64_t samples[3];
+    for (int s = 0; s < 3; s++) {
+        uint64_t t0 = now_ns();
+        for (uint64_t i = 0; i < seg; i++) {
+            if (write_all(p1[1], &b, 1) != 0 || read_all(p2[0], &b, 1) != 0) goto fail_pong;
+        }
+        uint64_t elapsed = now_ns() - t0;
+        uint64_t ns_per_switch = elapsed / (seg * 2);
+        samples[s] = ns_per_switch ? ns_per_switch : 1;
+    }
+
+    close(p1[1]); p1[1] = -1;
+    close(p2[0]); p2[0] = -1;
+    int st = 0;
+    while (waitpid(pong, &st, 0) < 0 && errno == EINTR) {}
+    for (int i = 0; i < spawned_spinners; i++) {
+        kill(spinners[i], SIGKILL);
+    }
+    close(sleep_pipe[1]); sleep_pipe[1] = -1;
+    for (int i = 0; i < spawned_spinners; i++) {
+        int sst = 0;
+        while (waitpid(spinners[i], &sst, 0) < 0 && errno == EINTR) {}
+    }
+    for (int i = 0; i < spawned_sleepers; i++) {
+        int sst = 0;
+        while (waitpid(sleepers[i], &sst, 0) < 0 && errno == EINTR) {}
+    }
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 1;
+    emit_metric("wakeup_saturated_ns", median3(samples[0], samples[1], samples[2]), "ns");
+    return 0;
+
+fail_pong:
+    kill(pong, SIGKILL);
+    {
+        int sst = 0;
+        while (waitpid(pong, &sst, 0) < 0 && errno == EINTR) {}
+    }
+fail:
+    for (int i = 0; i < spawned_spinners; i++) kill(spinners[i], SIGKILL);
+    if (sleep_pipe[0] >= 0) close(sleep_pipe[0]);
+    if (sleep_pipe[1] >= 0) close(sleep_pipe[1]);
+    if (p1[0] >= 0) close(p1[0]);
+    if (p1[1] >= 0) close(p1[1]);
+    if (p2[0] >= 0) close(p2[0]);
+    if (p2[1] >= 0) close(p2[1]);
+    for (int i = 0; i < spawned_spinners; i++) {
+        int sst = 0;
+        while (waitpid(spinners[i], &sst, 0) < 0 && errno == EINTR) {}
+    }
+    for (int i = 0; i < spawned_sleepers; i++) {
+        int sst = 0;
+        while (waitpid(sleepers[i], &sst, 0) < 0 && errno == EINTR) {}
+    }
+    return 1;
+}
+
+static int bench_ext3_fdatasync(void) {
+    const char *path = "/mnt/test/perf_ext3_sync.dat";
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (fd < 0) {
+        path = "/tmp/perf_ext3_sync.dat";
+        fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+        if (fd < 0) {
+            perror("open ext3 sync file");
+            return 1;
+        }
+    }
+    const size_t blk = 4096;
+    const size_t nblocks = 16;
+    uint8_t *buf = malloc(blk);
+    if (!buf) {
+        close(fd);
+        unlink(path);
+        return 1;
+    }
+    memset(buf, 0x3C, blk);
+    for (size_t i = 0; i < nblocks; i++) {
+        if (pwrite(fd, buf, blk, (off_t)(i * blk)) != (ssize_t)blk) {
+            free(buf);
+            close(fd);
+            unlink(path);
+            return 1;
+        }
+    }
+    if (fsync(fd) != 0) {
+        free(buf);
+        close(fd);
+        unlink(path);
+        return 1;
+    }
+
+    const uint64_t ops = 16;
+    uint64_t samples[3];
+    for (int s = 0; s < 3; s++) {
+        uint64_t t0 = now_ns();
+        for (uint64_t i = 0; i < ops; i++) {
+            buf[0] = (uint8_t)(s * 31 + i);
+            if (pwrite(fd, buf, blk, (off_t)((i % nblocks) * blk)) != (ssize_t)blk) {
+                free(buf);
+                close(fd);
+                unlink(path);
+                return 1;
+            }
+            if (fdatasync(fd) != 0) {
+                free(buf);
+                close(fd);
+                unlink(path);
+                return 1;
+            }
+        }
+        uint64_t elapsed_ns = now_ns() - t0;
+        uint64_t us_per_op = elapsed_ns / (ops * 1000ULL);
+        samples[s] = us_per_op ? us_per_op : 1;
+    }
+
+    free(buf);
+    close(fd);
+    unlink(path);
+    emit_metric("ext3_fdatasync_us", median3(samples[0], samples[1], samples[2]), "us");
+    return 0;
+}
+
 int main(void) {
     if (bench_syscall_getpid() != 0) return 1;
     if (bench_ctx_switch_pipe() != 0) return 2;
@@ -439,6 +644,8 @@ int main(void) {
     if (bench_epoll_pipe() != 0) return 5;
     if (bench_unix_stream() != 0) return 6;
     if (bench_tcp_loopback() != 0) return 7;
+    if (bench_wakeup_saturated() != 0) return 9;
+    if (bench_ext3_fdatasync() != 0) return 10;
     /* Separate from all measured samples: repeat real fork/connect/write/read/
        close paths while prior connections can still be in closing states. */
     for (int round = 0; round < 12; round++) {
