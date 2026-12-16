@@ -899,35 +899,37 @@ fn detect_cmdline_live_desktop() -> bool {
 }
 
 fn try_spawn_live_desktop() -> Option<(Child, bool)> {
-    // 1. Mount Live ISO9660 media containing `/live/desktop.ext2`
+    // 1. Mount Live ISO9660 media containing `/live/desktop.sqfs` (SquashFS)
+    //    or `/live/desktop.ext2` (Ext2 fallback).
     let iso_dir = Path::new("/run/live-iso");
     let _ = fs::create_dir_all(iso_dir);
-    let mut mounted_dev = None;
+    let mut mounted_live: Option<(&str, &str, &str)> = None;
     for dev in ["/dev/sr0", "/dev/sr1"] {
         if Path::new(dev).exists()
             && sys::mount_fs(dev, iso_dir, "iso9660", MS_RDONLY, None).is_ok()
         {
+            if iso_dir.join("live/desktop.sqfs").is_file() {
+                mounted_live = Some((dev, "live/desktop.sqfs", "squashfs"));
+                break;
+            }
             if iso_dir.join("live/desktop.ext2").is_file() {
-                mounted_dev = Some(dev);
+                mounted_live = Some((dev, "live/desktop.ext2", "ext2"));
                 break;
             }
             let _ = sys::umount_fs(iso_dir, 0);
         }
     }
-    let dev = mounted_dev?;
+    let (dev, img_rel, fs_type) = mounted_live?;
     println!(
-        "[nilix-init] Live Desktop image found on {}:/live/desktop.ext2; mounting OverlayFS...",
-        dev
+        "[nilix-init] Live Desktop image found on {}:/{} ({}); mounting OverlayFS...",
+        dev, img_rel, fs_type
     );
 
-    // 2. Attach `/run/live-iso/live/desktop.ext2` to `/dev/loop0` and mount RO ext2
-    let img_file = match OpenOptions::new()
-        .read(true)
-        .open(iso_dir.join("live/desktop.ext2"))
-    {
+    // 2. Attach `/run/live-iso/<img_rel>` to `/dev/loop0` and mount RO squashfs/ext2
+    let img_file = match OpenOptions::new().read(true).open(iso_dir.join(img_rel)) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("[nilix-init] failed opening live/desktop.ext2: {}", e);
+            eprintln!("[nilix-init] failed opening {}: {}", img_rel, e);
             let _ = sys::umount_fs(iso_dir, 0);
             return None;
         }
@@ -942,7 +944,8 @@ fn try_spawn_live_desktop() -> Option<(Child, bool)> {
     };
     if unsafe { ioctl(loop_file.as_raw_fd(), LOOP_SET_FD, img_file.as_raw_fd()) } != 0 {
         eprintln!(
-            "[nilix-init] LOOP_SET_FD failed for live/desktop.ext2: {}",
+            "[nilix-init] LOOP_SET_FD failed for {}: {}",
+            img_rel,
             std::io::Error::last_os_error()
         );
         let _ = sys::umount_fs(iso_dir, 0);
@@ -958,8 +961,11 @@ fn try_spawn_live_desktop() -> Option<(Child, bool)> {
     let _ = fs::create_dir_all(rw_dir);
     let _ = fs::create_dir_all(root_dir);
 
-    if let Err(e) = sys::mount_fs("/dev/loop0", ro_dir, "ext2", MS_RDONLY, None) {
-        eprintln!("[nilix-init] failed mounting live desktop ext2: {}", e);
+    if let Err(e) = sys::mount_fs("/dev/loop0", ro_dir, fs_type, MS_RDONLY, None) {
+        eprintln!(
+            "[nilix-init] failed mounting live desktop {}: {}",
+            fs_type, e
+        );
         return None;
     }
     if let Err(e) = sys::mount_fs("tmpfs", rw_dir, "tmpfs", 0, Some("size=512M")) {

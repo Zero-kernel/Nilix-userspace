@@ -40,7 +40,7 @@ const LINUX_REBOOT_CMD_RESTART: i32 = 0x0123_4567;
 fn edition_wants_gui_boot(effective_edition: &str, pkgs: Option<&[String]>) -> bool {
     let is_gui_edition = matches!(
         effective_edition,
-        "glibc-x11" | "glibc-wayland" | "glibc-workstation"
+        "glibc-x11" | "glibc-wayland" | "glibc-workstation" | "glibc-gnome" | "glibc-kde"
     );
     if !is_gui_edition {
         return false;
@@ -53,6 +53,8 @@ fn edition_wants_gui_boot(effective_edition: &str, pkgs: Option<&[String]>) -> b
 
 fn desktop_label_for_edition(effective_edition: &str) -> &'static str {
     match effective_edition {
+        "glibc-gnome" => "GNOME Shell 48",
+        "glibc-kde" => "KDE Plasma 6",
         "glibc-workstation" => "Wayland Workstation",
         "glibc-wayland" => "Wayland Desktop",
         "glibc-x11" => "X11 Desktop",
@@ -1714,6 +1716,8 @@ mod tests {
     #[test]
     fn gui_editions_write_nilix_gui_cmdline_unless_explicitly_cli_only() {
         assert!(edition_wants_gui_boot("glibc-wayland", None));
+        assert!(edition_wants_gui_boot("glibc-gnome", None));
+        assert!(edition_wants_gui_boot("glibc-kde", None));
         assert!(edition_wants_gui_boot("glibc-x11", None));
         assert!(edition_wants_gui_boot("glibc-workstation", None));
         assert!(!edition_wants_gui_boot("glibc-base", None));
