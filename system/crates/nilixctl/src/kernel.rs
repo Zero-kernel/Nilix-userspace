@@ -1,0 +1,2481 @@
+//! `nilixctl kernel` — Rolling kernel generation manager for Nilix OS (P1).
+//!
+//! Manages signed `.nkpkg.tar.zst` kernel packages, Ed25519 channel index
+//! verification (`release.pub` / `dev.pub`), monotonic sequence anti-rollback,
+//! atomic FAT32 ESP generation staging (`\nilix\gen\gNNNN\`), Schema v2
+//! `\loader\nilix.cfg` & `\loader\boot-tries.cfg` updates, boot health
+//! confirmation, manual rollback, and capacity-aware garbage collection
+//! (256 MiB default -> 5 generations; legacy 48 MiB -> 2 generations).
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::ed25519::{parse_pubkey_text, parse_sig_text, verify_ed25519};
+use crate::sha256::{constant_time_eq, parse_hex_bytes, sha256_file, to_hex, Sha256};
+
+const EXPECTED_BOOTINFO_VERSION: u64 = 4;
+const MAX_BOOT_CFG_BYTES: usize = 16 * 1024;
+const MAX_CMDLINE_BYTES: usize = 256;
+const MAX_BOOT_ENTRIES: usize = 16;
+const MAX_NKPKG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_NKPKG_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const DEFAULT_BOOT_TRIES: u8 = 3;
+
+const DEFAULT_ESP_DIRS: &[&str] = &["/boot/efi", "/mnt/boot/efi"];
+const DEFAULT_STATE_DIR: &str = "/var/lib/nilix/generations";
+const DEFAULT_KEYS_DIR: &str = "/etc/nilix/keys";
+const DEFAULT_CONFIG_PATH: &str = "/etc/nilix/kernel.toml";
+
+// ============================================================================
+// Minimal strict JSON parser & serializer (zero external dependencies)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(BTreeMap<String, JsonVal>),
+}
+
+impl JsonVal {
+    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
+        match self {
+            JsonVal::Obj(m) => Some(m),
+            _ => None,
+        }
+    }
+    fn as_arr(&self) -> Option<&[JsonVal]> {
+        match self {
+            JsonVal::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonVal::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonVal::Int(n) if *n >= 0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn parse(input: &'a str) -> Result<JsonVal, String> {
+        let mut p = Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let val = p.parse_value(0)?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err("trailing data after JSON value".to_string());
+        }
+        Ok(val)
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
+        if depth > 32 {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_obj(depth + 1),
+            Some(b'[') => self.parse_arr(depth + 1),
+            Some(b'"') => self.parse_str().map(JsonVal::Str),
+            Some(b't') => {
+                self.expect_lit(b"true")?;
+                Ok(JsonVal::Bool(true))
+            }
+            Some(b'f') => {
+                self.expect_lit(b"false")?;
+                Ok(JsonVal::Bool(false))
+            }
+            Some(b'n') => {
+                self.expect_lit(b"null")?;
+                Ok(JsonVal::Null)
+            }
+            Some(b'-' | b'0'..=b'9') => self.parse_int().map(JsonVal::Int),
+            _ => Err(format!("unexpected JSON token at offset {}", self.pos)),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("invalid JSON literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err("expected '\"'".to_string());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    if self.pos >= self.bytes.len() {
+                        return Err("truncated JSON escape".to_string());
+                    }
+                    let esc = self.bytes[self.pos];
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self
+                                .bytes
+                                .get(self.pos..self.pos + 4)
+                                .and_then(|s| core::str::from_utf8(s).ok())
+                                .ok_or("truncated \\u escape")?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| "invalid \\u hex escape")?;
+                            let ch = char::from_u32(code).ok_or("invalid unicode scalar")?;
+                            out.push(ch);
+                            self.pos += 4;
+                        }
+                        _ => return Err("invalid JSON escape sequence".to_string()),
+                    }
+                }
+                c if c < 0x20 => {
+                    return Err("unescaped control character in JSON string".to_string())
+                }
+                _ => {
+                    // Advance over UTF-8 sequence starting at `self.pos - 1`.
+                    let start = self.pos - 1;
+                    let rest = core::str::from_utf8(&self.bytes[start..])
+                        .map_err(|_| "invalid UTF-8 in JSON string")?;
+                    let ch = rest.chars().next().ok_or("unexpected EOF")?;
+                    out.push(ch);
+                    self.pos = start + ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_int(&mut self) -> Result<i64, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err("invalid JSON number".to_string());
+        }
+        let s = core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid UTF-8")?;
+        s.parse::<i64>()
+            .map_err(|_| format!("JSON integer out of range: {}", s))
+    }
+
+    fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Arr(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, String> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Obj(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_str()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at offset {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Obj(map));
+                }
+                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+            }
+        }
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// ============================================================================
+// Persistent local state (`/var/lib/nilix/generations/index.json`)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GenRole {
+    Staged,
+    KnownGood,
+    Previous,
+    Tainted,
+}
+
+impl GenRole {
+    fn as_str(&self) -> &'static str {
+        match self {
+            GenRole::Staged => "staged",
+            GenRole::KnownGood => "known-good",
+            GenRole::Previous => "previous",
+            GenRole::Tainted => "tainted",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "staged" => Some(GenRole::Staged),
+            "known-good" | "known_good" => Some(GenRole::KnownGood),
+            "previous" => Some(GenRole::Previous),
+            "tainted" => Some(GenRole::Tainted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GenerationRecord {
+    pub id: String,
+    pub seq: u32,
+    pub version: String,
+    pub channel: String,
+    pub role: GenRole,
+    pub kernel_sha256: String,
+    pub initramfs_sha256: Option<String>,
+    pub bootinfo_version: u64,
+    pub kernel_abi_level: u64,
+    pub tries: u8,
+    pub pinned: bool,
+    pub published_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalKernelState {
+    pub schema_version: u64,
+    pub channel: String,
+    pub userspace_channel: String,
+    pub last_sequence: u64,
+    pub next_gen_seq: u32,
+    pub root_partuuid: String,
+    pub base_cmdline: String,
+    pub timeout_secs: u32,
+    pub generations: Vec<GenerationRecord>,
+}
+
+impl LocalKernelState {
+    fn default_empty() -> Self {
+        Self {
+            schema_version: 1,
+            channel: "rolling".to_string(),
+            userspace_channel: "verified".to_string(),
+            last_sequence: 0,
+            next_gen_seq: 1,
+            root_partuuid: String::new(),
+            base_cmdline: "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init".to_string(),
+            timeout_secs: 3,
+            generations: Vec::new(),
+        }
+    }
+
+    fn load(state_dir: &Path) -> Result<Self, String> {
+        let path = state_dir.join("index.json");
+        if !path.exists() {
+            return Ok(Self::default_empty());
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("failed reading {}: {}", path.display(), e))?;
+        let val = JsonParser::parse(&raw)?;
+        let obj = val.as_obj().ok_or("state index.json root must be object")?;
+
+        let schema_version = obj
+            .get("schema_version")
+            .and_then(JsonVal::as_u64)
+            .unwrap_or(1);
+        let channel = obj
+            .get("channel")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("rolling")
+            .to_string();
+        let userspace_channel = obj
+            .get("userspace_channel")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("verified")
+            .to_string();
+        let last_sequence = obj
+            .get("last_sequence")
+            .and_then(JsonVal::as_u64)
+            .unwrap_or(0);
+        let next_gen_seq = obj
+            .get("next_gen_seq")
+            .and_then(JsonVal::as_u64)
+            .unwrap_or(1) as u32;
+        let root_partuuid = obj
+            .get("root_partuuid")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        let base_cmdline = obj
+            .get("base_cmdline")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init")
+            .to_string();
+        let timeout_secs = obj
+            .get("timeout_secs")
+            .and_then(JsonVal::as_u64)
+            .unwrap_or(3)
+            .min(60) as u32;
+
+        let mut generations = Vec::new();
+        if let Some(arr) = obj.get("generations").and_then(JsonVal::as_arr) {
+            for item in arr {
+                let g = item
+                    .as_obj()
+                    .ok_or("generation entry in index.json must be object")?;
+                let id = g
+                    .get("id")
+                    .and_then(JsonVal::as_str)
+                    .ok_or("generation missing id")?
+                    .to_string();
+                let seq = g.get("seq").and_then(JsonVal::as_u64).unwrap_or(0) as u32;
+                let version = g
+                    .get("version")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("0.0.0")
+                    .to_string();
+                let gen_channel = g
+                    .get("channel")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or(&channel)
+                    .to_string();
+                let role = g
+                    .get("role")
+                    .and_then(JsonVal::as_str)
+                    .and_then(GenRole::parse)
+                    .ok_or("generation has invalid role")?;
+                let kernel_sha256 = g
+                    .get("kernel_sha256")
+                    .and_then(JsonVal::as_str)
+                    .ok_or("generation missing kernel_sha256")?
+                    .to_string();
+                let initramfs_sha256 = g
+                    .get("initramfs_sha256")
+                    .and_then(JsonVal::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let bootinfo_version = g
+                    .get("bootinfo_version")
+                    .and_then(JsonVal::as_u64)
+                    .unwrap_or(EXPECTED_BOOTINFO_VERSION);
+                let kernel_abi_level = g
+                    .get("kernel_abi_level")
+                    .and_then(JsonVal::as_u64)
+                    .unwrap_or(14);
+                let tries = g.get("tries").and_then(JsonVal::as_u64).unwrap_or(0).min(9) as u8;
+                let pinned = g.get("pinned").and_then(JsonVal::as_bool).unwrap_or(false);
+                let published_at = g
+                    .get("published_at")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                generations.push(GenerationRecord {
+                    id,
+                    seq,
+                    version,
+                    channel: gen_channel,
+                    role,
+                    kernel_sha256,
+                    initramfs_sha256,
+                    bootinfo_version,
+                    kernel_abi_level,
+                    tries,
+                    pinned,
+                    published_at,
+                });
+            }
+        }
+
+        Ok(Self {
+            schema_version,
+            channel,
+            userspace_channel,
+            last_sequence,
+            next_gen_seq,
+            root_partuuid,
+            base_cmdline,
+            timeout_secs,
+            generations,
+        })
+    }
+
+    fn save(&self, state_dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(state_dir)
+            .map_err(|e| format!("failed creating {}: {}", state_dir.display(), e))?;
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!("  \"schema_version\": {},\n", self.schema_version));
+        out.push_str(&format!("  \"channel\": {},\n", json_escape(&self.channel)));
+        out.push_str(&format!(
+            "  \"userspace_channel\": {},\n",
+            json_escape(&self.userspace_channel)
+        ));
+        out.push_str(&format!("  \"last_sequence\": {},\n", self.last_sequence));
+        out.push_str(&format!("  \"next_gen_seq\": {},\n", self.next_gen_seq));
+        out.push_str(&format!(
+            "  \"root_partuuid\": {},\n",
+            json_escape(&self.root_partuuid)
+        ));
+        out.push_str(&format!(
+            "  \"base_cmdline\": {},\n",
+            json_escape(&self.base_cmdline)
+        ));
+        out.push_str(&format!("  \"timeout_secs\": {},\n", self.timeout_secs));
+        out.push_str("  \"generations\": [\n");
+        for (i, g) in self.generations.iter().enumerate() {
+            out.push_str("    {\n");
+            out.push_str(&format!("      \"id\": {},\n", json_escape(&g.id)));
+            out.push_str(&format!("      \"seq\": {},\n", g.seq));
+            out.push_str(&format!(
+                "      \"version\": {},\n",
+                json_escape(&g.version)
+            ));
+            out.push_str(&format!(
+                "      \"channel\": {},\n",
+                json_escape(&g.channel)
+            ));
+            out.push_str(&format!(
+                "      \"role\": {},\n",
+                json_escape(g.role.as_str())
+            ));
+            out.push_str(&format!(
+                "      \"kernel_sha256\": {},\n",
+                json_escape(&g.kernel_sha256)
+            ));
+            match g.initramfs_sha256 {
+                Some(ref d) => out.push_str(&format!(
+                    "      \"initramfs_sha256\": {},\n",
+                    json_escape(d)
+                )),
+                None => out.push_str("      \"initramfs_sha256\": null,\n"),
+            }
+            out.push_str(&format!(
+                "      \"bootinfo_version\": {},\n",
+                g.bootinfo_version
+            ));
+            out.push_str(&format!(
+                "      \"kernel_abi_level\": {},\n",
+                g.kernel_abi_level
+            ));
+            out.push_str(&format!("      \"tries\": {},\n", g.tries));
+            out.push_str(&format!("      \"pinned\": {},\n", g.pinned));
+            out.push_str(&format!(
+                "      \"published_at\": {}\n",
+                json_escape(&g.published_at)
+            ));
+            if i + 1 < self.generations.len() {
+                out.push_str("    },\n");
+            } else {
+                out.push_str("    }\n");
+            }
+        }
+        out.push_str("  ]\n");
+        out.push_str("}\n");
+
+        let dst = state_dir.join("index.json");
+        let tmp = state_dir.join("index.json.tmp");
+        write_file_synced(&tmp, out.as_bytes())?;
+        fs::rename(&tmp, &dst).map_err(|e| {
+            format!(
+                "failed renaming {} -> {}: {}",
+                tmp.display(),
+                dst.display(),
+                e
+            )
+        })
+    }
+
+    fn known_good(&self) -> Option<&GenerationRecord> {
+        self.generations
+            .iter()
+            .find(|g| g.role == GenRole::KnownGood)
+    }
+
+    fn staged(&self) -> Option<&GenerationRecord> {
+        self.generations.iter().find(|g| g.role == GenRole::Staged)
+    }
+}
+
+// ============================================================================
+// ESP capacity & atomic file helpers
+// ============================================================================
+
+#[repr(C)]
+struct StatVfs {
+    f_bsize: u64,
+    f_frsize: u64,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_favail: u64,
+    f_fsid: u64,
+    f_flag: u64,
+    f_namemax: u64,
+    __f_spare: [i32; 6],
+}
+
+extern "C" {
+    fn statvfs(path: *const core::ffi::c_char, buf: *mut StatVfs) -> i32;
+}
+
+/// Query `(total_bytes, available_bytes)` for a directory via `statvfs`.
+fn fs_space_bytes(path: &Path) -> Option<(u64, u64)> {
+    let mut cpath = path.to_string_lossy().as_bytes().to_vec();
+    if cpath.contains(&0) {
+        return None;
+    }
+    cpath.push(0);
+    let mut st: StatVfs = unsafe { core::mem::zeroed() };
+    let rc = unsafe { statvfs(cpath.as_ptr() as *const core::ffi::c_char, &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize
+    } else {
+        st.f_bsize
+    };
+    Some((
+        st.f_blocks.saturating_mul(unit),
+        st.f_bavail.saturating_mul(unit),
+    ))
+}
+
+/// Compute retention budget from ESP size (Decision #1):
+/// - `< 128 MiB` (legacy 48 MiB ESP) -> `2`
+/// - `128..255 MiB`                  -> `3`
+/// - `>= 256 MiB` (default 256 MiB)  -> `5`
+pub fn keep_generations_for_esp_mb(esp_mb: u64) -> usize {
+    if esp_mb >= 256 {
+        5
+    } else if esp_mb >= 128 {
+        3
+    } else {
+        2
+    }
+}
+
+fn write_file_synced(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {}", parent.display(), e))?;
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("failed opening {}: {}", path.display(), e))?;
+    f.write_all(data)
+        .map_err(|e| format!("failed writing {}: {}", path.display(), e))?;
+    f.sync_all()
+        .map_err(|e| format!("failed syncing {}: {}", path.display(), e))
+}
+
+fn copy_and_verify_sha256(src_bytes: &[u8], dst: &Path, expected_hex: &str) -> Result<(), String> {
+    let expected =
+        parse_hex_bytes::<32>(expected_hex).ok_or("invalid expected SHA-256 hex digest")?;
+    write_file_synced(dst, src_bytes)?;
+    // Read back from storage to guard against truncated writes or FAT32 corruption.
+    let actual =
+        sha256_file(dst).map_err(|e| format!("failed reading back {}: {}", dst.display(), e))?;
+    if !constant_time_eq(&actual, &expected) {
+        let _ = fs::remove_file(dst);
+        return Err(format!(
+            "read-back SHA-256 mismatch on {}: expected {}, got {}",
+            dst.display(),
+            expected_hex,
+            to_hex(&actual)
+        ));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Safe POSIX ustar tar extraction + `.nkpkg.tar.zst` verification
+// ============================================================================
+
+struct UnpackedNkpkg {
+    version: String,
+    channel: String,
+    bootinfo_version: u64,
+    kernel_abi_level: u64,
+    kernel_bytes: Vec<u8>,
+    kernel_sha256: String,
+    initramfs_bytes: Option<Vec<u8>>,
+    initramfs_sha256: Option<String>,
+    bootloader_bytes: Option<Vec<u8>>,
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
+    let s = core::str::from_utf8(field)
+        .map_err(|_| "non-UTF8 tar octal field")?
+        .trim_matches(|c: char| c == '\0' || c == ' ');
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).map_err(|_| format!("invalid tar octal value '{}'", s))
+}
+
+fn validate_tar_member_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim_start_matches("./");
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(format!("unsafe tar member path: '{}'", raw));
+    }
+    for seg in trimmed.split('/') {
+        if seg == ".." {
+            return Err(format!("tar path traversal rejected: '{}'", raw));
+        }
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Parse an uncompressed POSIX ustar tar stream into regular file payloads.
+fn parse_ustar_bytes(tar_data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut files = BTreeMap::new();
+    let mut offset = 0usize;
+    let mut total_extracted: u64 = 0;
+
+    while offset + 512 <= tar_data.len() {
+        let hdr = &tar_data[offset..offset + 512];
+        offset += 512;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        // Validate header checksum.
+        let stored_sum = parse_tar_octal(&hdr[148..156])?;
+        let mut calc_sum: u64 = 0;
+        for (i, &b) in hdr.iter().enumerate() {
+            if (148..156).contains(&i) {
+                calc_sum += b' ' as u64;
+            } else {
+                calc_sum += b as u64;
+            }
+        }
+        if stored_sum != calc_sum {
+            return Err("corrupt tar header checksum".to_string());
+        }
+
+        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = core::str::from_utf8(&hdr[0..name_end]).map_err(|_| "invalid tar name")?;
+        let prefix_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let prefix =
+            core::str::from_utf8(&hdr[345..345 + prefix_end]).map_err(|_| "invalid tar prefix")?;
+        let full_raw = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{}", prefix, name)
+        };
+        let norm_path = validate_tar_member_path(&full_raw)?;
+        let size = parse_tar_octal(&hdr[124..136])?;
+        let typeflag = hdr[156];
+
+        if size > MAX_NKPKG_FILE_BYTES {
+            return Err(format!("tar member '{}' exceeds 64 MiB limit", norm_path));
+        }
+        let size_usize = usize::try_from(size).map_err(|_| "tar member size overflow")?;
+        let padded = (size_usize + 511) & !511;
+        if offset
+            .checked_add(padded)
+            .is_none_or(|end| end > tar_data.len())
+        {
+            return Err(format!("truncated tar payload for '{}'", norm_path));
+        }
+
+        match typeflag {
+            b'0' | 0 => {
+                total_extracted = total_extracted.saturating_add(size);
+                if total_extracted > MAX_NKPKG_TOTAL_BYTES {
+                    return Err("total unpacked nkpkg size exceeds 128 MiB limit".to_string());
+                }
+                if files.contains_key(&norm_path) {
+                    return Err(format!("duplicate tar member '{}'", norm_path));
+                }
+                files.insert(norm_path, tar_data[offset..offset + size_usize].to_vec());
+            }
+            b'5' => {} // Directory entry
+            other => {
+                return Err(format!(
+                    "disallowed tar entry type '{}' for '{}'",
+                    other as char, norm_path
+                ));
+            }
+        }
+        offset += padded;
+    }
+
+    Ok(files)
+}
+
+fn decompress_nkpkg_to_tar(pkg_path: &Path) -> Result<Vec<u8>, String> {
+    let raw_bytes = fs::read(pkg_path)
+        .map_err(|e| format!("failed reading package {}: {}", pkg_path.display(), e))?;
+    // Zstandard magic: 28 B5 2F FD
+    if raw_bytes.len() >= 4 && raw_bytes[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+        let mut child = Command::new("zstd")
+            .args(["-dc", "--"])
+            .arg(pkg_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "failed spawning zstd to unpack {}: {}",
+                    pkg_path.display(),
+                    e
+                )
+            })?;
+
+        let mut stdout = child.stdout.take().ok_or("zstd stdout missing")?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = stdout
+                .read(&mut buf)
+                .map_err(|e| format!("error reading zstd output: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            if (out.len() + n) as u64 > MAX_NKPKG_TOTAL_BYTES {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("decompressed nkpkg exceeds 128 MiB safety bound".to_string());
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("zstd wait failed: {}", e))?;
+        if !status.success() {
+            return Err(format!("zstd decompression failed with status {}", status));
+        }
+        Ok(out)
+    } else {
+        if raw_bytes.len() as u64 > MAX_NKPKG_TOTAL_BYTES {
+            return Err("package exceeds 128 MiB safety bound".to_string());
+        }
+        Ok(raw_bytes)
+    }
+}
+
+fn unpack_and_verify_nkpkg(
+    pkg_path: &Path,
+    expected_pkg_sha256: &str,
+) -> Result<UnpackedNkpkg, String> {
+    // 1. Verify outer `.nkpkg.tar.zst` SHA-256 BEFORE invoking zstd/tar!
+    let expected_outer =
+        parse_hex_bytes::<32>(expected_pkg_sha256).ok_or("invalid expected package SHA-256")?;
+    let actual_outer = sha256_file(pkg_path)
+        .map_err(|e| format!("failed hashing {}: {}", pkg_path.display(), e))?;
+    if !constant_time_eq(&actual_outer, &expected_outer) {
+        return Err(format!(
+            "package SHA-256 mismatch: expected {}, got {}",
+            expected_pkg_sha256,
+            to_hex(&actual_outer)
+        ));
+    }
+
+    // 2. Decompress and parse tar members safely.
+    let tar_bytes = decompress_nkpkg_to_tar(pkg_path)?;
+    let mut members = parse_ustar_bytes(&tar_bytes)?;
+
+    // 3. Parse and validate `manifest.json`.
+    let manifest_raw = members
+        .remove("manifest.json")
+        .ok_or("nkpkg missing manifest.json")?;
+    let manifest_str =
+        core::str::from_utf8(&manifest_raw).map_err(|_| "manifest.json is not valid UTF-8")?;
+    let manifest_val = JsonParser::parse(manifest_str)?;
+    let mobj = manifest_val
+        .as_obj()
+        .ok_or("manifest.json root must be object")?;
+
+    let version = mobj
+        .get("version")
+        .and_then(JsonVal::as_str)
+        .ok_or("manifest.json missing version")?
+        .to_string();
+    let channel = mobj
+        .get("channel")
+        .and_then(JsonVal::as_str)
+        .ok_or("manifest.json missing channel")?
+        .to_string();
+    let bootinfo_version = mobj
+        .get("bootinfo_version")
+        .and_then(JsonVal::as_u64)
+        .ok_or("manifest.json missing bootinfo_version")?;
+    let kernel_abi_level = mobj
+        .get("kernel_abi_level")
+        .and_then(JsonVal::as_u64)
+        .ok_or("manifest.json missing kernel_abi_level")?;
+    let min_userspace_abi = mobj
+        .get("min_userspace_abi")
+        .and_then(JsonVal::as_u64)
+        .unwrap_or(1);
+
+    if kernel_abi_level < min_userspace_abi {
+        return Err(format!(
+            "incompatible kernel ABI: kernel_abi_level={} < min_userspace_abi={}",
+            kernel_abi_level, min_userspace_abi
+        ));
+    }
+
+    let files_obj = mobj
+        .get("files")
+        .and_then(JsonVal::as_obj)
+        .ok_or("manifest.json missing files map")?;
+
+    // Verify every file declared in manifest.json matches its exact SHA-256.
+    for (rel_path, digest_val) in files_obj {
+        let decl_hex = digest_val
+            .as_str()
+            .ok_or_else(|| format!("manifest.json digest for '{}' is not a string", rel_path))?;
+        let decl_digest = parse_hex_bytes::<32>(decl_hex)
+            .ok_or_else(|| format!("manifest.json invalid SHA-256 for '{}'", rel_path))?;
+        let payload = members
+            .get(rel_path)
+            .ok_or_else(|| format!("nkpkg missing file declared in manifest: '{}'", rel_path))?;
+        let actual = Sha256::digest(payload);
+        if !constant_time_eq(&actual, &decl_digest) {
+            return Err(format!(
+                "inner SHA-256 mismatch for '{}': expected {}, got {}",
+                rel_path,
+                decl_hex,
+                to_hex(&actual)
+            ));
+        }
+    }
+
+    let kernel_sha256 = files_obj
+        .get("boot/kernel.elf")
+        .and_then(JsonVal::as_str)
+        .ok_or("manifest.json missing boot/kernel.elf digest")?
+        .to_lowercase();
+    let kernel_bytes = members
+        .remove("boot/kernel.elf")
+        .ok_or("nkpkg missing boot/kernel.elf")?;
+    if kernel_bytes.len() < 64
+        || &kernel_bytes[0..4] != b"\x7fELF"
+        || kernel_bytes[4] != 2
+        || kernel_bytes[18..20] != [0x3E, 0x00]
+    {
+        return Err("boot/kernel.elf is not a valid 64-bit x86_64 ELF".to_string());
+    }
+
+    let bootloader_bytes = members.remove("boot/BOOTX64.EFI");
+    if bootloader_bytes.is_some() && !files_obj.contains_key("boot/BOOTX64.EFI") {
+        return Err("boot/BOOTX64.EFI present in archive without manifest digest".to_string());
+    }
+    if bootinfo_version != EXPECTED_BOOTINFO_VERSION && bootloader_bytes.is_none() {
+        return Err(format!(
+            "incompatible bootinfo_version={} (expected {}) and no matching BOOTX64.EFI bundled",
+            bootinfo_version, EXPECTED_BOOTINFO_VERSION
+        ));
+    }
+
+    let initramfs_sha256 = files_obj
+        .get("boot/initramfs.cpio")
+        .and_then(JsonVal::as_str)
+        .map(|s| s.to_lowercase());
+    let initramfs_bytes = members.remove("boot/initramfs.cpio");
+    if initramfs_bytes.is_some() && initramfs_sha256.is_none() {
+        return Err("boot/initramfs.cpio present in archive without manifest digest".to_string());
+    }
+
+    Ok(UnpackedNkpkg {
+        version,
+        channel,
+        bootinfo_version,
+        kernel_abi_level,
+        kernel_bytes,
+        kernel_sha256,
+        initramfs_bytes,
+        initramfs_sha256,
+        bootloader_bytes,
+    })
+}
+
+// ============================================================================
+// Signed channel index verification (Ed25519 + monotonic sequence check)
+// ============================================================================
+
+struct VerifiedChannelLatest {
+    channel: String,
+    sequence: u64,
+    published_at: String,
+    version: String,
+    url: String,
+    sha256: String,
+    bootinfo_version: u64,
+    kernel_abi_level: u64,
+}
+
+fn load_trusted_pubkeys(
+    explicit_key: Option<&Path>,
+    keys_dir: &Path,
+) -> Result<Vec<[u8; 32]>, String> {
+    let mut keys = Vec::new();
+    if let Some(kp) = explicit_key {
+        let txt = fs::read_to_string(kp)
+            .map_err(|e| format!("failed reading pubkey {}: {}", kp.display(), e))?;
+        let pk = parse_pubkey_text(&txt)
+            .ok_or_else(|| format!("invalid Ed25519 pubkey in {}", kp.display()))?;
+        keys.push(pk);
+        return Ok(keys);
+    }
+
+    for name in ["release.pub", "dev.pub"] {
+        let p = keys_dir.join(name);
+        if p.is_file() {
+            let txt = fs::read_to_string(&p)
+                .map_err(|e| format!("failed reading {}: {}", p.display(), e))?;
+            if let Some(pk) = parse_pubkey_text(&txt) {
+                keys.push(pk);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Err(format!(
+            "no trusted Ed25519 public key found in {} (expected release.pub or dev.pub)",
+            keys_dir.display()
+        ));
+    }
+    Ok(keys)
+}
+
+/// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix epoch seconds.
+fn parse_iso8601_utc_epoch(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u64 = s[11..13].parse().ok()?;
+    let min: u64 = s[14..16].parse().ok()?;
+    let sec: u64 = s[17..19].parse().ok()?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86400 + hour * 3600 + min * 60 + sec)
+}
+
+fn verify_signed_channel_index(
+    index_bytes: &[u8],
+    sig_text: &str,
+    trusted_keys: &[[u8; 32]],
+    expected_channel: Option<&str>,
+    min_sequence: u64,
+    allow_downgrade: bool,
+) -> Result<VerifiedChannelLatest, String> {
+    let sig = parse_sig_text(sig_text).ok_or("malformed Ed25519 signature file")?;
+    let verified = trusted_keys
+        .iter()
+        .any(|pk| verify_ed25519(pk, index_bytes, &sig));
+    if !verified {
+        return Err("Ed25519 signature verification FAILED for channel index".to_string());
+    }
+
+    let index_str =
+        core::str::from_utf8(index_bytes).map_err(|_| "channel index.json is not valid UTF-8")?;
+    let val = JsonParser::parse(index_str)?;
+    let obj = val.as_obj().ok_or("channel index.json must be object")?;
+
+    let schema_ver = obj
+        .get("schema_version")
+        .and_then(JsonVal::as_u64)
+        .ok_or("channel index missing schema_version")?;
+    if schema_ver != 1 {
+        return Err(format!(
+            "unsupported channel index schema_version={}",
+            schema_ver
+        ));
+    }
+    let arch = obj
+        .get("arch")
+        .and_then(JsonVal::as_str)
+        .ok_or("channel index missing arch")?;
+    if arch != "x86_64" {
+        return Err(format!("unsupported arch '{}' (expected x86_64)", arch));
+    }
+    let channel = obj
+        .get("channel")
+        .and_then(JsonVal::as_str)
+        .ok_or("channel index missing channel")?
+        .to_string();
+    if let Some(want) = expected_channel {
+        if channel != want {
+            return Err(format!(
+                "channel mismatch: index is '{}', expected '{}'",
+                channel, want
+            ));
+        }
+    }
+    let sequence = obj
+        .get("sequence")
+        .and_then(JsonVal::as_u64)
+        .ok_or("channel index missing sequence")?;
+    if !allow_downgrade && sequence <= min_sequence {
+        return Err(format!(
+            "anti-rollback rejection: index sequence {} <= local last_sequence {} (pass --allow-downgrade to override)",
+            sequence, min_sequence
+        ));
+    }
+    if let Some(exp_str) = obj.get("expires_at").and_then(JsonVal::as_str) {
+        let exp_epoch = parse_iso8601_utc_epoch(exp_str)
+            .ok_or_else(|| format!("malformed expires_at timestamp '{}'", exp_str))?;
+        if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            let now_secs = now.as_secs();
+            if now_secs >= 1_700_000_000 && now_secs > exp_epoch {
+                return Err(format!(
+                    "channel index expired at {} (anti-freeze rejection)",
+                    exp_str
+                ));
+            }
+        }
+    }
+    let published_at = obj
+        .get("published_at")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let latest = obj
+        .get("latest")
+        .and_then(JsonVal::as_obj)
+        .ok_or("channel index missing latest")?;
+    let version = latest
+        .get("version")
+        .and_then(JsonVal::as_str)
+        .ok_or("channel latest missing version")?
+        .to_string();
+    let url = latest
+        .get("url")
+        .and_then(JsonVal::as_str)
+        .ok_or("channel latest missing url")?
+        .to_string();
+    let sha256 = latest
+        .get("sha256")
+        .and_then(JsonVal::as_str)
+        .ok_or("channel latest missing sha256")?
+        .to_lowercase();
+    let bootinfo_version = latest
+        .get("bootinfo_version")
+        .and_then(JsonVal::as_u64)
+        .ok_or("channel latest missing bootinfo_version")?;
+    let kernel_abi_level = latest
+        .get("kernel_abi_level")
+        .and_then(JsonVal::as_u64)
+        .ok_or("channel latest missing kernel_abi_level")?;
+
+    Ok(VerifiedChannelLatest {
+        channel,
+        sequence,
+        published_at,
+        version,
+        url,
+        sha256,
+        bootinfo_version,
+        kernel_abi_level,
+    })
+}
+
+// ============================================================================
+// Schema v2 `\loader\nilix.cfg` + `\loader\boot-tries.cfg` atomic writer
+// ============================================================================
+
+fn build_entry_cmdline(
+    state: &LocalKernelState,
+    gen_id: &str,
+    extra: Option<&str>,
+) -> Result<String, String> {
+    let mut parts: Vec<String> = Vec::new();
+    for tok in state.base_cmdline.split_ascii_whitespace() {
+        if tok.starts_with("nilix.gen=") || tok.starts_with("root=PARTUUID=") {
+            continue;
+        }
+        parts.push(tok.to_string());
+    }
+    if !state.root_partuuid.is_empty() {
+        parts.push(format!("root=PARTUUID={}", state.root_partuuid));
+    }
+    parts.push(format!("nilix.gen={}", gen_id));
+    if let Some(ex) = extra {
+        for tok in ex.split_ascii_whitespace() {
+            if !parts.iter().any(|p| p == tok) {
+                parts.push(tok.to_string());
+            }
+        }
+    }
+    let joined = parts.join(" ");
+    if joined.len() > MAX_CMDLINE_BYTES {
+        return Err(format!(
+            "generated cmdline exceeds {}-byte BootInfo limit ({} bytes)",
+            MAX_CMDLINE_BYTES,
+            joined.len()
+        ));
+    }
+    Ok(joined)
+}
+
+fn render_schema_v2_boot_cfg(
+    state: &LocalKernelState,
+    default_id: &str,
+    known_good_id: &str,
+) -> Result<String, String> {
+    let mut out = String::new();
+    out.push_str("# Nilix OS UEFI Bootloader Configuration (managed by nilixctl kernel)\n");
+    out.push_str("schema 2\n");
+    out.push_str(&format!("timeout {}\n", state.timeout_secs.min(60)));
+    out.push_str(&format!("default {}\n", default_id));
+    out.push_str(&format!("known_good {}\n\n", known_good_id));
+
+    // Order entries: default first, known_good second (if different), then newest previous.
+    let mut ordered: Vec<&GenerationRecord> = Vec::new();
+    if let Some(def) = state.generations.iter().find(|g| g.id == default_id) {
+        ordered.push(def);
+    }
+    if known_good_id != default_id {
+        if let Some(kg) = state.generations.iter().find(|g| g.id == known_good_id) {
+            ordered.push(kg);
+        }
+    }
+    let mut others: Vec<&GenerationRecord> = state
+        .generations
+        .iter()
+        .filter(|g| g.id != default_id && g.id != known_good_id && g.role != GenRole::Tainted)
+        .collect();
+    others.sort_by(|a, b| b.seq.cmp(&a.seq));
+    // Reserve 2 slots for Console + Recovery fallback entries within MAX_BOOT_ENTRIES (16).
+    let max_gen_entries = MAX_BOOT_ENTRIES.saturating_sub(2);
+    for g in others {
+        if ordered.len() >= max_gen_entries {
+            break;
+        }
+        ordered.push(g);
+    }
+
+    for g in &ordered {
+        let tag = match g.role {
+            GenRole::Staged => "Testing",
+            GenRole::KnownGood => "Known Good",
+            GenRole::Previous => "Previous",
+            GenRole::Tainted => "Tainted",
+        };
+        out.push_str(&format!(
+            "entry Nilix OS {} [{} - {}]\n",
+            g.version, g.id, tag
+        ));
+        out.push_str(&format!("    id {}\n", g.id));
+        out.push_str(&format!("    role {}\n", g.role.as_str()));
+        if g.role == GenRole::Staged {
+            out.push_str(&format!("    tries {}\n", g.tries.clamp(1, 9)));
+        }
+        out.push_str(&format!("    kernel \\nilix\\gen\\{}\\kernel.elf\n", g.id));
+        out.push_str(&format!("    kernel_sha256 {}\n", g.kernel_sha256));
+        if let Some(ref initrd_sha) = g.initramfs_sha256 {
+            out.push_str(&format!(
+                "    initramfs \\nilix\\gen\\{}\\initramfs.cpio\n",
+                g.id
+            ));
+            out.push_str(&format!("    initramfs_sha256 {}\n", initrd_sha));
+        }
+        let cmdline = build_entry_cmdline(state, &g.id, None)?;
+        out.push_str(&format!("    cmdline {}\n\n", cmdline));
+    }
+
+    // Console-only entry using known_good kernel.
+    if let Some(kg) = state.generations.iter().find(|g| g.id == known_good_id) {
+        let cli_base: Vec<&str> = state
+            .base_cmdline
+            .split_ascii_whitespace()
+            .filter(|t| *t != "nilix.gui=1")
+            .collect();
+        let mut cli_state = state.clone();
+        cli_state.base_cmdline = cli_base.join(" ");
+        let cli_cmd = build_entry_cmdline(&cli_state, &kg.id, None)?;
+        out.push_str(&format!(
+            "entry Nilix OS {} [{} - Console Only]\n",
+            kg.version, kg.id
+        ));
+        out.push_str(&format!("    id {}-cli\n", kg.id));
+        out.push_str("    role console\n");
+        out.push_str(&format!("    kernel \\nilix\\gen\\{}\\kernel.elf\n", kg.id));
+        out.push_str(&format!("    kernel_sha256 {}\n", kg.kernel_sha256));
+        out.push_str(&format!("    cmdline {}\n\n", cli_cmd));
+    }
+
+    // Recovery fallback entry (never garbage-collected).
+    let rec_cmd = build_entry_cmdline(state, "recovery", Some("nilix.mode=recovery"))?;
+    out.push_str("entry Nilix OS Recovery Shell (Fallback Kernel)\n");
+    out.push_str("    id recovery\n");
+    out.push_str("    role recovery\n");
+    out.push_str("    kernel \\nilix\\fallback\\kernel.elf\n");
+    out.push_str(&format!("    cmdline {}\n", rec_cmd));
+
+    if out.len() > MAX_BOOT_CFG_BYTES {
+        return Err(format!(
+            "rendered nilix.cfg exceeds {}-byte bootloader limit ({} bytes)",
+            MAX_BOOT_CFG_BYTES,
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+fn atomic_install_boot_config(
+    esp_dir: &Path,
+    cfg_text: &str,
+    tries_entry: Option<(&str, u8)>,
+) -> Result<(), String> {
+    let loader_dir = esp_dir.join("loader");
+    fs::create_dir_all(&loader_dir)
+        .map_err(|e| format!("failed creating {}: {}", loader_dir.display(), e))?;
+
+    let cfg_path = loader_dir.join("nilix.cfg");
+    let cfg_bak = loader_dir.join("nilix.cfg.bak");
+    let cfg_new = loader_dir.join("nilix.cfg.new");
+
+    // 1. Write & sync candidate config first.
+    write_file_synced(&cfg_new, cfg_text.as_bytes())?;
+
+    // 2. Preserve current valid `nilix.cfg` in `.bak` BEFORE replacing it.
+    if cfg_path.is_file() {
+        let cur = fs::read(&cfg_path)
+            .map_err(|e| format!("failed reading existing {}: {}", cfg_path.display(), e))?;
+        if !cur.is_empty() && cur.len() <= MAX_BOOT_CFG_BYTES {
+            write_file_synced(&cfg_bak, &cur)?;
+        }
+    }
+
+    // 3. Update or clear `\loader\boot-tries.cfg` (preserving `.bak` when overwriting).
+    let tries_path = loader_dir.join("boot-tries.cfg");
+    let tries_bak = loader_dir.join("boot-tries.cfg.bak");
+    if let Some((id, count)) = tries_entry {
+        if tries_path.is_file() {
+            if let Ok(prev) = fs::read(&tries_path) {
+                if !prev.is_empty() {
+                    let _ = write_file_synced(&tries_bak, &prev);
+                }
+            }
+        }
+        let body = format!(
+            "# Nilix boot-tries state (staged by nilixctl)\n{} {}\n",
+            id,
+            count.min(9)
+        );
+        write_file_synced(&tries_path, body.as_bytes())?;
+    } else {
+        let _ = fs::remove_file(&tries_path);
+        let _ = fs::remove_file(&tries_bak);
+    }
+
+    // 4. Atomically swap `nilix.cfg.new` -> `nilix.cfg`.
+    fs::rename(&cfg_new, &cfg_path).map_err(|e| {
+        format!(
+            "failed replacing {} -> {}: {}",
+            cfg_new.display(),
+            cfg_path.display(),
+            e
+        )
+    })
+}
+
+// ============================================================================
+// Runtime `/proc/cmdline` inspection & CLI options
+// ============================================================================
+
+fn parse_cmdline_kv(cmdline: &str, key: &str) -> Option<String> {
+    let prefix = format!("{}=", key);
+    for tok in cmdline.split_ascii_whitespace() {
+        if let Some(val) = tok.strip_prefix(&prefix) {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_proc_cmdline(override_cmdline: Option<&str>) -> String {
+    if let Some(s) = override_cmdline {
+        return s.to_string();
+    }
+    fs::read_to_string("/proc/cmdline").unwrap_or_default()
+}
+
+struct CommonPaths {
+    esp_dir: PathBuf,
+    state_dir: PathBuf,
+    keys_dir: PathBuf,
+    config_path: PathBuf,
+    esp_mb_override: Option<u64>,
+    cmdline_override: Option<String>,
+}
+
+impl CommonPaths {
+    fn default_detected() -> Self {
+        let esp_dir = DEFAULT_ESP_DIRS
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.join("loader").is_dir() || p.join("EFI").is_dir())
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_ESP_DIRS[0]));
+        Self {
+            esp_dir,
+            state_dir: PathBuf::from(DEFAULT_STATE_DIR),
+            keys_dir: PathBuf::from(DEFAULT_KEYS_DIR),
+            config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+            esp_mb_override: None,
+            cmdline_override: None,
+        }
+    }
+
+    fn effective_esp_mb(&self) -> u64 {
+        if let Some(mb) = self.esp_mb_override {
+            return mb;
+        }
+        if let Some((total, _)) = fs_space_bytes(&self.esp_dir) {
+            return total / (1024 * 1024);
+        }
+        256
+    }
+}
+
+fn fetch_bytes_from_path_or_url(src: &str) -> Result<Vec<u8>, String> {
+    let p = Path::new(src);
+    if p.is_file() {
+        return fs::read(p).map_err(|e| format!("failed reading {}: {}", p.display(), e));
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        let out = Command::new("curl")
+            .args(["-fsSL", "--max-time", "60", src])
+            .output()
+            .map_err(|e| format!("failed running curl for {}: {}", src, e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "curl download failed for {} ({}): {}",
+                src,
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        return Ok(out.stdout);
+    }
+    Err(format!(
+        "source '{}' is neither a local file nor http(s) URL",
+        src
+    ))
+}
+
+fn resolve_package_path(
+    index_src: &str,
+    pkg_url: &str,
+    explicit_pkg: Option<&Path>,
+    cache_dir: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(p) = explicit_pkg {
+        if !p.is_file() {
+            return Err(format!("package file not found: {}", p.display()));
+        }
+        return Ok(p.to_path_buf());
+    }
+    // Local file path directly or relative to index.json directory.
+    let direct = Path::new(pkg_url);
+    if direct.is_file() {
+        return Ok(direct.to_path_buf());
+    }
+    if let Some(rel) = pkg_url.strip_prefix("file://") {
+        let fp = PathBuf::from(rel);
+        if fp.is_file() {
+            return Ok(fp);
+        }
+    }
+    if let Some(idx_parent) = Path::new(index_src).parent() {
+        let sibling = idx_parent.join(pkg_url);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    if pkg_url.starts_with("http://") || pkg_url.starts_with("https://") {
+        fs::create_dir_all(cache_dir)
+            .map_err(|e| format!("failed creating cache dir {}: {}", cache_dir.display(), e))?;
+        let dst = cache_dir.join("staged.nkpkg.tar.zst");
+        let status = Command::new("curl")
+            .args(["-fsSL", "--max-time", "120", "-o"])
+            .arg(&dst)
+            .arg(pkg_url)
+            .status()
+            .map_err(|e| format!("failed running curl for {}: {}", pkg_url, e))?;
+        if !status.success() {
+            return Err(format!("failed downloading package from {}", pkg_url));
+        }
+        return Ok(dst);
+    }
+    Err(format!("unable to resolve package '{}'", pkg_url))
+}
+
+// ============================================================================
+// Subcommand implementations
+// ============================================================================
+
+fn cmd_list(paths: &CommonPaths) -> Result<(), String> {
+    let state = LocalKernelState::load(&paths.state_dir)?;
+    let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
+    let running = parse_cmdline_kv(&cmdline, "nilix.gen");
+    let esp_mb = paths.effective_esp_mb();
+    let keep = keep_generations_for_esp_mb(esp_mb);
+
+    println!(
+        "Channel: {} (userspace: {})  LastSeq: {}  ESP: {} MiB (keep={})",
+        state.channel, state.userspace_channel, state.last_sequence, esp_mb, keep
+    );
+    if state.generations.is_empty() {
+        println!("(no managed kernel generations; run 'nilixctl kernel migrate' on legacy ESP)");
+        return Ok(());
+    }
+    println!(
+        "{:<7} {:<11} {:<6} {:<16} VERSION",
+        "ID", "ROLE", "PIN", "SHA256"
+    );
+    let mut gens = state.generations.clone();
+    gens.sort_by(|a, b| b.seq.cmp(&a.seq));
+    for g in gens {
+        let marker = if running.as_deref() == Some(g.id.as_str()) {
+            "*"
+        } else {
+            " "
+        };
+        let pin = if g.pinned { "yes" } else { "-" };
+        let short_sha = &g.kernel_sha256[..g.kernel_sha256.len().min(12)];
+        println!(
+            "{}{:<6} {:<11} {:<6} {:<16} {}",
+            marker,
+            g.id,
+            g.role.as_str(),
+            pin,
+            short_sha,
+            g.version
+        );
+    }
+    Ok(())
+}
+
+fn cmd_status(paths: &CommonPaths) -> Result<(), String> {
+    let state = LocalKernelState::load(&paths.state_dir)?;
+    let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
+    let running = parse_cmdline_kv(&cmdline, "nilix.gen").unwrap_or_else(|| "unknown".to_string());
+    let rollback_from = parse_cmdline_kv(&cmdline, "nilix.rollback_from");
+    let esp_mb = paths.effective_esp_mb();
+
+    println!("Running Generation : {}", running);
+    println!("Kernel Channel     : {}", state.channel);
+    println!("Userspace Channel  : {}", state.userspace_channel);
+    println!(
+        "Known-Good Gen     : {}",
+        state.known_good().map(|g| g.id.as_str()).unwrap_or("none")
+    );
+    println!(
+        "Staged Gen         : {}",
+        state.staged().map(|g| g.id.as_str()).unwrap_or("none")
+    );
+    println!(
+        "ESP Capacity       : {} MiB (keep_generations={})",
+        esp_mb,
+        keep_generations_for_esp_mb(esp_mb)
+    );
+    if let Some(rb) = rollback_from {
+        println!("Rollback Notice    : booted via auto-rollback from {}", rb);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_update(
+    paths: &CommonPaths,
+    index_src: &str,
+    sig_src: Option<&str>,
+    explicit_pkg: Option<&Path>,
+    explicit_key: Option<&Path>,
+    channel_override: Option<&str>,
+    tries: u8,
+    allow_downgrade: bool,
+) -> Result<(), String> {
+    let mut state = LocalKernelState::load(&paths.state_dir)?;
+    let trusted_keys = load_trusted_pubkeys(explicit_key, &paths.keys_dir)?;
+
+    let index_bytes = fetch_bytes_from_path_or_url(index_src)?;
+    let sig_location = sig_src
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}.sig", index_src));
+    let sig_bytes = fetch_bytes_from_path_or_url(&sig_location)?;
+    let sig_text =
+        core::str::from_utf8(&sig_bytes).map_err(|_| "signature file is not valid UTF-8")?;
+
+    let expected_channel = channel_override.or(if state.channel == "pinned" {
+        None
+    } else {
+        Some(state.channel.as_str())
+    });
+
+    let verified = verify_signed_channel_index(
+        &index_bytes,
+        sig_text,
+        &trusted_keys,
+        expected_channel,
+        state.last_sequence,
+        allow_downgrade,
+    )?;
+
+    let cache_dir = paths.state_dir.join(".cache");
+    let pkg_path = resolve_package_path(index_src, &verified.url, explicit_pkg, &cache_dir)?;
+    let unpacked = unpack_and_verify_nkpkg(&pkg_path, &verified.sha256)?;
+
+    if unpacked.version != verified.version {
+        return Err(format!(
+            "manifest version '{}' does not match signed index version '{}'",
+            unpacked.version, verified.version
+        ));
+    }
+    if unpacked.channel != verified.channel {
+        return Err(format!(
+            "manifest channel '{}' does not match signed index channel '{}'",
+            unpacked.channel, verified.channel
+        ));
+    }
+    if unpacked.bootinfo_version != verified.bootinfo_version
+        || unpacked.kernel_abi_level != verified.kernel_abi_level
+    {
+        return Err("manifest ABI metadata does not match signed channel index".to_string());
+    }
+
+    // Ensure there is a known-good rollback baseline before staging a new generation.
+    // If this is the first managed generation on an empty state, seed it directly as known-good.
+    let existing_kg_id = state.known_good().map(|g| g.id.clone());
+
+    // Capacity check + pre-GC on tight ESPs (e.g., legacy 48 MiB).
+    let esp_mb = paths.effective_esp_mb();
+    let keep = keep_generations_for_esp_mb(esp_mb);
+    let needed_bytes = (unpacked.kernel_bytes.len() as u64)
+        .saturating_add(
+            unpacked
+                .initramfs_bytes
+                .as_ref()
+                .map(|b| b.len() as u64)
+                .unwrap_or(0),
+        )
+        .saturating_mul(3)
+        / 2;
+    if let Some((_, avail)) = fs_space_bytes(&paths.esp_dir) {
+        if avail < needed_bytes {
+            let _ = run_gc_internal(&mut state, paths, Some(keep.saturating_sub(1).max(1)));
+            if let Some((_, avail_after)) = fs_space_bytes(&paths.esp_dir) {
+                if avail_after < needed_bytes {
+                    return Err(format!(
+                        "insufficient ESP free space: need {} bytes, available {} bytes",
+                        needed_bytes, avail_after
+                    ));
+                }
+            }
+        }
+    }
+
+    // Allocate next monotonic generation ID (`g0001`, `g0002`, ...).
+    let seq = state.next_gen_seq.max(
+        state
+            .generations
+            .iter()
+            .map(|g| g.seq.saturating_add(1))
+            .max()
+            .unwrap_or(1),
+    );
+    let new_id = format!("g{:04}", seq);
+    let gen_dir = paths.esp_dir.join("nilix/gen").join(&new_id);
+
+    // Copy & read-back verify kernel.elf (+ optional initramfs.cpio).
+    copy_and_verify_sha256(
+        &unpacked.kernel_bytes,
+        &gen_dir.join("kernel.elf"),
+        &unpacked.kernel_sha256,
+    )?;
+    if let (Some(ref initrd_bytes), Some(ref initrd_sha)) =
+        (&unpacked.initramfs_bytes, &unpacked.initramfs_sha256)
+    {
+        copy_and_verify_sha256(initrd_bytes, &gen_dir.join("initramfs.cpio"), initrd_sha)?;
+    }
+
+    // Seed `\nilix\fallback\kernel.elf` if not yet present on ESP.
+    let fallback_kernel = paths.esp_dir.join("nilix/fallback/kernel.elf");
+    if !fallback_kernel.is_file() {
+        write_file_synced(&fallback_kernel, &unpacked.kernel_bytes)?;
+    }
+
+    // Optional bootloader update (keep `.bak` first!).
+    if let Some(ref efi_bytes) = unpacked.bootloader_bytes {
+        let efi_path = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI");
+        let efi_bak = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.bak");
+        if efi_path.is_file() {
+            if let Ok(old_efi) = fs::read(&efi_path) {
+                write_file_synced(&efi_bak, &old_efi)?;
+            }
+        }
+        write_file_synced(&efi_path, efi_bytes)?;
+    }
+
+    // Write human-readable `meta.toml` inside the ESP generation directory.
+    let meta_toml = format!(
+        "id = \"{}\"\nversion = \"{}\"\nchannel = \"{}\"\nsequence = {}\nkernel_sha256 = \"{}\"\nbootinfo_version = {}\nkernel_abi_level = {}\npublished_at = \"{}\"\n",
+        new_id,
+        unpacked.version,
+        verified.channel,
+        verified.sequence,
+        unpacked.kernel_sha256,
+        unpacked.bootinfo_version,
+        unpacked.kernel_abi_level,
+        verified.published_at
+    );
+    write_file_synced(&gen_dir.join("meta.toml"), meta_toml.as_bytes())?;
+
+    // Demote any prior unconfirmed staged generation to `previous`.
+    for g in &mut state.generations {
+        if g.role == GenRole::Staged {
+            g.role = GenRole::Previous;
+            g.tries = 0;
+        }
+    }
+
+    let (new_role, effective_kg_id, tries_pair) = match existing_kg_id {
+        Some(kg_id) => {
+            let t = tries.clamp(1, 9);
+            (GenRole::Staged, kg_id, Some((new_id.as_str(), t)))
+        }
+        None => (GenRole::KnownGood, new_id.clone(), None),
+    };
+
+    state.generations.push(GenerationRecord {
+        id: new_id.clone(),
+        seq,
+        version: unpacked.version.clone(),
+        channel: verified.channel.clone(),
+        role: new_role.clone(),
+        kernel_sha256: unpacked.kernel_sha256.clone(),
+        initramfs_sha256: unpacked.initramfs_sha256.clone(),
+        bootinfo_version: unpacked.bootinfo_version,
+        kernel_abi_level: unpacked.kernel_abi_level,
+        tries: tries_pair.map(|(_, t)| t).unwrap_or(0),
+        pinned: false,
+        published_at: verified.published_at,
+    });
+    state.last_sequence = verified.sequence;
+    state.next_gen_seq = seq.saturating_add(1);
+
+    // Render & atomically install `\loader\nilix.cfg` (+ `.bak` + `boot-tries.cfg`).
+    let cfg_text = render_schema_v2_boot_cfg(&state, &new_id, &effective_kg_id)?;
+    atomic_install_boot_config(&paths.esp_dir, &cfg_text, tries_pair)?;
+    state.save(&paths.state_dir)?;
+
+    println!(
+        "Staged kernel generation {} (version={}, role={}, sha256={}...)",
+        new_id,
+        unpacked.version,
+        new_role.as_str(),
+        &unpacked.kernel_sha256[..12]
+    );
+    Ok(())
+}
+
+fn cmd_confirm(
+    paths: &CommonPaths,
+    gen_override: Option<&str>,
+    rollback_override: Option<&str>,
+) -> Result<(), String> {
+    let mut state = LocalKernelState::load(&paths.state_dir)?;
+    let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
+    let running_id = gen_override
+        .map(str::to_string)
+        .or_else(|| parse_cmdline_kv(&cmdline, "nilix.gen"))
+        .ok_or("cannot determine running generation (missing nilix.gen= in /proc/cmdline)")?;
+    let rollback_from = rollback_override
+        .map(str::to_string)
+        .or_else(|| parse_cmdline_kv(&cmdline, "nilix.rollback_from"));
+
+    // Case 1: Booted via automatic rollback from a failed generation -> taint the failed one!
+    if let Some(failed_id) = rollback_from {
+        let mut changed = false;
+        for g in &mut state.generations {
+            if g.id == failed_id && g.role != GenRole::Tainted {
+                g.role = GenRole::Tainted;
+                g.tries = 0;
+                changed = true;
+            }
+        }
+        let kg_id = state
+            .known_good()
+            .map(|g| g.id.clone())
+            .unwrap_or_else(|| running_id.clone());
+        let cfg_text = render_schema_v2_boot_cfg(&state, &kg_id, &kg_id)?;
+        atomic_install_boot_config(&paths.esp_dir, &cfg_text, None)?;
+        state.save(&paths.state_dir)?;
+        println!(
+            "Confirmed rollback on {}: marked {} as tainted (changed={})",
+            kg_id, failed_id, changed
+        );
+        return Ok(());
+    }
+
+    // Case 2: Running generation is `staged` -> promote to `known-good` and clear tries!
+    let target_idx = state
+        .generations
+        .iter()
+        .position(|g| g.id == running_id)
+        .ok_or_else(|| format!("running generation '{}' not found in state", running_id))?;
+
+    if state.generations[target_idx].role == GenRole::KnownGood {
+        println!("Generation {} is already confirmed known-good.", running_id);
+        return Ok(());
+    }
+    if state.generations[target_idx].role == GenRole::Tainted {
+        return Err(format!(
+            "refusing to confirm tainted generation '{}'",
+            running_id
+        ));
+    }
+
+    for g in &mut state.generations {
+        if g.role == GenRole::KnownGood {
+            g.role = GenRole::Previous;
+        }
+    }
+    state.generations[target_idx].role = GenRole::KnownGood;
+    state.generations[target_idx].tries = 0;
+
+    let cfg_text = render_schema_v2_boot_cfg(&state, &running_id, &running_id)?;
+    atomic_install_boot_config(&paths.esp_dir, &cfg_text, None)?;
+    state.save(&paths.state_dir)?;
+
+    println!("Confirmed generation {} as new known-good.", running_id);
+    Ok(())
+}
+
+fn cmd_rollback(paths: &CommonPaths, target_override: Option<&str>) -> Result<(), String> {
+    let mut state = LocalKernelState::load(&paths.state_dir)?;
+    let target_id = if let Some(id) = target_override {
+        if !state.generations.iter().any(|g| g.id == id) {
+            return Err(format!("generation '{}' not found", id));
+        }
+        id.to_string()
+    } else if let Some(kg) = state.known_good() {
+        // If already on known_good and no staged entry exists, pick newest previous generation.
+        if state.staged().is_some() {
+            kg.id.clone()
+        } else {
+            let mut prevs: Vec<&GenerationRecord> = state
+                .generations
+                .iter()
+                .filter(|g| g.role == GenRole::Previous)
+                .collect();
+            prevs.sort_by(|a, b| b.seq.cmp(&a.seq));
+            prevs
+                .first()
+                .map(|g| g.id.clone())
+                .unwrap_or_else(|| kg.id.clone())
+        }
+    } else {
+        return Err("no rollback target available".to_string());
+    };
+
+    // Verify target kernel file still exists on ESP before switching default!
+    let target_kernel = paths
+        .esp_dir
+        .join("nilix/gen")
+        .join(&target_id)
+        .join("kernel.elf");
+    if !target_kernel.is_file() {
+        return Err(format!(
+            "cannot rollback to {}: {} missing on ESP",
+            target_id,
+            target_kernel.display()
+        ));
+    }
+
+    for g in &mut state.generations {
+        if g.id == target_id {
+            g.role = GenRole::KnownGood;
+            g.tries = 0;
+        } else if g.role == GenRole::KnownGood || g.role == GenRole::Staged {
+            g.role = GenRole::Previous;
+            g.tries = 0;
+        }
+    }
+
+    let cfg_text = render_schema_v2_boot_cfg(&state, &target_id, &target_id)?;
+    atomic_install_boot_config(&paths.esp_dir, &cfg_text, None)?;
+    state.save(&paths.state_dir)?;
+
+    println!(
+        "Rolled back default boot entry to generation {}.",
+        target_id
+    );
+    Ok(())
+}
+
+fn run_gc_internal(
+    state: &mut LocalKernelState,
+    paths: &CommonPaths,
+    keep_override: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let esp_mb = paths.effective_esp_mb();
+    let keep = keep_override
+        .unwrap_or_else(|| keep_generations_for_esp_mb(esp_mb))
+        .max(1);
+    let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
+    let running_id = parse_cmdline_kv(&cmdline, "nilix.gen");
+
+    // Sort newest-first to decide which non-protected generations to prune.
+    let mut seqs: Vec<(usize, u32)> = state
+        .generations
+        .iter()
+        .enumerate()
+        .map(|(idx, g)| (idx, g.seq))
+        .collect();
+    seqs.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let mut kept = 0usize;
+    let mut remove_ids: Vec<String> = Vec::new();
+    for (idx, _) in seqs {
+        let g = &state.generations[idx];
+        let protected = g.pinned
+            || g.role == GenRole::KnownGood
+            || g.role == GenRole::Staged
+            || running_id.as_deref() == Some(g.id.as_str());
+        if protected {
+            kept += 1;
+            continue;
+        }
+        if kept < keep {
+            kept += 1;
+        } else {
+            remove_ids.push(g.id.clone());
+        }
+    }
+
+    if remove_ids.is_empty() {
+        return Ok(remove_ids);
+    }
+
+    for id in &remove_ids {
+        let dir = paths.esp_dir.join("nilix/gen").join(id);
+        if dir.is_dir() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+    state
+        .generations
+        .retain(|g| !remove_ids.iter().any(|r| r == &g.id));
+
+    if let Some(kg_id) = state.known_good().map(|g| g.id.clone()) {
+        let def_id = state
+            .staged()
+            .map(|g| g.id.clone())
+            .unwrap_or_else(|| kg_id.clone());
+        let tries_pair = state.staged().map(|g| (g.id.as_str(), g.tries.clamp(1, 9)));
+        let cfg_text = render_schema_v2_boot_cfg(state, &def_id, &kg_id)?;
+        atomic_install_boot_config(&paths.esp_dir, &cfg_text, tries_pair)?;
+    }
+    state.save(&paths.state_dir)?;
+    Ok(remove_ids)
+}
+
+fn cmd_gc(paths: &CommonPaths, keep_override: Option<usize>) -> Result<(), String> {
+    let mut state = LocalKernelState::load(&paths.state_dir)?;
+    let removed = run_gc_internal(&mut state, paths, keep_override)?;
+    if removed.is_empty() {
+        println!(
+            "No obsolete generations to reclaim (ESP={} MiB, keep={}).",
+            paths.effective_esp_mb(),
+            keep_override.unwrap_or_else(|| keep_generations_for_esp_mb(paths.effective_esp_mb()))
+        );
+    } else {
+        println!("Reclaimed generations: {}", removed.join(", "));
+    }
+    Ok(())
+}
+
+fn cmd_pin(paths: &CommonPaths, target_id: &str, pin: bool) -> Result<(), String> {
+    let mut state = LocalKernelState::load(&paths.state_dir)?;
+    let g = state
+        .generations
+        .iter_mut()
+        .find(|g| g.id == target_id)
+        .ok_or_else(|| format!("generation '{}' not found", target_id))?;
+    g.pinned = pin;
+    state.save(&paths.state_dir)?;
+    println!(
+        "Generation {} {}.",
+        target_id,
+        if pin { "pinned" } else { "unpinned" }
+    );
+    Ok(())
+}
+
+fn cmd_channel(paths: &CommonPaths, new_channel: Option<&str>) -> Result<(), String> {
+    let mut state = LocalKernelState::load(&paths.state_dir)?;
+    match new_channel {
+        None => {
+            println!("{}", state.channel);
+            Ok(())
+        }
+        Some(ch) => {
+            if !matches!(ch, "stable" | "rolling" | "nightly" | "pinned") {
+                return Err(format!(
+                    "invalid channel '{}' (expected stable, rolling, nightly, or pinned)",
+                    ch
+                ));
+            }
+            state.channel = ch.to_string();
+            state.save(&paths.state_dir)?;
+            let toml = format!(
+                "# Nilix OS Kernel Channel Configuration\nchannel = \"{}\"\nuserspace_channel = \"{}\"\n",
+                state.channel, state.userspace_channel
+            );
+            let _ = write_file_synced(&paths.config_path, toml.as_bytes());
+            println!("Kernel channel set to '{}'.", ch);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_migrate(paths: &CommonPaths) -> Result<(), String> {
+    let mut state = LocalKernelState::load(&paths.state_dir)?;
+    if !state.generations.is_empty() {
+        println!(
+            "Already migrated ({} generations managed).",
+            state.generations.len()
+        );
+        return Ok(());
+    }
+    let legacy_kernel = paths.esp_dir.join("kernel.elf");
+    if !legacy_kernel.is_file() {
+        return Err(format!(
+            "legacy kernel not found at {}",
+            legacy_kernel.display()
+        ));
+    }
+    let kbytes = fs::read(&legacy_kernel)
+        .map_err(|e| format!("failed reading {}: {}", legacy_kernel.display(), e))?;
+    let ksha = to_hex(&Sha256::digest(&kbytes));
+
+    // Extract root=PARTUUID from existing legacy nilix.cfg if present.
+    let legacy_cfg_path = paths.esp_dir.join("loader/nilix.cfg");
+    if let Ok(legacy_cfg) = fs::read_to_string(&legacy_cfg_path) {
+        for line in legacy_cfg.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("cmdline ") {
+                if let Some(uuid) = parse_cmdline_kv(rest, "root=PARTUUID") {
+                    state.root_partuuid = uuid;
+                }
+                if rest.contains("nilix.gui=1") && !state.base_cmdline.contains("nilix.gui=1") {
+                    state.base_cmdline.push_str(" nilix.gui=1");
+                }
+                break;
+            }
+        }
+    }
+
+    let gen_id = "g0001".to_string();
+    let gen_dir = paths.esp_dir.join("nilix/gen").join(&gen_id);
+    copy_and_verify_sha256(&kbytes, &gen_dir.join("kernel.elf"), &ksha)?;
+
+    let fallback_kernel = paths.esp_dir.join("nilix/fallback/kernel.elf");
+    if !fallback_kernel.is_file() {
+        write_file_synced(&fallback_kernel, &kbytes)?;
+    }
+
+    state.generations.push(GenerationRecord {
+        id: gen_id.clone(),
+        seq: 1,
+        version: "legacy-migrated".to_string(),
+        channel: state.channel.clone(),
+        role: GenRole::KnownGood,
+        kernel_sha256: ksha,
+        initramfs_sha256: None,
+        bootinfo_version: EXPECTED_BOOTINFO_VERSION,
+        kernel_abi_level: 14,
+        tries: 0,
+        pinned: false,
+        published_at: String::new(),
+    });
+    state.next_gen_seq = 2;
+
+    let cfg_text = render_schema_v2_boot_cfg(&state, &gen_id, &gen_id)?;
+    atomic_install_boot_config(&paths.esp_dir, &cfg_text, None)?;
+    state.save(&paths.state_dir)?;
+    println!("Migrated legacy \\kernel.elf into managed generation g0001 (known-good).");
+    Ok(())
+}
+
+fn print_kernel_usage() {
+    println!(
+        "Usage: nilixctl kernel <subcommand> [options]\n\
+         \n\
+         Subcommands:\n\
+           list                                   List managed kernel generations\n\
+           status                                 Show active, known-good, staged, and rollback status\n\
+           update --index <path|url> [options]    Verify Ed25519 signature & stage new .nkpkg.tar.zst\n\
+           confirm [--gen ID] [--rollback-from ID] Promote staged gen to known-good (or taint failed rollback)\n\
+           rollback [gen_id]                      Switch default boot entry back to known-good / gen_id\n\
+           gc [--keep N]                          Reclaim obsolete generations (respects ESP size & pins)\n\
+           pin <gen_id> | unpin <gen_id>          Protect or unprotect a generation from GC\n\
+           channel [set <stable|rolling|nightly|pinned>]\n\
+           migrate                                Migrate legacy \\kernel.elf ESP to Schema v2 g0001\n\
+         \n\
+         Common options:\n\
+           --esp DIR            ESP mount path (default: auto-detect /boot/efi)\n\
+           --state DIR          State directory (default: /var/lib/nilix/generations)\n\
+           --keys DIR           Trusted pubkey directory (default: /etc/nilix/keys)\n\
+           --key PATH           Explicit Ed25519 pubkey file (e.g. dev.pub)\n\
+           --esp-mb N           Override detected ESP size in MiB (for testing)\n\
+           --cmdline STR        Override /proc/cmdline (for testing)"
+    );
+}
+
+pub fn run_kernel_cli(args: &[String]) -> i32 {
+    let Some(subcmd) = args.first().map(String::as_str) else {
+        print_kernel_usage();
+        return 2;
+    };
+    if matches!(subcmd, "-h" | "--help" | "help") {
+        print_kernel_usage();
+        return 0;
+    }
+
+    let mut paths = CommonPaths::default_detected();
+    let mut index_src: Option<String> = None;
+    let mut sig_src: Option<String> = None;
+    let mut explicit_pkg: Option<PathBuf> = None;
+    let mut explicit_key: Option<PathBuf> = None;
+    let mut channel_override: Option<String> = None;
+    let mut tries: u8 = DEFAULT_BOOT_TRIES;
+    let mut allow_downgrade = false;
+    let mut keep_override: Option<usize> = None;
+    let mut gen_override: Option<String> = None;
+    let mut rollback_override: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--esp" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    paths.esp_dir = PathBuf::from(v);
+                } else {
+                    eprintln!("nilixctl kernel: --esp requires a path");
+                    return 2;
+                }
+            }
+            "--state" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    paths.state_dir = PathBuf::from(v);
+                } else {
+                    eprintln!("nilixctl kernel: --state requires a path");
+                    return 2;
+                }
+            }
+            "--keys" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    paths.keys_dir = PathBuf::from(v);
+                } else {
+                    eprintln!("nilixctl kernel: --keys requires a path");
+                    return 2;
+                }
+            }
+            "--key" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    explicit_key = Some(PathBuf::from(v));
+                } else {
+                    eprintln!("nilixctl kernel: --key requires a path");
+                    return 2;
+                }
+            }
+            "--esp-mb" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(n) if n > 0 => paths.esp_mb_override = Some(n),
+                    _ => {
+                        eprintln!("nilixctl kernel: --esp-mb requires a positive integer");
+                        return 2;
+                    }
+                }
+            }
+            "--cmdline" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    paths.cmdline_override = Some(v.clone());
+                } else {
+                    eprintln!("nilixctl kernel: --cmdline requires a value");
+                    return 2;
+                }
+            }
+            "--index" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    index_src = Some(v.clone());
+                } else {
+                    eprintln!("nilixctl kernel: --index requires a path or URL");
+                    return 2;
+                }
+            }
+            "--sig" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    sig_src = Some(v.clone());
+                } else {
+                    eprintln!("nilixctl kernel: --sig requires a path or URL");
+                    return 2;
+                }
+            }
+            "--package" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    explicit_pkg = Some(PathBuf::from(v));
+                } else {
+                    eprintln!("nilixctl kernel: --package requires a path");
+                    return 2;
+                }
+            }
+            "--channel" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    channel_override = Some(v.clone());
+                } else {
+                    eprintln!("nilixctl kernel: --channel requires a value");
+                    return 2;
+                }
+            }
+            "--tries" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u8>().ok()) {
+                    Some(t) if (1..=9).contains(&t) => tries = t,
+                    _ => {
+                        eprintln!("nilixctl kernel: --tries must be 1..=9");
+                        return 2;
+                    }
+                }
+            }
+            "--allow-downgrade" => allow_downgrade = true,
+            "--keep" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(k) if k >= 1 => keep_override = Some(k),
+                    _ => {
+                        eprintln!("nilixctl kernel: --keep requires >= 1");
+                        return 2;
+                    }
+                }
+            }
+            "--gen" => {
+                i += 1;
+                gen_override = args.get(i).cloned();
+            }
+            "--rollback-from" => {
+                i += 1;
+                rollback_override = args.get(i).cloned();
+            }
+            other if !other.starts_with('-') => positional.push(other.to_string()),
+            other => {
+                eprintln!("nilixctl kernel: unknown option '{}'", other);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let res = match subcmd {
+        "list" => cmd_list(&paths),
+        "status" => cmd_status(&paths),
+        "update" => match index_src.as_deref() {
+            Some(idx) => cmd_update(
+                &paths,
+                idx,
+                sig_src.as_deref(),
+                explicit_pkg.as_deref(),
+                explicit_key.as_deref(),
+                channel_override.as_deref(),
+                tries,
+                allow_downgrade,
+            ),
+            None => Err("update requires --index <path|url>".to_string()),
+        },
+        "confirm" => cmd_confirm(
+            &paths,
+            gen_override.as_deref(),
+            rollback_override.as_deref(),
+        ),
+        "rollback" => cmd_rollback(&paths, positional.first().map(String::as_str)),
+        "gc" => cmd_gc(&paths, keep_override),
+        "pin" => match positional.first().map(String::as_str) {
+            Some(id) => cmd_pin(&paths, id, true),
+            None => Err("pin requires <gen_id>".to_string()),
+        },
+        "unpin" => match positional.first().map(String::as_str) {
+            Some(id) => cmd_pin(&paths, id, false),
+            None => Err("unpin requires <gen_id>".to_string()),
+        },
+        "channel" => match positional.first().map(String::as_str) {
+            None => cmd_channel(&paths, None),
+            Some("set") => match positional.get(1).map(String::as_str) {
+                Some(ch) => cmd_channel(&paths, Some(ch)),
+                None => Err("channel set requires <stable|rolling|nightly|pinned>".to_string()),
+            },
+            Some(ch) => cmd_channel(&paths, Some(ch)),
+        },
+        "migrate" => cmd_migrate(&paths),
+        other => Err(format!("unknown kernel subcommand '{}'", other)),
+    };
+
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("nilixctl kernel: error: {}", e);
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_generations_matches_esp_policy() {
+        assert_eq!(keep_generations_for_esp_mb(36), 2);
+        assert_eq!(keep_generations_for_esp_mb(48), 2);
+        assert_eq!(keep_generations_for_esp_mb(127), 2);
+        assert_eq!(keep_generations_for_esp_mb(128), 3);
+        assert_eq!(keep_generations_for_esp_mb(255), 3);
+        assert_eq!(keep_generations_for_esp_mb(256), 5);
+        assert_eq!(keep_generations_for_esp_mb(512), 5);
+    }
+
+    #[test]
+    fn json_parser_roundtrips_and_rejects_malformed() {
+        let v = JsonParser::parse(r#"{"a": 42, "b": "hi\n", "c": [true, false, null]}"#).unwrap();
+        let obj = v.as_obj().unwrap();
+        assert_eq!(obj.get("a").and_then(JsonVal::as_u64), Some(42));
+        assert_eq!(obj.get("b").and_then(JsonVal::as_str), Some("hi\n"));
+        assert!(JsonParser::parse(r#"{"a": 1} trailing"#).is_err());
+        assert!(JsonParser::parse(r#"{"unterminated": "#).is_err());
+    }
+
+    #[test]
+    fn tar_path_validation_blocks_traversal_and_abs() {
+        assert!(validate_tar_member_path("/etc/passwd").is_err());
+        assert!(validate_tar_member_path("boot/../../evil").is_err());
+        assert!(validate_tar_member_path("boot\\kernel.elf").is_err());
+        assert_eq!(
+            validate_tar_member_path("./boot/kernel.elf").unwrap(),
+            "boot/kernel.elf"
+        );
+    }
+
+    #[test]
+    fn iso8601_utc_parser_handles_valid_and_invalid() {
+        assert_eq!(parse_iso8601_utc_epoch("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_iso8601_utc_epoch("2026-12-16T12:00:00Z"),
+            Some(1_797_422_400)
+        );
+        assert!(parse_iso8601_utc_epoch("2026-12-16").is_none());
+        assert!(parse_iso8601_utc_epoch("2026-13-01T00:00:00Z").is_none());
+    }
+
+    #[test]
+    fn gc_honors_esp_budget_and_protects_known_good_staged_and_pinned() {
+        let base = std::env::temp_dir().join(format!("nilixctl-gc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let esp = base.join("esp");
+        let state_dir = base.join("state");
+        fs::create_dir_all(esp.join("loader")).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let mut st = LocalKernelState::default_empty();
+        for seq in 1..=6u32 {
+            let id = format!("g{:04}", seq);
+            let dir = esp.join("nilix/gen").join(&id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("kernel.elf"), b"dummy").unwrap();
+            let role = match seq {
+                5 => GenRole::KnownGood,
+                6 => GenRole::Staged,
+                _ => GenRole::Previous,
+            };
+            st.generations.push(GenerationRecord {
+                id,
+                seq,
+                version: format!("1.5.0+rolling.{}", seq),
+                channel: "rolling".to_string(),
+                role,
+                kernel_sha256: "a".repeat(64),
+                initramfs_sha256: None,
+                bootinfo_version: 4,
+                kernel_abi_level: 14,
+                tries: if seq == 6 { 3 } else { 0 },
+                pinned: seq == 1, // g0001 explicitly pinned!
+                published_at: "2026-12-16T00:00:00Z".to_string(),
+            });
+        }
+        st.next_gen_seq = 7;
+
+        // Legacy 48 MiB ESP -> keep=2: g0006(staged), g0005(known-good), g0001(pinned) all protected!
+        let paths = CommonPaths {
+            esp_dir: esp.clone(),
+            state_dir: state_dir.clone(),
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(48),
+            cmdline_override: Some("nilix.gen=g0005".to_string()),
+        };
+        let removed = run_gc_internal(&mut st, &paths, None).unwrap();
+        assert_eq!(removed, vec!["g0004", "g0003", "g0002"]);
+        let remaining: Vec<&str> = st.generations.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(remaining, vec!["g0001", "g0005", "g0006"]);
+        assert!(esp.join("nilix/gen/g0001/kernel.elf").is_file());
+        assert!(!esp.join("nilix/gen/g0002").exists());
+
+        let cfg = fs::read_to_string(esp.join("loader/nilix.cfg")).unwrap();
+        assert!(cfg.contains("schema 2"));
+        assert!(cfg.contains("default g0006"));
+        assert!(cfg.contains("known_good g0005"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
