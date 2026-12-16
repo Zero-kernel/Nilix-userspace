@@ -1,5 +1,9 @@
 //! `nilixctl` — Unified service & system control CLI for Nilix.
 
+mod ed25519;
+mod kernel;
+mod sha256;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,7 +29,10 @@ fn print_usage() {
            sysinfo               Show kernel, hostname, uptime, and memory summary\n\
            ps                    List running processes from /proc\n\
            mounts                Show mounted filesystems from /proc/mounts\n\
-           mem                   Show memory counters from /proc/meminfo"
+           mem                   Show memory counters from /proc/meminfo\n\
+         \n\
+         Rolling kernel management:\n\
+           kernel <subcmd> ...   Manage rolling kernel generations (list/status/update/confirm/rollback/gc/pin/channel/migrate)"
     );
 }
 
@@ -211,6 +218,7 @@ fn main() {
         "ps" => cmd_ps(),
         "mounts" => cmd_mounts(),
         "mem" => cmd_mem(),
+        "kernel" => kernel::run_kernel_cli(&args[idx + 1..]),
         other => {
             eprintln!("nilixctl: unknown command '{}'", other);
             print_usage();

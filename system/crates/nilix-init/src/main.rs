@@ -796,6 +796,62 @@ fn handle_client(
     let _ = resp.write_to(&mut writer);
 }
 
+fn should_auto_confirm_kernel(cmdline: &str) -> bool {
+    let mut has_gen_or_rollback = false;
+    for tok in cmdline.split_ascii_whitespace() {
+        if tok == "root=live"
+            || tok == "nilix.mode=recovery"
+            || tok == "nilix.confirm=manual"
+            || tok == "selftest=1"
+        {
+            return false;
+        }
+        if tok.starts_with("nilix.gen=") || tok.starts_with("nilix.rollback_from=") {
+            has_gen_or_rollback = true;
+        }
+    }
+    has_gen_or_rollback
+}
+
+fn maybe_spawn_kernel_boot_confirm() {
+    let Ok(cmdline) = fs::read_to_string("/proc/cmdline") else {
+        return;
+    };
+    if !should_auto_confirm_kernel(&cmdline) {
+        return;
+    }
+    if !Path::new("/var/lib/nilix/generations/index.json").is_file() {
+        return;
+    }
+    let Some(ctl_bin) = [
+        "/usr/bin/nilixctl",
+        "/bin/nilixctl",
+        "/mnt/usr/bin/nilixctl",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|p| p.is_file()) else {
+        return;
+    };
+    match Command::new(ctl_bin).args(["kernel", "confirm"]).spawn() {
+        Ok(child) => {
+            println!(
+                "[nilix-init] spawned boot health confirmation ({} kernel confirm, pid={})",
+                ctl_bin.display(),
+                child.id()
+            );
+            // Reaped by the unified waitpid(-1) loop.
+            core::mem::forget(child);
+        }
+        Err(e) => {
+            eprintln!(
+                "[nilix-init] failed spawning nilixctl kernel confirm: {}",
+                e
+            );
+        }
+    }
+}
+
 fn find_shell(override_shell: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = override_shell {
         if p.exists() {
@@ -1351,6 +1407,9 @@ fn main() {
         if !boot_ready && boot_seq.advance(&mut services) {
             boot_ready = true;
             println!("NILIX-INIT-READY");
+            if sys::pid() == 1 {
+                maybe_spawn_kernel_boot_confirm();
+            }
             if effective_script.is_some() || cfg.shell_path.is_some() || sys::pid() == 1 {
                 if let Some((child, is_script)) = spawn_session_child(
                     effective_script.as_deref(),
@@ -1986,5 +2045,27 @@ mod tests {
         assert_eq!(parse_shebang(&plain), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_should_auto_confirm_kernel_cmdline_rules() {
+        assert!(should_auto_confirm_kernel(
+            "console=ttyS0 selftest=0 root=PARTUUID=abc nilix.gen=g0002"
+        ));
+        assert!(should_auto_confirm_kernel(
+            "console=ttyS0 root=PARTUUID=abc nilix.gen=g0001 nilix.rollback_from=g0002"
+        ));
+        assert!(!should_auto_confirm_kernel(
+            "console=ttyS0 root=live nilix.gen=g0001"
+        ));
+        assert!(!should_auto_confirm_kernel(
+            "console=ttyS0 nilix.mode=recovery nilix.gen=g0001"
+        ));
+        assert!(!should_auto_confirm_kernel(
+            "console=ttyS0 nilix.confirm=manual nilix.gen=g0002"
+        ));
+        assert!(!should_auto_confirm_kernel(
+            "console=ttyS0 root=PARTUUID=abc"
+        ));
     }
 }
