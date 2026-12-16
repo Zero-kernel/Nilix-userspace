@@ -14,7 +14,7 @@ use nilix_ipc::sys::{self, MS_RDONLY};
 use crate::gzip::GzipDecoder;
 use crate::http::{http_get_stream, http_get_text, http_head_ok};
 use crate::sha256::{lookup_sha256sum, Sha256Reader};
-use crate::tar::extract_tar;
+use crate::tar::extract_tar_with_progress;
 
 pub const VALID_PROFILES: &[&str] = &[
     "live",
@@ -138,8 +138,8 @@ pub fn estimated_edition_requirements(edition: &str) -> (u64, u64) {
     match edition {
         "glibc-base" => (45_000, 5_500),          // ~176 MiB, ~4.5k inodes
         "glibc-x11" => (170_000, 16_000),         // ~664 MiB, ~14k inodes
-        "glibc-wayland" => (210_000, 18_000),     // ~820 MiB, ~15k inodes
-        "glibc-workstation" => (560_000, 38_000), // ~2.19 GiB, ~34.2k inodes
+        "glibc-wayland" => (360_000, 32_000), // ~1.40 GiB (Desktop + Firefox + Rescue), ~28k inodes
+        "glibc-workstation" => (720_000, 52_000), // ~2.81 GiB (Full Dev + Apps), ~45k inodes
         _ => (45_000, 5_500),
     }
 }
@@ -433,6 +433,25 @@ pub fn resolve_glibc_payload(
         ));
     }
 
+    // 1.5 Pre-mounted Live ISO directory (e.g. Live Weston Desktop ISO mounts
+    // `/dev/sr0` at `/run/live-iso` before launching the graphical desktop).
+    for pre_dir in ["/run/live-iso/payload", "/cdrom/payload"] {
+        let pdir = Path::new(pre_dir);
+        if pdir.is_dir() {
+            if let Some(p) = find_offline_in_dir(
+                pdir,
+                format!("ISO9660 {}", pre_dir),
+                version,
+                effective_edition,
+                requested_profile,
+                pkgs,
+                None,
+            )? {
+                return Ok(p);
+            }
+        }
+    }
+
     // 2. Offline ISO9660 media (`/dev/sr0`, `/dev/sr1`) -> `/payload/`
     for dev in ["/dev/sr0", "/dev/sr1"] {
         if let Some(guard) = IsoMountGuard::mount_cdrom(dev) {
@@ -539,11 +558,12 @@ fn extract_gz_tar_verified<R: Read>(
     label: &str,
     expected_sha256: &str,
     target: &Path,
+    on_progress: &mut dyn FnMut(usize, u64),
 ) -> Result<usize, String> {
     let sha_reader = Sha256Reader::new(source);
     let mut gz = GzipDecoder::new(sha_reader);
-    let stats =
-        extract_tar(&mut gz, target).map_err(|e| format!("failed extracting {}: {}", label, e))?;
+    let stats = extract_tar_with_progress(&mut gz, target, on_progress)
+        .map_err(|e| format!("failed extracting {}: {}", label, e))?;
     // Drain any trailing bytes (e.g. gzip trailer / EOF padding) so SHA-256 covers the whole file.
     let mut tail = [0u8; 4096];
     while gz
@@ -578,7 +598,11 @@ fn extract_gz_tar_verified<R: Read>(
 /// Extract the resolved GNU/glibc payload (and optional overlays) into `target`,
 /// streaming SHA-256 verification on the fly (fail-closed before ESP/bootloader
 /// installation if any digest mismatches).
-pub fn install_glibc_payload(payload: &ResolvedPayload, target: &Path) -> Result<usize, String> {
+pub fn install_glibc_payload_with_progress(
+    payload: &ResolvedPayload,
+    target: &Path,
+    on_progress: &mut dyn FnMut(usize, u64),
+) -> Result<usize, String> {
     let mut total_entries = 0usize;
     match payload {
         ResolvedPayload::OfflineDir {
@@ -594,7 +618,8 @@ pub fn install_glibc_payload(payload: &ResolvedPayload, target: &Path) -> Result
             );
             let f = File::open(tarball_path)
                 .map_err(|e| format!("failed opening {}: {}", tarball_path.display(), e))?;
-            total_entries += extract_gz_tar_verified(f, tarball_name, expected_sha256, target)?;
+            total_entries +=
+                extract_gz_tar_verified(f, tarball_name, expected_sha256, target, on_progress)?;
             for (ov_name, ov_path, ov_sha) in overlay_paths {
                 println!(
                     "[nilix-install]       streaming & verifying offline overlay {}...",
@@ -602,7 +627,7 @@ pub fn install_glibc_payload(payload: &ResolvedPayload, target: &Path) -> Result
                 );
                 let of = File::open(ov_path)
                     .map_err(|e| format!("failed opening overlay {}: {}", ov_path.display(), e))?;
-                total_entries += extract_gz_tar_verified(of, ov_name, ov_sha, target)?;
+                total_entries += extract_gz_tar_verified(of, ov_name, ov_sha, target, on_progress)?;
             }
         }
         ResolvedPayload::NetinstHttp {
@@ -624,12 +649,18 @@ pub fn install_glibc_payload(payload: &ResolvedPayload, target: &Path) -> Result
                     cl / (1024 * 1024)
                 );
             }
-            total_entries +=
-                extract_gz_tar_verified(stream, tarball_name, expected_sha256, target)?;
+            total_entries += extract_gz_tar_verified(
+                stream,
+                tarball_name,
+                expected_sha256,
+                target,
+                on_progress,
+            )?;
             for (ov_name, ov_url, ov_sha) in overlay_urls {
                 let ov_stream = http_get_stream(ov_url)
                     .map_err(|e| format!("Netinst overlay failed for {}: {}", ov_url, e))?;
-                total_entries += extract_gz_tar_verified(ov_stream, ov_name, ov_sha, target)?;
+                total_entries +=
+                    extract_gz_tar_verified(ov_stream, ov_name, ov_sha, target, on_progress)?;
             }
         }
     }

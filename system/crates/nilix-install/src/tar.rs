@@ -207,7 +207,18 @@ pub struct ExtractStats {
 
 /// Extract a streaming TAR archive into `dst_root`, reporting progress every
 /// 500 entries.
+#[cfg(test)]
 pub fn extract_tar<R: Read>(reader: &mut R, dst_root: &Path) -> io::Result<ExtractStats> {
+    extract_tar_with_progress(reader, dst_root, &mut |_, _| {})
+}
+
+/// Extract a streaming TAR archive into `dst_root`, invoking `on_progress`
+/// periodically with `(entries, uncompressed_bytes)`.
+pub fn extract_tar_with_progress<R: Read>(
+    reader: &mut R,
+    dst_root: &Path,
+    on_progress: &mut dyn FnMut(usize, u64),
+) -> io::Result<ExtractStats> {
     let mut hdr = [0u8; 512];
     let mut scratch = vec![0u8; 65_536];
     let mut next_long_name: Option<String> = None;
@@ -420,6 +431,9 @@ pub fn extract_tar<R: Read>(reader: &mut R, dst_root: &Path) -> io::Result<Extra
         }
 
         stats.entries += 1;
+        if stats.entries.is_multiple_of(100) {
+            on_progress(stats.entries, stats.bytes);
+        }
         if stats.entries.is_multiple_of(500) {
             println!(
                 "[nilix-install]       extracted {} entries ({} MiB)...",
@@ -429,6 +443,7 @@ pub fn extract_tar<R: Read>(reader: &mut R, dst_root: &Path) -> io::Result<Extra
             let _ = io::stdout().flush();
         }
     }
+    on_progress(stats.entries, stats.bytes);
 
     // Apply exact directory permissions in reverse (deepest-first) order.
     // Walk EVERY path component from `dst_root` through the target directory via

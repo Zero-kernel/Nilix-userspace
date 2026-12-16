@@ -13,8 +13,10 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use nilix_ipc::protocol::{ControlRequest, ControlResponse, DEFAULT_SOCKET_PATH};
 use nilix_ipc::sys::{
-    self, WaitOutcome, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART, MS_NODEV, MS_NOEXEC,
-    MS_NOSUID, SIGCHLD, SIGINT, SIGKILL, SIGTERM,
+    self, WaitOutcome, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_CMD_RESTART, MS_BIND, MS_NODEV,
+    MS_NOEXEC, MS_NOSUID, MS_RDONLY, SIGCHLD, SIGINT, SIGKILL, SIGTERM,
 };
 use nilix_ipc::unit::{load_units_from_dir, RestartPolicy, ServiceType, ServiceUnit};
 
@@ -860,6 +862,215 @@ fn parse_shebang(script: &Path) -> Option<(PathBuf, Option<String>)> {
     }
 }
 
+const LOOP_SET_FD: u64 = 0x4C00;
+
+extern "C" {
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn chroot(path: *const core::ffi::c_char) -> i32;
+    fn chdir(path: *const core::ffi::c_char) -> i32;
+}
+
+fn detect_cmdline_live_desktop() -> bool {
+    let Ok(etc_meta) = fs::symlink_metadata("/etc") else {
+        return false;
+    };
+    if etc_meta.file_type().is_symlink() || !etc_meta.file_type().is_dir() {
+        return false;
+    }
+    if Path::new("/etc/nilix-installed").exists() {
+        return false;
+    }
+    let Ok(cmdline) = fs::read_to_string("/proc/cmdline") else {
+        return false;
+    };
+    let mut is_live = false;
+    let mut wants_live_desktop = false;
+    for tok in cmdline.split_ascii_whitespace() {
+        if tok == "root=live" {
+            is_live = true;
+        } else if matches!(
+            tok,
+            "nilix.live_desktop=1" | "nilix.live_desktop=true" | "nilix.live_desktop=yes"
+        ) {
+            wants_live_desktop = true;
+        }
+    }
+    is_live && wants_live_desktop
+}
+
+fn try_spawn_live_desktop() -> Option<(Child, bool)> {
+    // 1. Mount Live ISO9660 media containing `/live/desktop.ext2`
+    let iso_dir = Path::new("/run/live-iso");
+    let _ = fs::create_dir_all(iso_dir);
+    let mut mounted_dev = None;
+    for dev in ["/dev/sr0", "/dev/sr1"] {
+        if Path::new(dev).exists()
+            && sys::mount_fs(dev, iso_dir, "iso9660", MS_RDONLY, None).is_ok()
+        {
+            if iso_dir.join("live/desktop.ext2").is_file() {
+                mounted_dev = Some(dev);
+                break;
+            }
+            let _ = sys::umount_fs(iso_dir, 0);
+        }
+    }
+    let dev = mounted_dev?;
+    println!(
+        "[nilix-init] Live Desktop image found on {}:/live/desktop.ext2; mounting OverlayFS...",
+        dev
+    );
+
+    // 2. Attach `/run/live-iso/live/desktop.ext2` to `/dev/loop0` and mount RO ext2
+    let img_file = match OpenOptions::new()
+        .read(true)
+        .open(iso_dir.join("live/desktop.ext2"))
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("[nilix-init] failed opening live/desktop.ext2: {}", e);
+            let _ = sys::umount_fs(iso_dir, 0);
+            return None;
+        }
+    };
+    let loop_file = match OpenOptions::new().read(true).write(true).open("/dev/loop0") {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("[nilix-init] failed opening /dev/loop0: {}", e);
+            let _ = sys::umount_fs(iso_dir, 0);
+            return None;
+        }
+    };
+    if unsafe { ioctl(loop_file.as_raw_fd(), LOOP_SET_FD, img_file.as_raw_fd()) } != 0 {
+        eprintln!(
+            "[nilix-init] LOOP_SET_FD failed for live/desktop.ext2: {}",
+            std::io::Error::last_os_error()
+        );
+        let _ = sys::umount_fs(iso_dir, 0);
+        return None;
+    }
+    drop(loop_file);
+    drop(img_file);
+
+    let ro_dir = Path::new("/run/live-ro");
+    let rw_dir = Path::new("/run/live-rw");
+    let root_dir = Path::new("/run/live-root");
+    let _ = fs::create_dir_all(ro_dir);
+    let _ = fs::create_dir_all(rw_dir);
+    let _ = fs::create_dir_all(root_dir);
+
+    if let Err(e) = sys::mount_fs("/dev/loop0", ro_dir, "ext2", MS_RDONLY, None) {
+        eprintln!("[nilix-init] failed mounting live desktop ext2: {}", e);
+        return None;
+    }
+    if let Err(e) = sys::mount_fs("tmpfs", rw_dir, "tmpfs", 0, Some("size=512M")) {
+        eprintln!("[nilix-init] failed mounting live tmpfs upper: {}", e);
+        return None;
+    }
+    let upper = rw_dir.join("upper");
+    let work = rw_dir.join("work");
+    let _ = fs::create_dir_all(&upper);
+    let _ = fs::create_dir_all(&work);
+
+    if let Err(e) = sys::mount_fs(
+        "overlay",
+        root_dir,
+        "overlay",
+        0,
+        Some("lowerdir=/run/live-ro,upperdir=/run/live-rw/upper,workdir=/run/live-rw/work"),
+    ) {
+        eprintln!("[nilix-init] failed mounting live overlayfs: {}", e);
+        return None;
+    }
+
+    // 3. Bind-mount live kernel virtual filesystems, /boot payloads, and ISO /run/live-iso
+    for (src, dst_rel) in [
+        ("/dev", "dev"),
+        ("/dev/pts", "dev/pts"),
+        ("/proc", "proc"),
+        ("/sys", "sys"),
+        ("/boot", "boot"),
+        ("/run/live-iso", "run/live-iso"),
+    ] {
+        let dst = root_dir.join(dst_rel);
+        let _ = fs::create_dir_all(&dst);
+        if Path::new(src).exists() {
+            let _ = sys::mount_fs(src, &dst, "", MS_BIND, None);
+        }
+    }
+    let shm_dir = root_dir.join("dev/shm");
+    let _ = fs::create_dir_all(&shm_dir);
+    let _ = sys::mount_fs("tmpfs", &shm_dir, "tmpfs", 0, Some("size=512M"));
+    let _ = fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o1777));
+
+    // 4. Sync the latest musl `nilix-install` + musl loader into the Live Desktop overlay
+    //    so clicking "Install Nilix OS" runs the native Wayland GUI installer.
+    if Path::new("/sbin/nilix-install").is_file() {
+        let _ = fs::create_dir_all(root_dir.join("sbin"));
+        let _ = fs::copy("/sbin/nilix-install", root_dir.join("sbin/nilix-install"));
+        let _ = fs::set_permissions(
+            root_dir.join("sbin/nilix-install"),
+            fs::Permissions::from_mode(0o755),
+        );
+    }
+    if Path::new("/lib/ld-musl-x86_64.so.1").is_file() {
+        let _ = fs::create_dir_all(root_dir.join("lib"));
+        let _ = fs::copy(
+            "/lib/ld-musl-x86_64.so.1",
+            root_dir.join("lib/ld-musl-x86_64.so.1"),
+        );
+        let _ = fs::set_permissions(
+            root_dir.join("lib/ld-musl-x86_64.so.1"),
+            fs::Permissions::from_mode(0o755),
+        );
+    }
+
+    let entry = if root_dir.join("usr/bin/start-live-desktop").is_file() {
+        "/usr/bin/start-live-desktop"
+    } else if root_dir.join("usr/bin/start-weston-nilix").is_file() {
+        "/usr/bin/start-weston-nilix"
+    } else {
+        eprintln!("[nilix-init] no live desktop launcher found in /run/live-root");
+        return None;
+    };
+
+    let mut cmd = Command::new(entry);
+    cmd.env("HOME", "/root")
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("LIBMOUNT_FORCE_MOUNT2", "always");
+    unsafe {
+        cmd.pre_exec(|| {
+            if chroot(c"/run/live-root".as_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if chdir(c"/".as_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            println!(
+                "[nilix-init] launched Live Weston Desktop {} inside chroot (pid={})",
+                entry,
+                child.id()
+            );
+            Some((child, false))
+        }
+        Err(e) => {
+            eprintln!(
+                "[nilix-init] failed launching Live Desktop {}: {}",
+                entry, e
+            );
+            None
+        }
+    }
+}
+
 fn detect_cmdline_installer_mode() -> Option<bool> {
     // Only auto-launch `nilix-install` from a booted Live ISO (`root=live`,
     // `/etc` is a real directory rather than a `/mnt/etc` symlink, not already
@@ -933,6 +1144,11 @@ fn spawn_session_child(
     }
 
     if allow_cmdline_installer && shell_override.is_none() {
+        if detect_cmdline_live_desktop() {
+            if let Some(child) = try_spawn_live_desktop() {
+                return Some(child);
+            }
+        }
         if let Some(is_auto) = detect_cmdline_installer_mode() {
             let mut cmd = Command::new("/sbin/nilix-install");
             cmd.arg("--from-cmdline");
