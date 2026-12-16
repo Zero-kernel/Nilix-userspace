@@ -254,27 +254,27 @@ struct EditionInfo {
 
 const EDITIONS: [EditionInfo; 5] = [
     EditionInfo {
+        profile: "glibc-gnome",
+        title: "GNOME Workstation (Wayland)",
+        desc: "GNOME Shell 48, EGL/GBM, Firefox, Apps",
+        est_bytes: 1_550_000_000,
+    },
+    EditionInfo {
+        profile: "glibc-kde",
+        title: "KDE Plasma 6 (Wayland)",
+        desc: "KWin Wayland, Plasma Shell, Konsole",
+        est_bytes: 1_850_000_000,
+    },
+    EditionInfo {
         profile: "glibc-wayland",
-        title: "Wayland Desktop (GNU/glibc 2.41)",
+        title: "Wayland Desktop (Lightweight)",
         desc: "Weston compositor, Foot terminal, Mesa",
         est_bytes: 724_000_000,
     },
     EditionInfo {
-        profile: "glibc-x11",
-        title: "X11 Desktop (GNU/glibc 2.41)",
-        desc: "Xorg server, Openbox WM, Tint2 panel",
-        est_bytes: 550_000_000,
-    },
-    EditionInfo {
-        profile: "glibc-workstation",
-        title: "Wayland Workstation (Full Dev)",
-        desc: "Wayland + GCC, Rust, Python, Node, Go, Java",
-        est_bytes: 2_100_000_000,
-    },
-    EditionInfo {
         profile: "glibc-base",
-        title: "Minimal Base CLI (GNU/glibc 2.41)",
-        desc: "GNU Bash, Coreutils, networking tools",
+        title: "Server & Minimal CLI (glibc 2.41)",
+        desc: "GNU Bash, Coreutils, networking & rescue",
         est_bytes: 125_000_000,
     },
     EditionInfo {
@@ -1545,9 +1545,10 @@ mod tests {
         );
         let mut canvas = Canvas::new(1280, 800);
         gui.render(&mut canvas, true);
-        assert_eq!(gui.selected_edition, 0);
+        // sample_opts() requests profile="glibc-wayland" (index 2 in EDITIONS)
+        assert_eq!(gui.selected_edition, 2);
 
-        // Click X11 Desktop edition card (index 1)
+        // Click KDE Plasma 6 edition card (index 1)
         let r = gui.edition_rect(1);
         let act = gui.handle_event(InputEvent::PointerDown {
             x: r.x + 10,

@@ -22,6 +22,8 @@ pub const VALID_PROFILES: &[&str] = &[
     "glibc-x11",
     "glibc-wayland",
     "glibc-workstation",
+    "glibc-gnome",
+    "glibc-kde",
 ];
 
 pub const VALID_COMPONENTS: &[&str] = &[
@@ -139,6 +141,8 @@ pub fn estimated_edition_requirements(edition: &str) -> (u64, u64) {
         "glibc-base" => (45_000, 5_500),          // ~176 MiB, ~4.5k inodes
         "glibc-x11" => (170_000, 16_000),         // ~664 MiB, ~14k inodes
         "glibc-wayland" => (360_000, 32_000), // ~1.40 GiB (Desktop + Firefox + Rescue), ~28k inodes
+        "glibc-gnome" => (560_000, 48_000),   // ~2.19 GiB (GNOME Shell 48 + Apps), ~40k inodes
+        "glibc-kde" => (660_000, 56_000),     // ~2.58 GiB (KDE Plasma 6 + Konsole), ~48k inodes
         "glibc-workstation" => (720_000, 52_000), // ~2.81 GiB (Full Dev + Apps), ~45k inodes
         _ => (45_000, 5_500),
     }
