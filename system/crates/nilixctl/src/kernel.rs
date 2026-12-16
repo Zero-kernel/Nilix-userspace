@@ -1271,7 +1271,7 @@ fn render_schema_v2_boot_cfg(
         .iter()
         .filter(|g| g.id != default_id && g.id != known_good_id && g.role != GenRole::Tainted)
         .collect();
-    others.sort_by(|a, b| b.seq.cmp(&a.seq));
+    others.sort_by_key(|a| std::cmp::Reverse(a.seq));
     // Reserve 2 slots for Console + Recovery fallback entries within MAX_BOOT_ENTRIES (16).
     let max_gen_entries = MAX_BOOT_ENTRIES.saturating_sub(2);
     for g in others {
@@ -1564,7 +1564,7 @@ fn cmd_list(paths: &CommonPaths) -> Result<(), String> {
         "ID", "ROLE", "PIN", "SHA256"
     );
     let mut gens = state.generations.clone();
-    gens.sort_by(|a, b| b.seq.cmp(&a.seq));
+    gens.sort_by_key(|a| std::cmp::Reverse(a.seq));
     for g in gens {
         let marker = if running.as_deref() == Some(g.id.as_str()) {
             "*"
@@ -1899,7 +1899,7 @@ fn cmd_rollback(paths: &CommonPaths, target_override: Option<&str>) -> Result<()
                 .iter()
                 .filter(|g| g.role == GenRole::Previous)
                 .collect();
-            prevs.sort_by(|a, b| b.seq.cmp(&a.seq));
+            prevs.sort_by_key(|a| std::cmp::Reverse(a.seq));
             prevs
                 .first()
                 .map(|g| g.id.clone())
@@ -1963,7 +1963,7 @@ fn run_gc_internal(
         .enumerate()
         .map(|(idx, g)| (idx, g.seq))
         .collect();
-    seqs.sort_by(|a, b| b.1.cmp(&a.1));
+    seqs.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     let mut kept = 0usize;
     let mut remove_ids: Vec<String> = Vec::new();
