@@ -7,3 +7,7 @@ description = "Unified service and system control CLI for Nilix"
 
 [dependencies]
 nilix-ipc = { path = "../nilix-ipc" }
+ruzstd = "0.7"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"

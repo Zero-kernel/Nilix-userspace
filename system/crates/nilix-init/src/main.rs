@@ -222,7 +222,7 @@ fn setup_fhs_from_mnt() {
         return;
     }
     let dirs = [
-        "lib", "lib64", "bin", "sbin", "usr", "etc", "var", "opt", "root", "home",
+        "boot", "lib", "lib64", "bin", "sbin", "usr", "etc", "var", "opt", "root", "home",
     ];
     for name in dirs {
         let src = mnt.join(name);
@@ -284,6 +284,179 @@ fn mount_early_filesystems() {
     ensure_dir(Path::new("/run/nilix"));
     ensure_dir(Path::new("/run/nilix/containers"));
     ensure_dir(Path::new("/var/log/nilix"));
+    mount_esp_from_fstab();
+}
+
+fn parse_fstab_esp_entry(fstab_text: &str) -> Option<(String, String)> {
+    for raw_line in fstab_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let source = cols[0];
+        let target = cols[1];
+        let fstype = cols[2];
+        if (target == "/boot/efi" || target == "/mnt/boot/efi")
+            && matches!(fstype, "vfat" | "fat32" | "msdos")
+        {
+            return Some((source.to_string(), target.to_string()));
+        }
+    }
+    None
+}
+
+fn format_gpt_mixed_endian_uuid(raw: &[u8]) -> Option<String> {
+    if raw.len() != 16 {
+        return None;
+    }
+    let d1 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let d2 = u16::from_le_bytes([raw[4], raw[5]]);
+    let d3 = u16::from_le_bytes([raw[6], raw[7]]);
+    Some(format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d1, d2, d3, raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]
+    ))
+}
+
+fn find_gpt_part_index_for_uuid<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    target_uuid_lower: &str,
+) -> Option<u32> {
+    use std::io::SeekFrom;
+    const SECTOR: u64 = 512;
+    let mut hdr = [0u8; 512];
+    reader.seek(SeekFrom::Start(SECTOR)).ok()?;
+    reader.read_exact(&mut hdr).ok()?;
+    if &hdr[0..8] != b"EFI PART" {
+        return None;
+    }
+    let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
+    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().ok()?).min(128);
+    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().ok()?);
+    if !(128..=512).contains(&entry_size) || num_entries == 0 {
+        return None;
+    }
+    let table_offset = entries_lba.checked_mul(SECTOR)?;
+    let table_len = (num_entries as usize).checked_mul(entry_size as usize)?;
+    if table_len > 256 * 1024 {
+        return None;
+    }
+    let mut table = vec![0u8; table_len];
+    reader.seek(SeekFrom::Start(table_offset)).ok()?;
+    reader.read_exact(&mut table).ok()?;
+
+    for idx in 0..(num_entries as usize) {
+        let base = idx * (entry_size as usize);
+        let type_guid = &table[base..base + 16];
+        if type_guid.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let unique_guid = &table[base + 16..base + 32];
+        if let Some(uuid) = format_gpt_mixed_endian_uuid(unique_guid) {
+            if uuid == target_uuid_lower {
+                return Some((idx + 1) as u32);
+            }
+        }
+    }
+    None
+}
+
+fn format_partition_dev_path(disk_name: &str, part_num: u32) -> String {
+    let needs_p = disk_name
+        .bytes()
+        .last()
+        .map(|b| b.is_ascii_digit())
+        .unwrap_or(false);
+    if needs_p {
+        format!("/dev/{}p{}", disk_name, part_num)
+    } else {
+        format!("/dev/{}{}", disk_name, part_num)
+    }
+}
+
+fn resolve_esp_source_device(source: &str) -> Option<String> {
+    if source.starts_with("/dev/") {
+        return Some(source.to_string());
+    }
+    let target_uuid = source
+        .strip_prefix("PARTUUID=")?
+        .trim()
+        .to_ascii_lowercase();
+    if target_uuid.is_empty() {
+        return None;
+    }
+    const CANDIDATE_DISKS: &[&str] = &[
+        "vda", "vdb", "vdc", "sda", "sdb", "sdc", "nvme0n1", "nvme1n1", "hda", "xvda",
+    ];
+    for disk in CANDIDATE_DISKS {
+        let dev_path = format!("/dev/{}", disk);
+        if let Ok(mut file) = fs::File::open(&dev_path) {
+            if let Some(part_num) = find_gpt_part_index_for_uuid(&mut file, &target_uuid) {
+                return Some(format_partition_dev_path(disk, part_num));
+            }
+        }
+    }
+    None
+}
+
+fn mount_esp_from_fstab() {
+    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
+        if cmdline.split_ascii_whitespace().any(|t| t == "root=live") {
+            return;
+        }
+    }
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        let already = mounts.lines().any(|line| {
+            let mut cols = line.split_ascii_whitespace();
+            let _dev = cols.next();
+            let target = cols.next();
+            let fstype = cols.next();
+            matches!(target, Some("/boot/efi") | Some("/mnt/boot/efi"))
+                && matches!(fstype, Some("vfat") | Some("fat32") | Some("msdos"))
+        });
+        if already {
+            return;
+        }
+    }
+    let fstab_text = fs::read_to_string("/etc/fstab")
+        .or_else(|_| fs::read_to_string("/mnt/etc/fstab"))
+        .ok();
+    let Some(fstab) = fstab_text else {
+        return;
+    };
+    let Some((source, target)) = parse_fstab_esp_entry(&fstab) else {
+        return;
+    };
+    let Some(dev_path) = resolve_esp_source_device(&source) else {
+        eprintln!(
+            "[nilix-init] warn: unable to resolve ESP device '{}' from fstab",
+            source
+        );
+        return;
+    };
+    let mount_path = Path::new(&target);
+    ensure_dir(mount_path);
+    match sys::mount_fs(&dev_path, mount_path, "vfat", 0, Some("umask=0077")) {
+        Ok(()) => {
+            println!(
+                "[nilix-init] mounted ESP {} on {} (vfat, rw)",
+                dev_path, target
+            );
+        }
+        Err(e) => {
+            let code = e.raw_os_error().unwrap_or(0);
+            if code != 16 && code != 17 {
+                eprintln!(
+                    "[nilix-init] warn: failed mounting ESP {} on {}: {}",
+                    dev_path, target, e
+                );
+            }
+        }
+    }
 }
 
 fn configure_hostname_and_env() {
@@ -2067,5 +2240,50 @@ mod tests {
         assert!(!should_auto_confirm_kernel(
             "console=ttyS0 root=PARTUUID=abc"
         ));
+    }
+
+    #[test]
+    fn test_fstab_and_gpt_esp_resolution() {
+        let fstab = "# comment\n\
+                     PARTUUID=11111111-2222-3333-4444-555555555555  /          ext3  rw,relatime  0 1\n\
+                     PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee  /boot/efi  vfat  rw,umask=0077 0 2\n";
+        assert_eq!(
+            parse_fstab_esp_entry(fstab),
+            Some((
+                "PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
+                "/boot/efi".to_string()
+            ))
+        );
+        assert_eq!(format_partition_dev_path("vda", 1), "/dev/vda1");
+        assert_eq!(format_partition_dev_path("nvme0n1", 1), "/dev/nvme0n1p1");
+
+        // Build minimal synthetic GPT image with partition 1 having unique GUID aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.
+        let mut disk = vec![0u8; 4 * 512];
+        // LBA 1: GPT header
+        disk[512..520].copy_from_slice(b"EFI PART");
+        disk[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes()); // entries LBA = 2
+        disk[512 + 80..512 + 84].copy_from_slice(&4u32.to_le_bytes()); // 4 entries
+        disk[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes()); // 128 bytes/entry
+                                                                         // LBA 2: partition entry 0 (non-zero type GUID + mixed-endian unique GUID)
+        let e0 = 2 * 512;
+        disk[e0] = 0x28; // non-zero type GUID
+        let mixed: [u8; 16] = [
+            0xaa, 0xaa, 0xaa, 0xaa, // d1 LE
+            0xbb, 0xbb, // d2 LE
+            0xcc, 0xcc, // d3 LE
+            0xdd, 0xdd, // d4 BE
+            0xee, 0xee, 0xee, 0xee, 0xee, 0xee,
+        ];
+        disk[e0 + 16..e0 + 32].copy_from_slice(&mixed);
+
+        let mut cursor = std::io::Cursor::new(disk);
+        assert_eq!(
+            find_gpt_part_index_for_uuid(&mut cursor, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            Some(1)
+        );
+        assert_eq!(
+            find_gpt_part_index_for_uuid(&mut cursor, "00000000-0000-0000-0000-000000000000"),
+            None
+        );
     }
 }
