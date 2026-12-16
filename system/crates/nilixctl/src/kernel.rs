@@ -1465,59 +1465,143 @@ fn atomic_install_boot_config(
     })
 }
 
-/// Stage and sync `index.json.tmp` BEFORE touching the ESP boot menu, then
-/// install `\loader\nilix.cfg` and commit `index.json`. If committing the state
-/// index fails after updating the ESP, restore the prior ESP config and tries.
+fn restore_esp_boot_state(
+    esp_dir: &Path,
+    prev_cfg: Option<&[u8]>,
+    prev_tries: Option<&[u8]>,
+    prev_tries_bak: Option<&[u8]>,
+    prev_efi: Option<&[u8]>,
+    efi_swapped: bool,
+) {
+    let loader_dir = esp_dir.join("loader");
+    let cfg_path = loader_dir.join("nilix.cfg");
+    let tries_path = loader_dir.join("boot-tries.cfg");
+    let tries_bak = loader_dir.join("boot-tries.cfg.bak");
+    let efi_path = esp_dir.join("EFI/BOOT/BOOTX64.EFI");
+
+    if let Some(old_cfg) = prev_cfg {
+        let _ = write_file_synced(&cfg_path, old_cfg);
+    }
+    match prev_tries {
+        Some(old_tries) => {
+            let _ = write_file_synced(&tries_path, old_tries);
+        }
+        None => {
+            let _ = fs::remove_file(&tries_path);
+        }
+    }
+    match prev_tries_bak {
+        Some(old_bak) => {
+            let _ = write_file_synced(&tries_bak, old_bak);
+        }
+        None => {
+            let _ = fs::remove_file(&tries_bak);
+        }
+    }
+    if efi_swapped {
+        match prev_efi {
+            Some(old_efi) => {
+                let _ = write_file_synced(&efi_path, old_efi);
+            }
+            None => {
+                let _ = fs::remove_file(&efi_path);
+            }
+        }
+    }
+}
+
+/// Stage and sync `index.json.tmp` BEFORE touching the ESP boot menu or active
+/// `EFI/BOOT/BOOTX64.EFI`, then install the ESP updates and commit `index.json`.
+/// On any failure after staging, restore the prior ESP config, retry files, and
+/// active EFI binary so the ESP and state index stay consistent.
+fn install_boot_config_and_commit_state_with_efi(
+    paths: &CommonPaths,
+    state: &LocalKernelState,
+    cfg_text: &str,
+    tries_action: BootTriesAction<'_>,
+    staged_efi: Option<&Path>,
+) -> Result<(), String> {
+    let loader_dir = paths.esp_dir.join("loader");
+    let cfg_path = loader_dir.join("nilix.cfg");
+    let tries_path = loader_dir.join("boot-tries.cfg");
+    let tries_bak = loader_dir.join("boot-tries.cfg.bak");
+    let efi_path = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI");
+    let efi_bak = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.bak");
+
+    let prev_cfg = fs::read(&cfg_path).ok();
+    let prev_tries = fs::read(&tries_path).ok();
+    let prev_tries_bak = fs::read(&tries_bak).ok();
+    let prev_efi = if staged_efi.is_some() {
+        fs::read(&efi_path).ok()
+    } else {
+        None
+    };
+
+    // 1. Write & sync candidate state index first so a read-only/full state FS
+    //    fails before mutating the active EFI binary or ESP boot default.
+    let staged_tmp = state.stage_save(&paths.state_dir)?;
+
+    // 2. If a new bootloader binary was staged, back up the active one and swap.
+    let mut efi_swapped = false;
+    if let Some(efi_new) = staged_efi {
+        if let Some(ref old_efi) = prev_efi {
+            if !old_efi.is_empty() {
+                if let Err(e) = write_file_synced(&efi_bak, old_efi) {
+                    let _ = fs::remove_file(&staged_tmp);
+                    return Err(e);
+                }
+            }
+        }
+        if let Err(e) = fs::rename(efi_new, &efi_path) {
+            let _ = fs::remove_file(&staged_tmp);
+            return Err(format!(
+                "failed atomically replacing {} -> {}: {}",
+                efi_new.display(),
+                efi_path.display(),
+                e
+            ));
+        }
+        efi_swapped = true;
+    }
+
+    // 3. Atomically switch ESP boot menu (+ tries); undo any partial ESP/EFI
+    //    changes (including deleted retry counters) if menu replacement fails.
+    if let Err(e) = atomic_install_boot_config(&paths.esp_dir, cfg_text, tries_action) {
+        let _ = fs::remove_file(&staged_tmp);
+        restore_esp_boot_state(
+            &paths.esp_dir,
+            prev_cfg.as_deref(),
+            prev_tries.as_deref(),
+            prev_tries_bak.as_deref(),
+            prev_efi.as_deref(),
+            efi_swapped,
+        );
+        return Err(e);
+    }
+
+    // 4. Commit candidate state index; restore prior ESP + EFI state if rename fails.
+    if let Err(e) = LocalKernelState::commit_staged_save(&staged_tmp, &paths.state_dir) {
+        let _ = fs::remove_file(&staged_tmp);
+        restore_esp_boot_state(
+            &paths.esp_dir,
+            prev_cfg.as_deref(),
+            prev_tries.as_deref(),
+            prev_tries_bak.as_deref(),
+            prev_efi.as_deref(),
+            efi_swapped,
+        );
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn install_boot_config_and_commit_state(
     paths: &CommonPaths,
     state: &LocalKernelState,
     cfg_text: &str,
     tries_action: BootTriesAction<'_>,
 ) -> Result<(), String> {
-    let loader_dir = paths.esp_dir.join("loader");
-    let cfg_path = loader_dir.join("nilix.cfg");
-    let tries_path = loader_dir.join("boot-tries.cfg");
-    let tries_bak = loader_dir.join("boot-tries.cfg.bak");
-
-    let prev_cfg = fs::read(&cfg_path).ok();
-    let prev_tries = fs::read(&tries_path).ok();
-    let prev_tries_bak = fs::read(&tries_bak).ok();
-
-    // 1. Write & sync candidate state index first so a read-only/full state FS
-    //    fails before mutating the ESP boot default.
-    let staged_tmp = state.stage_save(&paths.state_dir)?;
-
-    // 2. Atomically switch ESP boot menu (+ tries).
-    if let Err(e) = atomic_install_boot_config(&paths.esp_dir, cfg_text, tries_action) {
-        let _ = fs::remove_file(&staged_tmp);
-        return Err(e);
-    }
-
-    // 3. Commit candidate state index; restore prior ESP state if rename fails.
-    if let Err(e) = LocalKernelState::commit_staged_save(&staged_tmp, &paths.state_dir) {
-        let _ = fs::remove_file(&staged_tmp);
-        if let Some(ref old_cfg) = prev_cfg {
-            let _ = write_file_synced(&cfg_path, old_cfg);
-        }
-        match prev_tries {
-            Some(ref old_tries) => {
-                let _ = write_file_synced(&tries_path, old_tries);
-            }
-            None => {
-                let _ = fs::remove_file(&tries_path);
-            }
-        }
-        match prev_tries_bak {
-            Some(ref old_bak) => {
-                let _ = write_file_synced(&tries_bak, old_bak);
-            }
-            None => {
-                let _ = fs::remove_file(&tries_bak);
-            }
-        }
-        return Err(e);
-    }
-    Ok(())
+    install_boot_config_and_commit_state_with_efi(paths, state, cfg_text, tries_action, None)
 }
 
 // ============================================================================
@@ -1994,109 +2078,117 @@ fn cmd_update(
     );
     let new_id = format!("g{:04}", seq);
     let gen_dir = paths.esp_dir.join("nilix/gen").join(&new_id);
-
-    // Copy & read-back verify kernel.elf (+ optional initramfs.cpio).
-    copy_and_verify_sha256(
-        &unpacked.kernel_bytes,
-        &gen_dir.join("kernel.elf"),
-        &unpacked.kernel_sha256,
-    )?;
-    if let (Some(ref initrd_bytes), Some(ref initrd_sha)) =
-        (&unpacked.initramfs_bytes, &unpacked.initramfs_sha256)
-    {
-        copy_and_verify_sha256(initrd_bytes, &gen_dir.join("initramfs.cpio"), initrd_sha)?;
-    }
-
-    // Seed `\nilix\fallback\kernel.elf` if not yet present on ESP.
     let fallback_kernel = paths.esp_dir.join("nilix/fallback/kernel.elf");
-    if !fallback_kernel.is_file() {
-        write_file_synced(&fallback_kernel, &unpacked.kernel_bytes)?;
-    }
+    let efi_new_path = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.new");
+    let mut created_fallback = false;
 
-    // Optional bootloader update: write, sync & SHA-256 verify sibling `.new`
-    // BEFORE backing up and atomically renaming over `EFI/BOOT/BOOTX64.EFI`.
-    if let (Some(ref efi_bytes), Some(ref efi_sha)) =
-        (&unpacked.bootloader_bytes, &unpacked.bootloader_sha256)
-    {
-        let efi_path = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI");
-        let efi_new = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.new");
-        let efi_bak = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.bak");
-        copy_and_verify_sha256(efi_bytes, &efi_new, efi_sha)?;
-        if efi_path.is_file() {
-            let old_efi = fs::read(&efi_path)
-                .map_err(|e| format!("failed reading existing {}: {}", efi_path.display(), e))?;
-            if !old_efi.is_empty() {
-                if let Err(e) = write_file_synced(&efi_bak, &old_efi) {
-                    let _ = fs::remove_file(&efi_new);
-                    return Err(e);
-                }
+    let stage_and_commit = (|| -> Result<GenRole, String> {
+        // Copy & read-back verify kernel.elf (+ optional initramfs.cpio).
+        copy_and_verify_sha256(
+            &unpacked.kernel_bytes,
+            &gen_dir.join("kernel.elf"),
+            &unpacked.kernel_sha256,
+        )?;
+        if let (Some(ref initrd_bytes), Some(ref initrd_sha)) =
+            (&unpacked.initramfs_bytes, &unpacked.initramfs_sha256)
+        {
+            copy_and_verify_sha256(initrd_bytes, &gen_dir.join("initramfs.cpio"), initrd_sha)?;
+        }
+
+        // Seed `\nilix\fallback\kernel.elf` if not yet present on ESP.
+        if !fallback_kernel.is_file() {
+            write_file_synced(&fallback_kernel, &unpacked.kernel_bytes)?;
+            created_fallback = true;
+        }
+
+        // Optional bootloader update: write, sync & SHA-256 verify sibling `.new`,
+        // keeping the active `EFI/BOOT/BOOTX64.EFI` untouched until `stage_save`
+        // succeeds inside `install_boot_config_and_commit_state_with_efi`.
+        let staged_efi_opt = if let (Some(ref efi_bytes), Some(ref efi_sha)) =
+            (&unpacked.bootloader_bytes, &unpacked.bootloader_sha256)
+        {
+            copy_and_verify_sha256(efi_bytes, &efi_new_path, efi_sha)?;
+            Some(efi_new_path.as_path())
+        } else {
+            None
+        };
+
+        // Write human-readable `meta.toml` inside the ESP generation directory.
+        let meta_toml = format!(
+            "id = \"{}\"\nversion = \"{}\"\nchannel = \"{}\"\nsequence = {}\nkernel_sha256 = \"{}\"\nbootinfo_version = {}\nkernel_abi_level = {}\npublished_at = \"{}\"\n",
+            new_id,
+            unpacked.version,
+            verified.channel,
+            verified.sequence,
+            unpacked.kernel_sha256,
+            unpacked.bootinfo_version,
+            unpacked.kernel_abi_level,
+            verified.published_at
+        );
+        write_file_synced(&gen_dir.join("meta.toml"), meta_toml.as_bytes())?;
+
+        // Demote any prior unconfirmed staged generation to `previous`.
+        for g in &mut state.generations {
+            if g.role == GenRole::Staged {
+                g.role = GenRole::Previous;
+                g.tries = 0;
             }
         }
-        if let Err(e) = fs::rename(&efi_new, &efi_path) {
-            let _ = fs::remove_file(&efi_new);
-            return Err(format!(
-                "failed atomically replacing {} -> {}: {}",
-                efi_new.display(),
-                efi_path.display(),
-                e
-            ));
-        }
-    }
 
-    // Write human-readable `meta.toml` inside the ESP generation directory.
-    let meta_toml = format!(
-        "id = \"{}\"\nversion = \"{}\"\nchannel = \"{}\"\nsequence = {}\nkernel_sha256 = \"{}\"\nbootinfo_version = {}\nkernel_abi_level = {}\npublished_at = \"{}\"\n",
-        new_id,
-        unpacked.version,
-        verified.channel,
-        verified.sequence,
-        unpacked.kernel_sha256,
-        unpacked.bootinfo_version,
-        unpacked.kernel_abi_level,
-        verified.published_at
-    );
-    write_file_synced(&gen_dir.join("meta.toml"), meta_toml.as_bytes())?;
+        let (new_role, effective_kg_id, tries_pair) = match existing_kg_id {
+            Some(kg_id) => {
+                let t = tries.clamp(1, 9);
+                (GenRole::Staged, kg_id, Some((new_id.as_str(), t)))
+            }
+            None => (GenRole::KnownGood, new_id.clone(), None),
+        };
 
-    // Demote any prior unconfirmed staged generation to `previous`.
-    for g in &mut state.generations {
-        if g.role == GenRole::Staged {
-            g.role = GenRole::Previous;
-            g.tries = 0;
-        }
-    }
+        state.generations.push(GenerationRecord {
+            id: new_id.clone(),
+            seq,
+            version: unpacked.version.clone(),
+            channel: verified.channel.clone(),
+            role: new_role.clone(),
+            kernel_sha256: unpacked.kernel_sha256.clone(),
+            initramfs_sha256: unpacked.initramfs_sha256.clone(),
+            bootinfo_version: unpacked.bootinfo_version,
+            kernel_abi_level: unpacked.kernel_abi_level,
+            tries: tries_pair.map(|(_, t)| t).unwrap_or(0),
+            pinned: false,
+            published_at: verified.published_at,
+        });
+        state.last_sequence = verified.sequence;
+        state.next_gen_seq = seq.saturating_add(1);
 
-    let (new_role, effective_kg_id, tries_pair) = match existing_kg_id {
-        Some(kg_id) => {
-            let t = tries.clamp(1, 9);
-            (GenRole::Staged, kg_id, Some((new_id.as_str(), t)))
+        // Render, stage state index, atomically swap optional EFI + ESP config,
+        // and commit state (rolling back ESP + EFI on any commit failure).
+        let cfg_text = render_schema_v2_boot_cfg(&state, &new_id, &effective_kg_id)?;
+        let tries_action = match tries_pair {
+            Some((id, count)) => BootTriesAction::Write(id, count),
+            None => BootTriesAction::Remove,
+        };
+        install_boot_config_and_commit_state_with_efi(
+            paths,
+            &state,
+            &cfg_text,
+            tries_action,
+            staged_efi_opt,
+        )?;
+        Ok(new_role)
+    })();
+
+    let new_role = match stage_and_commit {
+        Ok(role) => role,
+        Err(e) => {
+            // Reclaim any uncommitted ESP files so a failed update never leaks space.
+            let _ = fs::remove_dir_all(&gen_dir);
+            let _ = fs::remove_file(&efi_new_path);
+            if created_fallback {
+                let _ = fs::remove_file(&fallback_kernel);
+            }
+            return Err(e);
         }
-        None => (GenRole::KnownGood, new_id.clone(), None),
     };
-
-    state.generations.push(GenerationRecord {
-        id: new_id.clone(),
-        seq,
-        version: unpacked.version.clone(),
-        channel: verified.channel.clone(),
-        role: new_role.clone(),
-        kernel_sha256: unpacked.kernel_sha256.clone(),
-        initramfs_sha256: unpacked.initramfs_sha256.clone(),
-        bootinfo_version: unpacked.bootinfo_version,
-        kernel_abi_level: unpacked.kernel_abi_level,
-        tries: tries_pair.map(|(_, t)| t).unwrap_or(0),
-        pinned: false,
-        published_at: verified.published_at,
-    });
-    state.last_sequence = verified.sequence;
-    state.next_gen_seq = seq.saturating_add(1);
-
-    // Render, stage state index, install ESP config, and commit state atomically.
-    let cfg_text = render_schema_v2_boot_cfg(&state, &new_id, &effective_kg_id)?;
-    let tries_action = match tries_pair {
-        Some((id, count)) => BootTriesAction::Write(id, count),
-        None => BootTriesAction::Remove,
-    };
-    install_boot_config_and_commit_state(paths, &state, &cfg_text, tries_action)?;
 
     println!(
         "Staged kernel generation {} (version={}, role={}, sha256={}...)",
@@ -2352,8 +2444,27 @@ fn run_gc_internal(
         }
     }
 
+    // Also reclaim any orphaned/unindexed generation directories left behind by an
+    // interrupted update (e.g., power loss) so ESP space cannot leak permanently.
+    let mut orphan_removed: Vec<String> = Vec::new();
+    let gen_root = paths.esp_dir.join("nilix/gen");
+    if let Ok(entries) = fs::read_dir(&gen_root) {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                let is_indexed = state.generations.iter().any(|g| g.id == name);
+                let is_running = running_id.as_deref() == Some(name.as_str());
+                if !is_indexed && !is_running {
+                    let path = entry.path();
+                    if fs::remove_dir_all(&path).is_ok() {
+                        orphan_removed.push(name);
+                    }
+                }
+            }
+        }
+    }
+
     if remove_ids.is_empty() {
-        return Ok(remove_ids);
+        return Ok(orphan_removed);
     }
 
     let mut actually_removed: Vec<String> = Vec::new();
@@ -2397,6 +2508,7 @@ fn run_gc_internal(
             failed_removals.join("; ")
         ));
     }
+    actually_removed.extend(orphan_removed);
     Ok(actually_removed)
 }
 
@@ -3287,6 +3399,58 @@ mod tests {
             orig_cfg
         );
         assert!(!esp.join("loader/boot-tries.cfg").exists());
+
+        // Also verify bundled EFI staging leaves active BOOTX64.EFI untouched on state failure!
+        let efi_dir = esp.join("EFI/BOOT");
+        fs::create_dir_all(&efi_dir).unwrap();
+        let active_efi = efi_dir.join("BOOTX64.EFI");
+        let staged_efi = efi_dir.join("BOOTX64.EFI.new");
+        fs::write(&active_efi, b"OLD_EFI_V1").unwrap();
+        fs::write(&staged_efi, b"NEW_EFI_V2").unwrap();
+        assert!(install_boot_config_and_commit_state_with_efi(
+            &paths,
+            &st,
+            "schema 2\ndefault g0002\n",
+            BootTriesAction::Write("g0002", 3),
+            Some(&staged_efi),
+        )
+        .is_err());
+        assert_eq!(fs::read(&active_efi).unwrap(), b"OLD_EFI_V1");
+
+        // Verify that if `atomic_install_boot_config` fails mid-way after removing
+        // `boot-tries.cfg`, BOTH `boot-tries.cfg` and `boot-tries.cfg.bak` AND
+        // `BOOTX64.EFI` are restored cleanly!
+        let good_state_dir = base.join("good-state");
+        fs::create_dir_all(&good_state_dir).unwrap();
+        let tries_path = esp.join("loader/boot-tries.cfg");
+        let tries_bak = esp.join("loader/boot-tries.cfg.bak");
+        fs::write(&tries_path, "g0002 0\n").unwrap();
+        fs::write(&tries_bak, "g0002 1\n").unwrap();
+        // Replace `loader/nilix.cfg` with a non-empty directory so `fs::rename(cfg_new, cfg_path)` fails!
+        fs::remove_file(esp.join("loader/nilix.cfg")).unwrap();
+        fs::create_dir_all(esp.join("loader/nilix.cfg/blocker")).unwrap();
+
+        let paths2 = CommonPaths {
+            esp_dir: esp.clone(),
+            esp_explicit: true,
+            state_dir: good_state_dir,
+            keys_dir: base.join("keys"),
+            config_path: base.join("kernel.toml"),
+            esp_mb_override: Some(256),
+            cmdline_override: None,
+        };
+        assert!(install_boot_config_and_commit_state_with_efi(
+            &paths2,
+            &st,
+            "schema 2\ndefault g0001\n",
+            BootTriesAction::Remove,
+            Some(&staged_efi),
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&tries_path).unwrap(), "g0002 0\n");
+        assert_eq!(fs::read_to_string(&tries_bak).unwrap(), "g0002 1\n");
+        assert_eq!(fs::read(&active_efi).unwrap(), b"OLD_EFI_V1");
+
         let _ = fs::remove_dir_all(&base);
     }
 }
