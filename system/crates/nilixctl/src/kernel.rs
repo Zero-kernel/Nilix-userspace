@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
@@ -337,6 +338,7 @@ pub struct GenerationRecord {
     pub tries: u8,
     pub pinned: bool,
     pub published_at: String,
+    pub core_files: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -467,6 +469,14 @@ impl LocalKernelState {
                     .and_then(JsonVal::as_str)
                     .unwrap_or("")
                     .to_string();
+                let mut core_files = BTreeMap::new();
+                if let Some(cf_obj) = g.get("core_files").and_then(JsonVal::as_obj) {
+                    for (k, v) in cf_obj {
+                        if let Some(hex) = v.as_str() {
+                            core_files.insert(k.clone(), hex.to_string());
+                        }
+                    }
+                }
                 generations.push(GenerationRecord {
                     id,
                     seq,
@@ -480,6 +490,7 @@ impl LocalKernelState {
                     tries,
                     pinned,
                     published_at,
+                    core_files,
                 });
             }
         }
@@ -558,9 +569,17 @@ impl LocalKernelState {
             out.push_str(&format!("      \"tries\": {},\n", g.tries));
             out.push_str(&format!("      \"pinned\": {},\n", g.pinned));
             out.push_str(&format!(
-                "      \"published_at\": {}\n",
+                "      \"published_at\": {},\n",
                 json_escape(&g.published_at)
             ));
+            out.push_str("      \"core_files\": {");
+            for (ci, (ck, cv)) in g.core_files.iter().enumerate() {
+                if ci > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("{}: {}", json_escape(ck), json_escape(cv)));
+            }
+            out.push_str("}\n");
             if i + 1 < self.generations.len() {
                 out.push_str("    },\n");
             } else {
@@ -837,6 +856,40 @@ fn parse_kernel_toml_boot_tries(config_path: &Path) -> Option<u8> {
         .map(|n| n as u8)
 }
 
+fn parse_kernel_toml_string(config_path: &Path, key: &str) -> Option<String> {
+    let raw = fs::read_to_string(config_path).ok()?;
+    for raw_line in raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix(key) {
+            let rest = rest.trim_start();
+            if let Some(val_str) = rest.strip_prefix('=') {
+                let val = val_str.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_kernel_toml_confirm_mode(config_path: &Path) -> Option<&'static str> {
+    let v = parse_kernel_toml_string(config_path, "confirm_mode")?;
+    if v.eq_ignore_ascii_case("manual") {
+        Some("manual")
+    } else if v.eq_ignore_ascii_case("auto") {
+        Some("auto")
+    } else {
+        None
+    }
+}
+
+fn parse_kernel_toml_gui_grace_secs(config_path: &Path) -> Option<u64> {
+    parse_kernel_toml_usize(config_path, "gui_confirm_grace_secs")
+        .filter(|&n| n <= 60)
+        .map(|n| n as u64)
+}
+
 fn write_file_synced(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -882,12 +935,14 @@ struct UnpackedNkpkg {
     channel: String,
     bootinfo_version: u64,
     kernel_abi_level: u64,
+    manifest_bytes: Vec<u8>,
     kernel_bytes: Vec<u8>,
     kernel_sha256: String,
     initramfs_bytes: Option<Vec<u8>>,
     initramfs_sha256: Option<String>,
     bootloader_bytes: Option<Vec<u8>>,
     bootloader_sha256: Option<String>,
+    core_files: BTreeMap<String, (Vec<u8>, String)>,
 }
 
 fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
@@ -1156,17 +1211,47 @@ fn unpack_and_verify_nkpkg(
         return Err("boot/initramfs.cpio present in archive without manifest digest".to_string());
     }
 
+    // Collect optional `core/<name>` native suite binaries (each already verified
+    // against `manifest.json["files"]` above).
+    let mut core_files: BTreeMap<String, (Vec<u8>, String)> = BTreeMap::new();
+    let remaining_keys: Vec<String> = members.keys().cloned().collect();
+    for rel in remaining_keys {
+        if let Some(name) = rel.strip_prefix("core/") {
+            if name.is_empty()
+                || name.len() > 64
+                || name.contains('/')
+                || name == "."
+                || name == ".."
+                || !name.as_bytes()[0].is_ascii_alphanumeric()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(format!("invalid core binary member name '{}'", rel));
+            }
+            let digest = files_obj
+                .get(&rel)
+                .and_then(JsonVal::as_str)
+                .ok_or_else(|| format!("{} present in archive without manifest digest", rel))?
+                .to_lowercase();
+            let bytes = members.remove(&rel).unwrap_or_default();
+            core_files.insert(name.to_string(), (bytes, digest));
+        }
+    }
+
     Ok(UnpackedNkpkg {
         version,
         channel,
         bootinfo_version,
         kernel_abi_level,
+        manifest_bytes: manifest_raw,
         kernel_bytes,
         kernel_sha256,
         initramfs_bytes,
         initramfs_sha256,
         bootloader_bytes,
         bootloader_sha256,
+        core_files,
     })
 }
 
@@ -1199,19 +1284,40 @@ fn load_trusted_pubkeys(
         return Ok(keys);
     }
 
+    let mut candidates: Vec<PathBuf> = Vec::new();
     for name in ["release.pub", "dev.pub"] {
-        let p = keys_dir.join(name);
+        candidates.push(keys_dir.join(name));
+    }
+    if let Ok(entries) = fs::read_dir(keys_dir) {
+        let mut extra: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("pub")
+                    && !matches!(
+                        p.file_name().and_then(|s| s.to_str()),
+                        Some("release.pub") | Some("dev.pub")
+                    )
+            })
+            .collect();
+        extra.sort();
+        candidates.extend(extra);
+    }
+
+    for p in candidates {
         if p.is_file() {
             let txt = fs::read_to_string(&p)
                 .map_err(|e| format!("failed reading {}: {}", p.display(), e))?;
             if let Some(pk) = parse_pubkey_text(&txt) {
-                keys.push(pk);
+                if !keys.contains(&pk) {
+                    keys.push(pk);
+                }
             }
         }
     }
     if keys.is_empty() {
         return Err(format!(
-            "no trusted Ed25519 public key found in {} (expected release.pub or dev.pub)",
+            "no trusted Ed25519 public key found in {} (expected *.pub such as release.pub or dev.pub)",
             keys_dir.display()
         ));
     }
@@ -1764,6 +1870,8 @@ struct CommonPaths {
     config_path: PathBuf,
     esp_mb_override: Option<u64>,
     cmdline_override: Option<String>,
+    proc_root_override: Option<PathBuf>,
+    gui_grace_secs_override: Option<u64>,
 }
 
 fn proc_mounts_has_writable_esp(esp_dir: &Path, mounts_text: &str) -> bool {
@@ -1803,6 +1911,8 @@ impl CommonPaths {
             config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
             esp_mb_override: None,
             cmdline_override: None,
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         }
     }
 
@@ -1857,6 +1967,135 @@ impl CommonPaths {
             .or_else(|| parse_kernel_toml_boot_tries(&self.config_path))
             .unwrap_or(DEFAULT_BOOT_TRIES)
             .clamp(1, 9)
+    }
+
+    fn effective_confirm_mode(&self, cmdline: &str) -> &'static str {
+        if cmdline
+            .split_ascii_whitespace()
+            .any(|t| t == "nilix.confirm=manual")
+        {
+            return "manual";
+        }
+        parse_kernel_toml_confirm_mode(&self.config_path).unwrap_or("auto")
+    }
+
+    fn effective_gui_grace_secs(&self) -> u64 {
+        self.gui_grace_secs_override
+            .or_else(|| parse_kernel_toml_gui_grace_secs(&self.config_path))
+            .unwrap_or(10)
+            .min(60)
+    }
+
+    fn proc_root(&self) -> &Path {
+        self.proc_root_override
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/proc"))
+    }
+}
+
+const GUI_COMPOSITOR_NAMES: &[&str] = &[
+    "weston",
+    "xorg",
+    "gnome-shell",
+    "mutter",
+    "kwin_wayland",
+    "plasmashell",
+    "seatd",
+];
+
+fn is_gui_compositor_name(name: &str) -> bool {
+    let base = name
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    GUI_COMPOSITOR_NAMES.iter().any(|&c| base == c)
+}
+
+fn proc_entry_is_zombie(pid_dir: &Path) -> bool {
+    let Ok(status) = fs::read_to_string(pid_dir.join("status")) else {
+        return false;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("State:") {
+            if rest.trim_start().starts_with('Z') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_running_gui_compositor(proc_root: &Path) -> Option<(u32, String)> {
+    let entries = fs::read_dir(proc_root).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let pid_dir = entry.path();
+        if !pid_dir.is_dir() || proc_entry_is_zombie(&pid_dir) {
+            continue;
+        }
+        if let Ok(comm) = fs::read_to_string(pid_dir.join("comm")) {
+            let trimmed = comm.trim();
+            if is_gui_compositor_name(trimmed) {
+                return Some((pid, trimmed.to_string()));
+            }
+        }
+        if let Ok(raw_cmd) = fs::read(pid_dir.join("cmdline")) {
+            if let Some(argv0) = raw_cmd.split(|&b| b == 0).next() {
+                if let Ok(s) = core::str::from_utf8(argv0) {
+                    if is_gui_compositor_name(s) {
+                        return Some((pid, s.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_gui_compositor_alive(proc_root: &Path, grace_secs: u64) -> Result<String, String> {
+    if grace_secs == 0 {
+        return find_running_gui_compositor(proc_root)
+            .map(|(pid, name)| format!("{} (pid={})", name, pid))
+            .ok_or_else(|| {
+                "GUI display/compositor health check failed under nilix.gui=1: no active compositor found; leaving generation staged".to_string()
+            });
+    }
+
+    let startup_wait = grace_secs.max(30);
+    let mut first_seen = None;
+    for sec in 0..=startup_wait {
+        if let Some(found) = find_running_gui_compositor(proc_root) {
+            first_seen = Some(found);
+            break;
+        }
+        if sec < startup_wait {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    let Some((first_pid, first_name)) = first_seen else {
+        return Err(format!(
+            "GUI display/compositor health check failed under nilix.gui=1: no compositor appeared within {}s; leaving generation staged",
+            startup_wait
+        ));
+    };
+    std::thread::sleep(Duration::from_secs(grace_secs));
+    match find_running_gui_compositor(proc_root) {
+        Some((pid, name)) => Ok(format!(
+            "{} (pid={}, initial={} pid={})",
+            name, pid, first_name, first_pid
+        )),
+        None => Err(format!(
+            "GUI display/compositor '{}' (pid={}) exited within {}s grace window under nilix.gui=1; leaving generation staged",
+            first_name, first_pid, grace_secs
+        )),
     }
 }
 
@@ -2070,9 +2309,11 @@ fn cmd_status(paths: &CommonPaths) -> Result<(), String> {
     let rollback_from = parse_cmdline_kv(&cmdline, "nilix.rollback_from");
     let esp_mb = paths.effective_esp_mb();
 
+    let confirm_mode = paths.effective_confirm_mode(&cmdline);
     println!("Running Generation : {}", running);
     println!("Kernel Channel     : {}", state.channel);
     println!("Userspace Channel  : {}", state.userspace_channel);
+    println!("Confirm Mode       : {}", confirm_mode);
     println!(
         "Known-Good Gen     : {}",
         state.known_good().map(|g| g.id.as_str()).unwrap_or("none")
@@ -2086,6 +2327,11 @@ fn cmd_status(paths: &CommonPaths) -> Result<(), String> {
         esp_mb,
         paths.effective_keep_generations(None)
     );
+    if confirm_mode == "manual" && state.staged().is_some() {
+        println!(
+            "Action Required    : manual confirmation enabled; run 'nilixctl kernel confirm' to promote staged generation"
+        );
+    }
     if let Some(rb) = rollback_from {
         println!("Rollback Notice    : booted via auto-rollback from {}", rb);
     }
@@ -2227,8 +2473,10 @@ fn cmd_update(
     let new_id = format!("g{:04}", seq);
     let gen_root = paths.esp_dir.join("nilix/gen");
     let gen_dir = gen_root.join(&new_id);
+    let state_gen_dir = paths.state_dir.join(&new_id);
     let efi_new_path = paths.esp_dir.join("EFI/BOOT/BOOTX64.EFI.new");
     let mut created_gen_dir = false;
+    let mut created_state_gen_dir = false;
     let mut created_fallback = false;
 
     let stage_and_commit = (|| -> Result<GenRole, String> {
@@ -2244,6 +2492,35 @@ fn cmd_update(
             )
         })?;
         created_gen_dir = true;
+
+        // Reserve per-generation rootfs snapshot dir exclusively for manifest.json + optional core-bin/.
+        fs::create_dir_all(&paths.state_dir)
+            .map_err(|e| format!("failed creating {}: {}", paths.state_dir.display(), e))?;
+        fs::create_dir(&state_gen_dir).map_err(|e| {
+            format!(
+                "refusing to overwrite existing generation state directory {}: {}",
+                state_gen_dir.display(),
+                e
+            )
+        })?;
+        created_state_gen_dir = true;
+        write_file_synced(
+            &state_gen_dir.join("manifest.json"),
+            &unpacked.manifest_bytes,
+        )?;
+        let mut recorded_core_files = BTreeMap::new();
+        if !unpacked.core_files.is_empty() {
+            let core_bin_dir = state_gen_dir.join("core-bin");
+            fs::create_dir_all(&core_bin_dir)
+                .map_err(|e| format!("failed creating {}: {}", core_bin_dir.display(), e))?;
+            for (bin_name, (bin_bytes, bin_sha)) in &unpacked.core_files {
+                let dst = core_bin_dir.join(bin_name);
+                copy_and_verify_sha256(bin_bytes, &dst, bin_sha)?;
+                fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("failed chmod 0755 {}: {}", dst.display(), e))?;
+                recorded_core_files.insert(bin_name.clone(), bin_sha.clone());
+            }
+        }
 
         // Copy & read-back verify kernel.elf (+ optional initramfs.cpio).
         copy_and_verify_sha256(
@@ -2324,6 +2601,7 @@ fn cmd_update(
             tries: tries_pair.map(|(_, t)| t).unwrap_or(0),
             pinned: false,
             published_at: verified.published_at,
+            core_files: recorded_core_files,
         });
         state.last_sequence = verified.sequence;
         state.next_gen_seq = seq.saturating_add(1);
@@ -2353,6 +2631,9 @@ fn cmd_update(
             if created_gen_dir {
                 let _ = fs::remove_dir_all(&gen_dir);
             }
+            if created_state_gen_dir {
+                let _ = fs::remove_dir_all(&state_gen_dir);
+            }
             let _ = fs::remove_file(&efi_new_path);
             if created_fallback {
                 let _ = fs::remove_file(&fallback_kernel);
@@ -2375,11 +2656,9 @@ fn cmd_confirm(
     paths: &CommonPaths,
     gen_override: Option<&str>,
     rollback_override: Option<&str>,
+    auto_mode: bool,
 ) -> Result<(), String> {
     paths.require_writable_esp()?;
-    let _state_lock = acquire_state_lock(&paths.state_dir)?;
-    let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
-    let mut state = LocalKernelState::load(&paths.state_dir)?;
     let cmdline = read_proc_cmdline(paths.cmdline_override.as_deref());
     let running_id = gen_override
         .map(str::to_string)
@@ -2388,6 +2667,43 @@ fn cmd_confirm(
     let rollback_from = rollback_override
         .map(str::to_string)
         .or_else(|| parse_cmdline_kv(&cmdline, "nilix.rollback_from"));
+
+    // For automatic GUI boot confirmation, run the potentially multi-second
+    // compositor health grace window BEFORE holding the state/ESP locks so
+    // interactive `nilixctl` commands are never blocked during desktop startup.
+    if auto_mode
+        && rollback_from.is_none()
+        && cmdline.split_ascii_whitespace().any(|t| t == "nilix.gui=1")
+    {
+        if paths.effective_confirm_mode(&cmdline) == "manual" {
+            println!(
+                "Auto-confirmation skipped for {} (confirm_mode=manual); run 'nilixctl kernel confirm' to promote.",
+                running_id
+            );
+            return Ok(());
+        }
+        let need_gui_check = {
+            let _state_lock = acquire_state_lock(&paths.state_dir)?;
+            let pre_state = LocalKernelState::load(&paths.state_dir)?;
+            pre_state
+                .generations
+                .iter()
+                .find(|g| g.id == running_id)
+                .is_some_and(|g| g.role == GenRole::Staged)
+        };
+        if need_gui_check {
+            let grace = paths.effective_gui_grace_secs();
+            let comp = check_gui_compositor_alive(paths.proc_root(), grace)?;
+            println!(
+                "GUI compositor health check passed ({}) after {}s grace window.",
+                comp, grace
+            );
+        }
+    }
+
+    let _state_lock = acquire_state_lock(&paths.state_dir)?;
+    let _esp_lock = acquire_esp_lock(&paths.esp_dir)?;
+    let mut state = LocalKernelState::load(&paths.state_dir)?;
 
     let target_idx = state
         .generations
@@ -2442,6 +2758,14 @@ fn cmd_confirm(
             "Generation {} has role '{}'; skipping automatic promotion (use 'nilixctl kernel rollback {}' to switch default).",
             running_id,
             state.generations[target_idx].role.as_str(),
+            running_id
+        );
+        return Ok(());
+    }
+
+    if auto_mode && paths.effective_confirm_mode(&cmdline) == "manual" {
+        println!(
+            "Auto-confirmation skipped for {} (confirm_mode=manual); run 'nilixctl kernel confirm' to promote.",
             running_id
         );
         return Ok(());
@@ -2695,6 +3019,9 @@ fn run_gc_internal(
     }
 
     if !actually_removed.is_empty() {
+        for id in &actually_removed {
+            let _ = fs::remove_dir_all(paths.state_dir.join(id));
+        }
         state
             .generations
             .retain(|g| !actually_removed.iter().any(|r| r == &g.id));
@@ -2785,10 +3112,14 @@ fn cmd_channel(paths: &CommonPaths, new_channel: Option<&str>) -> Result<(), Str
             state.save(&paths.state_dir)?;
             let keep_gens = paths.effective_keep_generations(None);
             let boot_tries = paths.effective_boot_tries(None);
-            let toml = format!(
-                "# Nilix OS Kernel Channel Configuration\nchannel = \"{}\"\nuserspace_channel = \"{}\"\nkeep_generations = {}\nauto_rollback = true\nboot_tries = {}\n",
-                state.channel, state.userspace_channel, keep_gens, boot_tries
+            let confirm_mode = parse_kernel_toml_confirm_mode(&paths.config_path).unwrap_or("auto");
+            let mut toml = format!(
+                "# Nilix OS Kernel Channel Configuration\nchannel = \"{}\"\nuserspace_channel = \"{}\"\nkeep_generations = {}\nauto_rollback = true\nboot_tries = {}\nconfirm_mode = \"{}\"\n",
+                state.channel, state.userspace_channel, keep_gens, boot_tries, confirm_mode
             );
+            if let Some(grace) = parse_kernel_toml_gui_grace_secs(&paths.config_path) {
+                toml.push_str(&format!("gui_confirm_grace_secs = {}\n", grace));
+            }
             let _ = write_file_synced(&paths.config_path, toml.as_bytes());
             println!("Kernel channel set to '{}'.", ch);
             Ok(())
@@ -2874,6 +3205,7 @@ fn migrate_legacy_esp_into_state(
             tries: 0,
             pinned: false,
             published_at: String::new(),
+            core_files: BTreeMap::new(),
         });
         next_state.next_gen_seq = 2;
 
@@ -2928,7 +3260,8 @@ fn print_kernel_usage() {
            list                                   List managed kernel generations\n\
            status                                 Show active, known-good, staged, and rollback status\n\
            update --index <path|url> [options]    Verify Ed25519 signature & stage new .nkpkg.tar.zst\n\
-           confirm [--gen ID] [--rollback-from ID] Promote staged gen to known-good (or taint failed rollback)\n\
+           confirm [--gen ID] [--rollback-from ID] [--auto] [--gui-grace-secs N]\n\
+                                Promote staged gen to known-good (or taint failed rollback)\n\
            rollback [gen_id]                      Switch default boot entry back to known-good / gen_id\n\
            gc [--keep N]                          Reclaim obsolete generations (respects ESP size & pins)\n\
            pin <gen_id> | unpin <gen_id>          Protect or unprotect a generation from GC\n\
@@ -2967,6 +3300,7 @@ pub fn run_kernel_cli(args: &[String]) -> i32 {
     let mut keep_override: Option<usize> = None;
     let mut gen_override: Option<String> = None;
     let mut rollback_override: Option<String> = None;
+    let mut auto_confirm = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 1usize;
@@ -3102,6 +3436,17 @@ pub fn run_kernel_cli(args: &[String]) -> i32 {
                 i += 1;
                 rollback_override = args.get(i).cloned();
             }
+            "--auto" => auto_confirm = true,
+            "--gui-grace-secs" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(secs) if secs <= 60 => paths.gui_grace_secs_override = Some(secs),
+                    _ => {
+                        eprintln!("nilixctl kernel: --gui-grace-secs must be 0..=60");
+                        return 2;
+                    }
+                }
+            }
             other if !other.starts_with('-') => positional.push(other.to_string()),
             other => {
                 eprintln!("nilixctl kernel: unknown option '{}'", other);
@@ -3134,6 +3479,7 @@ pub fn run_kernel_cli(args: &[String]) -> i32 {
             &paths,
             gen_override.as_deref(),
             rollback_override.as_deref(),
+            auto_confirm,
         ),
         "rollback" => cmd_rollback(&paths, positional.first().map(String::as_str)),
         "gc" => cmd_gc(&paths, keep_override),
@@ -3246,6 +3592,7 @@ mod tests {
                 tries: if seq == 6 { 3 } else { 0 },
                 pinned: seq == 1, // g0001 explicitly pinned!
                 published_at: "2026-12-16T00:00:00Z".to_string(),
+                core_files: BTreeMap::new(),
             });
         }
         st.next_gen_seq = 7;
@@ -3263,6 +3610,8 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(48),
             cmdline_override: Some("nilix.gen=g0005".to_string()),
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
         let removed = run_gc_internal(&mut st, &paths, None).unwrap();
         assert_eq!(removed, vec!["g0004", "g0003", "g0002"]);
@@ -3311,11 +3660,13 @@ mod tests {
         let toml_path = base.join("kernel.toml");
         fs::write(
             &toml_path,
-            "# policy\nchannel = \"rolling\"\nkeep_generations = 5 # nominal 256 MiB\nboot_tries = 1\n",
+            "# policy\nchannel = \"rolling\"\nkeep_generations = 5 # nominal 256 MiB\nboot_tries = 1\nconfirm_mode = \"manual\"\ngui_confirm_grace_secs = 15\n",
         )
         .unwrap();
         assert_eq!(parse_kernel_toml_keep_generations(&toml_path), Some(5));
         assert_eq!(parse_kernel_toml_boot_tries(&toml_path), Some(1));
+        assert_eq!(parse_kernel_toml_confirm_mode(&toml_path), Some("manual"));
+        assert_eq!(parse_kernel_toml_gui_grace_secs(&toml_path), Some(15));
         let paths = CommonPaths {
             esp_dir: base.clone(),
             esp_explicit: true,
@@ -3324,18 +3675,24 @@ mod tests {
             config_path: toml_path.clone(),
             esp_mb_override: None,
             cmdline_override: None,
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
         assert_eq!(paths.effective_keep_generations(None), 5);
         assert_eq!(paths.effective_keep_generations(Some(2)), 2);
         assert_eq!(paths.effective_boot_tries(None), 1);
         assert_eq!(paths.effective_boot_tries(Some(4)), 4);
+        assert_eq!(paths.effective_confirm_mode(""), "manual");
+        assert_eq!(paths.effective_gui_grace_secs(), 15);
 
-        // Changing channel must preserve both keep_generations and boot_tries.
+        // Changing channel must preserve keep_generations, boot_tries, confirm_mode, and gui_confirm_grace_secs.
         cmd_channel(&paths, Some("stable")).unwrap();
         let updated_toml = fs::read_to_string(&toml_path).unwrap();
         assert!(updated_toml.contains("channel = \"stable\""));
         assert!(updated_toml.contains("keep_generations = 5"));
         assert!(updated_toml.contains("boot_tries = 1"));
+        assert!(updated_toml.contains("confirm_mode = \"manual\""));
+        assert!(updated_toml.contains("gui_confirm_grace_secs = 15"));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3398,9 +3755,11 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: None,
             cmdline_override: Some("nilix.gen=g0002".to_string()),
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
         assert!(paths.require_writable_esp().is_err());
-        assert!(cmd_confirm(&paths, Some("g0002"), None).is_err());
+        assert!(cmd_confirm(&paths, Some("g0002"), None, false).is_err());
         assert!(!unmounted.join("loader").exists());
 
         let mounts_rw =
@@ -3451,6 +3810,7 @@ mod tests {
                 tries,
                 pinned: false,
                 published_at: "2026-12-16T00:00:00Z".to_string(),
+                core_files: BTreeMap::new(),
             });
         }
         st.next_gen_seq = 4;
@@ -3466,8 +3826,10 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: Some("nilix.gen=g0001".to_string()),
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
-        cmd_confirm(&paths, None, None).unwrap();
+        cmd_confirm(&paths, None, None, false).unwrap();
 
         // Roles and active staged boot-tries.cfg must remain untouched!
         let reloaded = LocalKernelState::load(&state_dir).unwrap();
@@ -3501,6 +3863,8 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: None,
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
         let mut st = LocalKernelState::load(&state_dir).unwrap();
         migrate_legacy_esp_into_state(&paths, &mut st).unwrap();
@@ -3532,8 +3896,10 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: None,
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
-        assert!(cmd_confirm(&bad_confirm_paths, Some("g0001"), Some("g0003")).is_err());
+        assert!(cmd_confirm(&bad_confirm_paths, Some("g0001"), Some("g0003"), false).is_err());
         assert_eq!(
             fs::read_to_string(esp.join("loader/nilix.cfg")).unwrap(),
             orig_cfg
@@ -3557,6 +3923,8 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: None,
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
         let mut retry_st = LocalKernelState::default_empty();
         assert!(migrate_legacy_esp_into_state(&fail_mig_paths, &mut retry_st).is_err());
@@ -3607,6 +3975,7 @@ mod tests {
                 tries: 0,
                 pinned: false,
                 published_at: "2026-12-16T00:00:00Z".to_string(),
+                core_files: BTreeMap::new(),
             },
             GenerationRecord {
                 id: "g0002".to_string(),
@@ -3621,6 +3990,7 @@ mod tests {
                 tries: 0,
                 pinned: false,
                 published_at: "2026-12-16T00:00:00Z".to_string(),
+                core_files: BTreeMap::new(),
             },
             GenerationRecord {
                 id: "g0003".to_string(),
@@ -3635,6 +4005,7 @@ mod tests {
                 tries: 2,
                 pinned: false,
                 published_at: "2026-12-16T00:00:00Z".to_string(),
+                core_files: BTreeMap::new(),
             },
             GenerationRecord {
                 id: "g0004".to_string(),
@@ -3649,6 +4020,7 @@ mod tests {
                 tries: 0,
                 pinned: false,
                 published_at: "2026-12-16T00:00:00Z".to_string(),
+                core_files: BTreeMap::new(),
             },
         ];
         st.next_gen_seq = 5;
@@ -3664,6 +4036,8 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: None,
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
 
         // 1. Rollback must reject tainted g0004 AND corrupt g0001.
@@ -3672,7 +4046,7 @@ mod tests {
 
         // 2. Confirming rollback from failed menu choice g0001 must taint g0001
         //    while keeping unrelated staged g0003 as default AND preserving boot-tries.cfg!
-        cmd_confirm(&paths, Some("g0002"), Some("g0001")).unwrap();
+        cmd_confirm(&paths, Some("g0002"), Some("g0001"), false).unwrap();
         let st_after = LocalKernelState::load(&state_dir).unwrap();
         assert_eq!(st_after.generations[0].role, GenRole::Tainted);
         assert_eq!(st_after.generations[2].role, GenRole::Staged);
@@ -3705,6 +4079,8 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: None,
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
         let st = LocalKernelState::default_empty();
         assert!(install_boot_config_and_commit_state(
@@ -3761,6 +4137,8 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: None,
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
         assert!(install_boot_config_and_commit_state_with_efi(
             &bad_efi_paths,
@@ -3788,6 +4166,8 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: None,
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
         let removed_empty = run_gc_internal(&mut empty_st, &orphan_paths, None).unwrap();
         assert!(removed_empty.is_empty());
@@ -3820,6 +4200,7 @@ mod tests {
             tries: 0,
             pinned: false,
             published_at: "2026-12-16T00:00:00Z".to_string(),
+            core_files: BTreeMap::new(),
         });
         fat_st.save(&fat_state_dir).unwrap();
         let fat_paths = CommonPaths {
@@ -3830,6 +4211,8 @@ mod tests {
             config_path: base.join("kernel.toml"),
             esp_mb_override: Some(256),
             cmdline_override: Some("nilix.gen=g0001".to_string()),
+            proc_root_override: None,
+            gui_grace_secs_override: None,
         };
         let removed_case = run_gc_internal(&mut fat_st, &fat_paths, None).unwrap();
         assert_eq!(removed_case, vec!["G9999"]);
@@ -3851,6 +4234,229 @@ mod tests {
         assert_eq!(fs::read_to_string(&tries_path).unwrap(), "g0002 0\n");
         assert_eq!(fs::read_to_string(&tries_bak).unwrap(), "g0002 1\n");
         assert_eq!(fs::read(&active_efi).unwrap(), b"OLD_EFI_V1");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multikey_rotation_loads_additional_pubkeys() {
+        let base = std::env::temp_dir().join(format!("nilixctl-multikey-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let k1 = "11".repeat(32);
+        let k2 = "22".repeat(32);
+        fs::write(
+            base.join("release-2027.pub"),
+            format!("# rotated key\nnilix-ed25519-pub-v1:{}\n", k1),
+        )
+        .unwrap();
+        fs::write(
+            base.join("dev.pub"),
+            format!("nilix-ed25519-pub-v1:{}\n", k2),
+        )
+        .unwrap();
+        fs::write(base.join("README.md"), "not a key").unwrap();
+
+        let keys = load_trusted_pubkeys(None, &base).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], [0x22; 32]); // dev.pub prioritized before extra *.pub
+        assert_eq!(keys[1], [0x11; 32]); // rotated key loaded too
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confirm_manual_mode_and_gui_compositor_health_gate() {
+        let base =
+            std::env::temp_dir().join(format!("nilixctl-confirm-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let esp = base.join("esp");
+        let state_dir = base.join("state");
+        let proc_dir = base.join("proc");
+        fs::create_dir_all(esp.join("loader")).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+
+        let mut st = LocalKernelState::default_empty();
+        st.generations = vec![
+            GenerationRecord {
+                id: "g0001".to_string(),
+                seq: 1,
+                version: "1.5.0.1".to_string(),
+                channel: "rolling".to_string(),
+                role: GenRole::KnownGood,
+                kernel_sha256: "a".repeat(64),
+                initramfs_sha256: None,
+                bootinfo_version: 4,
+                kernel_abi_level: 14,
+                tries: 0,
+                pinned: false,
+                published_at: "2026-12-16T00:00:00Z".to_string(),
+                core_files: BTreeMap::new(),
+            },
+            GenerationRecord {
+                id: "g0002".to_string(),
+                seq: 2,
+                version: "1.5.0.2".to_string(),
+                channel: "rolling".to_string(),
+                role: GenRole::Staged,
+                kernel_sha256: "b".repeat(64),
+                initramfs_sha256: None,
+                bootinfo_version: 4,
+                kernel_abi_level: 14,
+                tries: 2,
+                pinned: false,
+                published_at: "2026-12-16T00:00:00Z".to_string(),
+                core_files: BTreeMap::new(),
+            },
+        ];
+        st.next_gen_seq = 3;
+        st.save(&state_dir).unwrap();
+        let tries_path = esp.join("loader/boot-tries.cfg");
+        fs::write(&tries_path, "g0002 2\n").unwrap();
+
+        // 1. confirm_mode = "manual": --auto must skip promotion and preserve tries.
+        let toml_path = base.join("kernel.toml");
+        fs::write(
+            &toml_path,
+            "channel = \"rolling\"\nconfirm_mode = \"manual\"\n",
+        )
+        .unwrap();
+        let manual_paths = CommonPaths {
+            esp_dir: esp.clone(),
+            esp_explicit: true,
+            state_dir: state_dir.clone(),
+            keys_dir: base.join("keys"),
+            config_path: toml_path.clone(),
+            esp_mb_override: Some(256),
+            cmdline_override: Some("nilix.gen=g0002".to_string()),
+            proc_root_override: Some(proc_dir.clone()),
+            gui_grace_secs_override: Some(0),
+        };
+        cmd_confirm(&manual_paths, None, None, true).unwrap();
+        let st_mid = LocalKernelState::load(&state_dir).unwrap();
+        assert_eq!(st_mid.generations[1].role, GenRole::Staged);
+        assert_eq!(fs::read_to_string(&tries_path).unwrap(), "g0002 2\n");
+
+        // 2. confirm_mode = "auto" with nilix.gui=1: missing or zombie compositor fails --auto!
+        fs::write(
+            &toml_path,
+            "channel = \"rolling\"\nconfirm_mode = \"auto\"\n",
+        )
+        .unwrap();
+        let zombie_pid = proc_dir.join("42");
+        fs::create_dir_all(&zombie_pid).unwrap();
+        fs::write(zombie_pid.join("comm"), "weston\n").unwrap();
+        fs::write(
+            zombie_pid.join("status"),
+            "Name:\tweston\nState:\tZ (zombie)\n",
+        )
+        .unwrap();
+
+        let gui_paths = CommonPaths {
+            esp_dir: esp.clone(),
+            esp_explicit: true,
+            state_dir: state_dir.clone(),
+            keys_dir: base.join("keys"),
+            config_path: toml_path.clone(),
+            esp_mb_override: Some(256),
+            cmdline_override: Some("nilix.gen=g0002 nilix.gui=1".to_string()),
+            proc_root_override: Some(proc_dir.clone()),
+            gui_grace_secs_override: Some(0),
+        };
+        assert!(cmd_confirm(&gui_paths, None, None, true).is_err());
+        assert_eq!(
+            LocalKernelState::load(&state_dir).unwrap().generations[1].role,
+            GenRole::Staged
+        );
+
+        // 3. Live compositor running -> --auto passes and promotes g0002 to known-good!
+        let live_pid = proc_dir.join("99");
+        fs::create_dir_all(&live_pid).unwrap();
+        fs::write(live_pid.join("comm"), "weston\n").unwrap();
+        fs::write(
+            live_pid.join("status"),
+            "Name:\tweston\nState:\tS (sleeping)\n",
+        )
+        .unwrap();
+        cmd_confirm(&gui_paths, None, None, true).unwrap();
+        let st_done = LocalKernelState::load(&state_dir).unwrap();
+        assert_eq!(st_done.generations[1].role, GenRole::KnownGood);
+        assert!(!tries_path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn build_ustar_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, data) in entries {
+            let mut hdr = [0u8; 512];
+            hdr[0..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000755\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let size_oct = format!("{:011o}\0", data.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let csum: u32 = hdr.iter().map(|&b| b as u32).sum();
+            let csum_oct = format!("{:06o}\0 ", csum);
+            hdr[148..156].copy_from_slice(csum_oct.as_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            out.extend(std::iter::repeat_n(0u8, pad));
+        }
+        out.extend(std::iter::repeat_n(0u8, 1024));
+        out
+    }
+
+    #[test]
+    fn unpack_verifies_core_suite_binaries_and_rejects_undeclared_core() {
+        let base = std::env::temp_dir().join(format!("nilixctl-core-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut fake_elf = vec![0u8; 64];
+        fake_elf[0..4].copy_from_slice(b"\x7fELF");
+        fake_elf[4] = 2; // 64-bit
+        fake_elf[18..20].copy_from_slice(&[0x3E, 0x00]); // x86_64
+        let kern_sha = to_hex(&Sha256::digest(&fake_elf));
+        let init_bytes = b"\x7fELF-nilix-init-snapshot";
+        let init_sha = to_hex(&Sha256::digest(init_bytes));
+
+        let manifest = format!(
+            "{{\"schema_version\":1,\"version\":\"1.6.0\",\"channel\":\"rolling\",\"bootinfo_version\":4,\"kernel_abi_level\":14,\"min_userspace_abi\":12,\"files\":{{\"boot/kernel.elf\":\"{}\",\"core/nilix-init\":\"{}\"}}}}\n",
+            kern_sha, init_sha
+        );
+        let tar = build_ustar_archive(&[
+            ("manifest.json", manifest.as_bytes()),
+            ("boot/kernel.elf", &fake_elf),
+            ("core/nilix-init", init_bytes),
+        ]);
+        let pkg_path = base.join("good.nkpkg.tar");
+        fs::write(&pkg_path, &tar).unwrap();
+        let pkg_sha = to_hex(&Sha256::digest(&tar));
+
+        let unpacked = unpack_and_verify_nkpkg(&pkg_path, &pkg_sha).unwrap();
+        assert_eq!(unpacked.core_files.len(), 1);
+        let (got_bytes, got_sha) = unpacked.core_files.get("nilix-init").unwrap();
+        assert_eq!(got_bytes.as_slice(), init_bytes);
+        assert_eq!(got_sha, &init_sha);
+
+        // Undeclared core binary must be rejected!
+        let bad_tar = build_ustar_archive(&[
+            ("manifest.json", manifest.as_bytes()),
+            ("boot/kernel.elf", &fake_elf),
+            ("core/nilix-init", init_bytes),
+            ("core/rogue-bin", b"rogue"),
+        ]);
+        let bad_pkg = base.join("bad.nkpkg.tar");
+        fs::write(&bad_pkg, &bad_tar).unwrap();
+        let bad_sha = to_hex(&Sha256::digest(&bad_tar));
+        assert!(unpack_and_verify_nkpkg(&bad_pkg, &bad_sha).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

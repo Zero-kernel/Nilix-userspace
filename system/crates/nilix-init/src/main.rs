@@ -1015,28 +1015,67 @@ fn handle_client(
     let _ = resp.write_to(&mut writer);
 }
 
-fn should_auto_confirm_kernel(cmdline: &str) -> bool {
-    let mut has_gen_or_rollback = false;
-    for tok in cmdline.split_ascii_whitespace() {
-        if tok == "root=live"
-            || tok == "nilix.mode=recovery"
-            || tok == "nilix.confirm=manual"
-            || tok == "selftest=1"
-        {
-            return false;
-        }
-        if tok.starts_with("nilix.gen=") || tok.starts_with("nilix.rollback_from=") {
-            has_gen_or_rollback = true;
+fn parse_confirm_mode_is_manual(toml_text: &str) -> bool {
+    for raw_line in toml_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix("confirm_mode") {
+            let rest = rest.trim_start();
+            if let Some(val_str) = rest.strip_prefix('=') {
+                let val = val_str.trim().trim_matches('"').trim_matches('\'');
+                if val.eq_ignore_ascii_case("manual") {
+                    return true;
+                }
+                if val.eq_ignore_ascii_case("auto") {
+                    return false;
+                }
+            }
         }
     }
-    has_gen_or_rollback
+    false
+}
+
+fn should_auto_confirm_kernel_with_policy(cmdline: &str, manual_policy: bool) -> bool {
+    let mut has_gen = false;
+    let mut has_rollback = false;
+    let mut cmdline_manual = false;
+    for tok in cmdline.split_ascii_whitespace() {
+        if tok == "root=live" || tok == "nilix.mode=recovery" || tok == "selftest=1" {
+            return false;
+        }
+        if tok == "nilix.confirm=manual" {
+            cmdline_manual = true;
+        }
+        if tok.starts_with("nilix.gen=") {
+            has_gen = true;
+        }
+        if tok.starts_with("nilix.rollback_from=") {
+            has_rollback = true;
+        }
+    }
+    // Always record automatic rollback taint even under manual confirm policy.
+    if has_rollback {
+        return true;
+    }
+    if cmdline_manual || manual_policy {
+        return false;
+    }
+    has_gen
+}
+
+#[cfg(test)]
+fn should_auto_confirm_kernel(cmdline: &str) -> bool {
+    should_auto_confirm_kernel_with_policy(cmdline, false)
 }
 
 fn maybe_spawn_kernel_boot_confirm() {
     let Ok(cmdline) = fs::read_to_string("/proc/cmdline") else {
         return;
     };
-    if !should_auto_confirm_kernel(&cmdline) {
+    let manual_policy = fs::read_to_string("/etc/nilix/kernel.toml")
+        .or_else(|_| fs::read_to_string("/mnt/etc/nilix/kernel.toml"))
+        .map(|raw| parse_confirm_mode_is_manual(&raw))
+        .unwrap_or(false);
+    if !should_auto_confirm_kernel_with_policy(&cmdline, manual_policy) {
         return;
     }
     if !Path::new("/var/lib/nilix/generations/index.json").is_file() {
@@ -1052,10 +1091,13 @@ fn maybe_spawn_kernel_boot_confirm() {
     .find(|p| p.is_file()) else {
         return;
     };
-    match Command::new(ctl_bin).args(["kernel", "confirm"]).spawn() {
+    match Command::new(ctl_bin)
+        .args(["kernel", "confirm", "--auto"])
+        .spawn()
+    {
         Ok(child) => {
             println!(
-                "[nilix-init] spawned boot health confirmation ({} kernel confirm, pid={})",
+                "[nilix-init] spawned boot health confirmation ({} kernel confirm --auto, pid={})",
                 ctl_bin.display(),
                 child.id()
             );
@@ -1064,7 +1106,7 @@ fn maybe_spawn_kernel_boot_confirm() {
         }
         Err(e) => {
             eprintln!(
-                "[nilix-init] failed spawning nilixctl kernel confirm: {}",
+                "[nilix-init] failed spawning nilixctl kernel confirm --auto: {}",
                 e
             );
         }
@@ -2285,6 +2327,25 @@ mod tests {
         ));
         assert!(!should_auto_confirm_kernel(
             "console=ttyS0 root=PARTUUID=abc"
+        ));
+        assert!(parse_confirm_mode_is_manual(
+            "channel = \"rolling\"\nconfirm_mode = \"manual\"\n"
+        ));
+        assert!(!parse_confirm_mode_is_manual(
+            "channel = \"rolling\"\nconfirm_mode = \"auto\"\n"
+        ));
+        assert!(!should_auto_confirm_kernel_with_policy(
+            "console=ttyS0 root=PARTUUID=abc nilix.gen=g0002",
+            true
+        ));
+        // Automatic rollback taint recording still runs under manual policy.
+        assert!(should_auto_confirm_kernel_with_policy(
+            "console=ttyS0 root=PARTUUID=abc nilix.gen=g0001 nilix.rollback_from=g0002",
+            true
+        ));
+        assert!(should_auto_confirm_kernel_with_policy(
+            "console=ttyS0 nilix.confirm=manual nilix.gen=g0001 nilix.rollback_from=g0002",
+            false
         ));
     }
 
