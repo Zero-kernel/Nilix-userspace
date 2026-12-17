@@ -3212,19 +3212,26 @@ fn migrate_legacy_esp_into_state(
         .map_err(|e| format!("failed reading {}: {}", legacy_kernel.display(), e))?;
     let ksha = to_hex(&Sha256::digest(&kbytes));
 
-    // Extract root=PARTUUID and nilix.gui=1 from existing legacy nilix.cfg if present.
+    // Extract timeout, root=PARTUUID, and nilix.gui=1 from existing legacy nilix.cfg if present.
     let legacy_cfg_path = paths.esp_dir.join("loader/nilix.cfg");
     if let Ok(legacy_cfg) = fs::read_to_string(&legacy_cfg_path) {
+        let mut saw_cmdline = false;
         for line in legacy_cfg.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("cmdline ") {
-                if let Some(uuid) = parse_cmdline_kv(rest, "root=PARTUUID") {
-                    state.root_partuuid = uuid;
+            if let Some(rest) = trimmed.strip_prefix("timeout ") {
+                if let Ok(secs) = rest.trim().parse::<u32>() {
+                    state.timeout_secs = secs.min(60);
                 }
-                if rest.contains("nilix.gui=1") && !state.base_cmdline.contains("nilix.gui=1") {
-                    state.base_cmdline.push_str(" nilix.gui=1");
+            } else if !saw_cmdline {
+                if let Some(rest) = trimmed.strip_prefix("cmdline ") {
+                    if let Some(uuid) = parse_cmdline_kv(rest, "root=PARTUUID") {
+                        state.root_partuuid = uuid;
+                    }
+                    if rest.contains("nilix.gui=1") && !state.base_cmdline.contains("nilix.gui=1") {
+                        state.base_cmdline.push_str(" nilix.gui=1");
+                    }
+                    saw_cmdline = true;
                 }
-                break;
             }
         }
     }
@@ -3666,6 +3673,7 @@ pub(crate) fn sync_boot_cmdline_append(
     state_dir: &Path,
     esp_dir: Option<&Path>,
     esp_explicit: bool,
+    check_proc_mounts: bool,
     prev_tokens: &[String],
     next_tokens: &[String],
     kernel_channel: &str,
@@ -3688,7 +3696,7 @@ pub(crate) fn sync_boot_cmdline_append(
 
     let paths = CommonPaths {
         esp_dir: esp.to_path_buf(),
-        esp_explicit,
+        esp_explicit: !check_proc_mounts,
         state_dir: state_dir.to_path_buf(),
         keys_dir: PathBuf::from(DEFAULT_KEYS_DIR),
         config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
