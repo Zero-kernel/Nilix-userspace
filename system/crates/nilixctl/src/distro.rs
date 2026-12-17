@@ -761,6 +761,7 @@ struct ResolvedProfile {
     auto_rollback: bool,
     boot_tries: u8,
     confirm_mode: String,
+    gui_confirm_grace_secs: Option<u64>,
     userspace_channel: String,
     recommends: bool,
     resolved_blocks: Vec<String>,
@@ -1423,6 +1424,16 @@ impl Registry {
                 return Err(format!("{}: invalid kernel.confirm_mode", ctx.display()));
             }
         };
+        let gui_confirm_grace_secs = match kernel_tbl.get("gui_confirm_grace_secs") {
+            None => None,
+            Some(TomlVal::Int(n)) if (0..=60).contains(n) => Some(*n as u64),
+            _ => {
+                return Err(format!(
+                    "{}: kernel.gui_confirm_grace_secs must be integer 0..=60",
+                    ctx.display()
+                ));
+            }
+        };
 
         let sub_id = require_str(us_tbl, "substrate", ctx)?;
         let substrate = self.substrates.get(&sub_id).cloned().ok_or_else(|| {
@@ -1706,6 +1717,7 @@ impl Registry {
             auto_rollback,
             boot_tries,
             confirm_mode,
+            gui_confirm_grace_secs,
             userspace_channel,
             recommends,
             resolved_blocks: resolved_order,
@@ -1954,6 +1966,9 @@ fn render_system_toml(profile: &ResolvedProfile) -> String {
         "confirm_mode = {}",
         json_escape(&profile.confirm_mode)
     ));
+    if let Some(grace) = profile.gui_confirm_grace_secs {
+        lines.push(format!("gui_confirm_grace_secs = {}", grace));
+    }
     lines.push(String::new());
     lines.push("[userspace]".to_string());
     lines.push(format!(
@@ -2046,6 +2061,9 @@ struct ProfileLock {
     packages: Vec<LockPackage>,
     managed_files: Vec<LockManagedFile>,
     enabled_services: Vec<String>,
+    pending_packages_sync: bool,
+    pending_boot_cmdline_sync: bool,
+    applied_boot_cmdline_append: Option<Vec<String>>,
 }
 
 impl ProfileLock {
@@ -2127,6 +2145,23 @@ impl ProfileLock {
             .to_string();
         let resolved_blocks = json_str_array(uobj.get("resolved_blocks"));
         let enabled_services = json_str_array(uobj.get("enabled_services"));
+        let pending_packages_sync = uobj
+            .get("pending_packages_sync")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        let pending_boot_cmdline_sync = uobj
+            .get("pending_boot_cmdline_sync")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        let applied_boot_cmdline_append = uobj
+            .get("applied_boot_cmdline_append")
+            .and_then(JsonVal::as_arr)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonVal::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
 
         let mut packages = Vec::new();
         if let Some(arr) = uobj.get("packages").and_then(JsonVal::as_arr) {
@@ -2218,6 +2253,9 @@ impl ProfileLock {
             packages,
             managed_files,
             enabled_services,
+            pending_packages_sync,
+            pending_boot_cmdline_sync,
+            applied_boot_cmdline_append,
         })
     }
 
@@ -2346,7 +2384,24 @@ impl ProfileLock {
             }
             out.push_str(&json_escape(s));
         }
-        out.push_str("]\n");
+        out.push(']');
+        if self.pending_packages_sync {
+            out.push_str(",\n    \"pending_packages_sync\": true");
+        }
+        if self.pending_boot_cmdline_sync {
+            out.push_str(",\n    \"pending_boot_cmdline_sync\": true");
+        }
+        if let Some(ref toks) = self.applied_boot_cmdline_append {
+            out.push_str(",\n    \"applied_boot_cmdline_append\": [");
+            for (i, t) in toks.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&json_escape(t));
+            }
+            out.push(']');
+        }
+        out.push('\n');
         out.push_str("  }\n");
         out.push_str("}\n");
         out
@@ -2601,6 +2656,8 @@ struct ApplyPlan {
     services_removed: Vec<String>,
     prev_cmdline_append: Vec<String>,
     next_cmdline_append: Vec<String>,
+    boot_cmdline_sync_needed: bool,
+    prev_pending_boot_sync: bool,
 }
 
 fn read_active_profile_id(profiles_dir: &Path) -> Option<String> {
@@ -2848,19 +2905,32 @@ fn compute_apply_plan(
         })
         .unwrap_or_default();
 
-    // Derive previous cmdline_append from previous resolved blocks in registry.
-    let mut prev_cmdline_append = Vec::new();
-    if let Some(prev) = prev_lock {
-        for bid in &prev.resolved_blocks {
-            if let Some(blk) = reg.blocks.get(bid) {
-                for tok in &blk.cmdline_append {
-                    if !prev_cmdline_append.contains(tok) {
-                        prev_cmdline_append.push(tok.clone());
+    // Use persisted `applied_boot_cmdline_append` when available so deferred ESP
+    // updates are retried on the next `apply`; fall back to deriving from previous
+    // resolved blocks for P2-seeded locks.
+    let prev_cmdline_append = match prev_lock.and_then(|l| l.applied_boot_cmdline_append.as_ref()) {
+        Some(applied) => applied.clone(),
+        None => {
+            let mut derived = Vec::new();
+            if let Some(prev) = prev_lock {
+                for bid in &prev.resolved_blocks {
+                    if let Some(blk) = reg.blocks.get(bid) {
+                        for tok in &blk.cmdline_append {
+                            if !derived.contains(tok) {
+                                derived.push(tok.clone());
+                            }
+                        }
                     }
                 }
             }
+            derived
         }
-    }
+    };
+    let prev_pending_boot_sync = prev_lock
+        .map(|l| l.pending_boot_cmdline_sync)
+        .unwrap_or(false);
+    let boot_cmdline_sync_needed =
+        prev_pending_boot_sync || prev_cmdline_append != target.cmdline_append;
 
     Ok(ApplyPlan {
         blocks_added,
@@ -2872,6 +2942,8 @@ fn compute_apply_plan(
         services_removed,
         prev_cmdline_append,
         next_cmdline_append: target.cmdline_append.clone(),
+        boot_cmdline_sync_needed,
+        prev_pending_boot_sync,
     })
 }
 
@@ -2928,9 +3000,15 @@ fn print_apply_plan(plan: &ApplyPlan, target: &ResolvedProfile, dry_run: bool) {
     if !plan.services_removed.is_empty() {
         println!("  - services: {}", plan.services_removed.join(", "));
     }
-    if plan.prev_cmdline_append != plan.next_cmdline_append {
+    if plan.boot_cmdline_sync_needed {
+        let suffix = if plan.prev_pending_boot_sync {
+            " (reconciling pending ESP sync)"
+        } else {
+            ""
+        };
         println!(
-            "  cmdline_append: [{}] -> [{}]",
+            "  cmdline_append{}: [{}] -> [{}]",
+            suffix,
             plan.prev_cmdline_append.join(" "),
             plan.next_cmdline_append.join(" ")
         );
@@ -2948,11 +3026,46 @@ fn run_package_manager(
     match profile.substrate.pkg_manager.as_str() {
         "deb" => {
             if !plan.packages_to_install.is_empty() {
+                let lists_dir = confined_root_path(&paths.root_dir, "/var/lib/apt/lists")?;
+                let has_apt_lists = fs::read_dir(&lists_dir)
+                    .ok()
+                    .map(|rd| {
+                        rd.flatten().any(|e| {
+                            e.file_name().to_str().is_some_and(|n| {
+                                n.ends_with("_Packages")
+                                    || n.ends_with("_Packages.xz")
+                                    || n.ends_with("_Packages.gz")
+                                    || n.ends_with("_Packages.lz4")
+                                    || n.ends_with("_InRelease")
+                                    || n.ends_with("_Release")
+                            })
+                        })
+                    })
+                    .unwrap_or(false);
+                if !has_apt_lists {
+                    let mut upd = Command::new("apt-get");
+                    upd.env("DEBIAN_FRONTEND", "noninteractive");
+                    if paths.root_dir != Path::new("/") {
+                        upd.arg("-o")
+                            .arg(format!("Dir={}", paths.root_dir.display()));
+                    }
+                    upd.arg("update");
+                    let st = upd
+                        .status()
+                        .map_err(|e| format!("failed spawning apt-get update: {}", e))?;
+                    if !st.success() {
+                        return Err(format!("apt-get update failed with status {}", st));
+                    }
+                }
                 let mut cmd = Command::new("apt-get");
                 cmd.env("DEBIAN_FRONTEND", "noninteractive");
                 if paths.root_dir != Path::new("/") {
                     cmd.arg("-o")
                         .arg(format!("Dir={}", paths.root_dir.display()));
+                    cmd.arg("-o").arg(format!(
+                        "Dpkg::Options::=--root={}",
+                        paths.root_dir.display()
+                    ));
                 }
                 cmd.args(["install", "-y", "--no-install-recommends", "--"]);
                 for p in &plan.packages_to_install {
@@ -2975,6 +3088,10 @@ fn run_package_manager(
                 if paths.root_dir != Path::new("/") {
                     cmd.arg("-o")
                         .arg(format!("Dir={}", paths.root_dir.display()));
+                    cmd.arg("-o").arg(format!(
+                        "Dpkg::Options::=--root={}",
+                        paths.root_dir.display()
+                    ));
                 }
                 cmd.args(["remove", "-y", "--"]);
                 for p in &plan.packages_to_remove {
@@ -3033,14 +3150,25 @@ fn run_package_manager(
 
 fn sync_kernel_toml(paths: &RuntimePaths, profile: &ResolvedProfile) -> Result<(), String> {
     let ktoml_path = confined_root_path(&paths.root_dir, "/etc/nilix/kernel.toml")?;
-    // Preserve existing explicit `keep_generations` if system.toml leaves it dynamic.
+    // Preserve existing explicit `keep_generations` and `gui_confirm_grace_secs`
+    // when `system.toml` leaves them unset.
     let mut keep_gen = profile.keep_generations;
-    if keep_gen.is_none() && ktoml_path.is_file() {
+    let mut gui_grace = profile.gui_confirm_grace_secs;
+    if (keep_gen.is_none() || gui_grace.is_none()) && ktoml_path.is_file() {
         if let Ok(existing) = fs::read_to_string(&ktoml_path) {
             if let Ok(parsed) = parse_toml(&existing) {
-                if let Some(TomlVal::Int(n)) = parsed.get("keep_generations") {
-                    if (1..=16).contains(n) {
-                        keep_gen = Some(*n as u8);
+                if keep_gen.is_none() {
+                    if let Some(TomlVal::Int(n)) = parsed.get("keep_generations") {
+                        if (1..=16).contains(n) {
+                            keep_gen = Some(*n as u8);
+                        }
+                    }
+                }
+                if gui_grace.is_none() {
+                    if let Some(TomlVal::Int(n)) = parsed.get("gui_confirm_grace_secs") {
+                        if (0..=60).contains(n) {
+                            gui_grace = Some(*n as u64);
+                        }
                     }
                 }
             }
@@ -3055,6 +3183,10 @@ fn sync_kernel_toml(paths: &RuntimePaths, profile: &ResolvedProfile) -> Result<(
         None => "# keep_generations is derived dynamically from the installed ESP capacity\n"
             .to_string(),
     };
+    let grace_line = match gui_grace {
+        Some(secs) => format!("gui_confirm_grace_secs = {}\n", secs),
+        None => String::new(),
+    };
     let body = format!(
         "# Nilix OS Rolling Kernel Policy (synced from system.toml by nilixctl)\n\
          channel = {}\n\
@@ -3062,7 +3194,8 @@ fn sync_kernel_toml(paths: &RuntimePaths, profile: &ResolvedProfile) -> Result<(
          {}\
          auto_rollback = {}\n\
          boot_tries = {}\n\
-         confirm_mode = {}\n",
+         confirm_mode = {}\n\
+         {}",
         json_escape(&profile.kernel_channel),
         json_escape(&profile.userspace_channel),
         keep_line,
@@ -3073,6 +3206,7 @@ fn sync_kernel_toml(paths: &RuntimePaths, profile: &ResolvedProfile) -> Result<(
         },
         profile.boot_tries,
         json_escape(&profile.confirm_mode),
+        grace_line,
     );
     let tmp = ktoml_path.with_extension("toml.tmp");
     write_file_synced(&tmp, body.as_bytes())?;
@@ -3081,12 +3215,16 @@ fn sync_kernel_toml(paths: &RuntimePaths, profile: &ResolvedProfile) -> Result<(
         .map_err(|e| format!("failed updating {}: {}", ktoml_path.display(), e))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_profile_lock(
     profile: &ResolvedProfile,
     profile_id: &str,
     source_config_bytes: &[u8],
     paths: &RuntimePaths,
     prev_lock: Option<&ProfileLock>,
+    no_pkg: bool,
+    pending_boot_cmdline_sync: bool,
+    applied_boot_cmdline_append: Vec<String>,
 ) -> ProfileLock {
     let active_k = kernel::read_active_kernel_info(&paths.gen_state_dir);
     let (k_gen, k_ver, k_sha, k_abi) = match active_k {
@@ -3121,24 +3259,42 @@ fn build_profile_lock(
         )
     };
 
-    let packages = profile
-        .packages
-        .iter()
-        .map(|name| LockPackage {
-            name: name.clone(),
-            version: profile
-                .package_pins
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| "unpinned".to_string()),
-            arch: profile.substrate.arch.clone(),
-            requested_by: profile
-                .package_requesters
-                .get(name)
-                .cloned()
-                .unwrap_or_default(),
-        })
-        .collect();
+    // When `--no-pkg` skipped package manager execution, preserve the previously
+    // applied package inventory so a subsequent ordinary `nilixctl apply` still
+    // computes and executes the deferred installs/removals.
+    let (packages, pending_packages_sync) = if no_pkg {
+        let prev_pkgs = prev_lock.map(|p| p.packages.clone()).unwrap_or_default();
+        let prev_roots: BTreeSet<&str> = prev_pkgs
+            .iter()
+            .filter(|p| {
+                p.requested_by.is_empty() || p.requested_by.iter().any(|r| r != "dependency")
+            })
+            .map(|p| p.name.as_str())
+            .collect();
+        let target_roots: BTreeSet<&str> = profile.packages.iter().map(String::as_str).collect();
+        let pending = prev_roots != target_roots;
+        (prev_pkgs, pending)
+    } else {
+        let applied: Vec<LockPackage> = profile
+            .packages
+            .iter()
+            .map(|name| LockPackage {
+                name: name.clone(),
+                version: profile
+                    .package_pins
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "unpinned".to_string()),
+                arch: profile.substrate.arch.clone(),
+                requested_by: profile
+                    .package_requesters
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect();
+        (applied, false)
+    };
 
     let managed_files = profile
         .managed_files
@@ -3169,6 +3325,9 @@ fn build_profile_lock(
         packages,
         managed_files,
         enabled_services: profile.enabled_services.clone(),
+        pending_packages_sync,
+        pending_boot_cmdline_sync,
+        applied_boot_cmdline_append: Some(applied_boot_cmdline_append),
     }
 }
 
@@ -3254,9 +3413,15 @@ fn execute_apply(
         }
     }
 
-    // 3. Sync `/etc/nilix/kernel.toml` and boot `cmdline_append` (if generations index exists).
+    // 3. Sync `/etc/nilix/kernel.toml`, kernel generation index channels, and boot `cmdline_append`.
     sync_kernel_toml(paths, target)?;
+    kernel::sync_kernel_channels(
+        &paths.gen_state_dir,
+        &target.kernel_channel,
+        &target.userspace_channel,
+    )?;
     let esp_opt = paths.effective_esp_dir();
+    let esp_explicit = paths.esp_dir.is_some() || paths.root_dir != Path::new("/");
     if let Some(ref explicit_esp) = paths.esp_dir {
         if !explicit_esp.join("loader/nilix.cfg").is_file() && !explicit_esp.join("EFI").is_dir() {
             return Err(format!(
@@ -3265,19 +3430,28 @@ fn execute_apply(
             ));
         }
     }
-    if plan.prev_cmdline_append != plan.next_cmdline_append {
-        let updated = kernel::sync_boot_cmdline_append(
+    let (pending_boot_sync, applied_cmdline) = if plan.boot_cmdline_sync_needed {
+        match kernel::sync_boot_cmdline_append(
             &paths.gen_state_dir,
             esp_opt.as_deref(),
+            esp_explicit,
             &plan.prev_cmdline_append,
             &plan.next_cmdline_append,
-        )?;
-        if updated && esp_opt.is_none() {
-            eprintln!(
-                "nilixctl: warning: ESP not mounted; updated generations/index.json only (mount ESP and re-run `nilixctl apply` to update loader/nilix.cfg)"
-            );
+            &target.kernel_channel,
+            &target.userspace_channel,
+            plan.prev_pending_boot_sync,
+        )? {
+            kernel::BootCmdlineSyncResult::Synced => (false, plan.next_cmdline_append.clone()),
+            kernel::BootCmdlineSyncResult::PendingNoEsp => {
+                eprintln!(
+                    "nilixctl: warning: ESP not mounted or uninitialized; boot cmdline update deferred (mount ESP writable and re-run `nilixctl apply`)"
+                );
+                (true, plan.prev_cmdline_append.clone())
+            }
         }
-    }
+    } else {
+        (false, plan.prev_cmdline_append.clone())
+    };
 
     // 4. Best-effort `nilix-init` service notifications when operating on live `/` root.
     if paths.root_dir == Path::new("/") && paths.socket_path.exists() {
@@ -3316,6 +3490,9 @@ fn execute_apply(
         source_config_text.as_bytes(),
         paths,
         prev_lock.as_ref(),
+        no_pkg,
+        pending_boot_sync,
+        applied_cmdline,
     );
     write_file_synced(
         &prof_dir.join("system.lock.json"),
@@ -3952,6 +4129,12 @@ fn cmd_profile_status(args: &[String]) -> Result<(), String> {
         modified,
         missing
     );
+    if lock.pending_packages_sync {
+        println!("Package sync:   PENDING (--no-pkg deferred; run 'nilixctl apply')");
+    }
+    if lock.pending_boot_cmdline_sync {
+        println!("Boot cmdline:   PENDING (mount ESP writable and run 'nilixctl apply')");
+    }
     Ok(())
 }
 
@@ -4625,6 +4808,159 @@ extra_install = ["--option-inject"]
             err.contains("invalid package name"),
             "unexpected err: {}",
             err
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_audit_regressions_pending_pkg_esp_legacy_migrate_channel_and_gui_grace() {
+        let base = temp_dir("audit-reg");
+        let reg_dir = build_test_registry(&base);
+        let root = base.join("rootfs");
+        fs::create_dir_all(&root).unwrap();
+
+        // Seed existing kernel.toml with custom gui_confirm_grace_secs = 45.
+        write_file(
+            &root.join("etc/nilix/kernel.toml"),
+            "channel = \"rolling\"\n\
+             userspace_channel = \"verified\"\n\
+             keep_generations = 5\n\
+             auto_rollback = true\n\
+             boot_tries = 3\n\
+             confirm_mode = \"auto\"\n\
+             gui_confirm_grace_secs = 45\n",
+        );
+
+        // Seed initial system.toml and p0001 lock (core.base + core.nilix-suite).
+        write_file(
+            &root.join("etc/nilix/system.toml"),
+            r#"schema_version = 1
+[meta]
+name = "audit-box"
+[kernel]
+channel = "rolling"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["core.base", "core.nilix-suite"]
+"#,
+        );
+        let common_no_esp = vec![
+            "--registry".to_string(),
+            reg_dir.to_string_lossy().to_string(),
+            "--root".to_string(),
+            root.to_string_lossy().to_string(),
+        ];
+
+        // 1. Initial apply with `--no-pkg` records pending_packages_sync = true and
+        //    preserves `gui_confirm_grace_secs = 45` in `/etc/nilix/kernel.toml`.
+        let mut init_apply = vec!["--no-pkg".to_string()];
+        init_apply.extend(common_no_esp.clone());
+        assert_eq!(run_apply_cli(&init_apply), 0);
+
+        let ktoml = fs::read_to_string(root.join("etc/nilix/kernel.toml")).unwrap();
+        assert!(
+            ktoml.contains("gui_confirm_grace_secs = 45"),
+            "kernel.toml lost gui_confirm_grace_secs:\n{}",
+            ktoml
+        );
+        let lock1 =
+            ProfileLock::load(&root.join("var/lib/nilix/profiles/p0001/system.lock.json")).unwrap();
+        assert!(lock1.pending_packages_sync);
+        assert!(lock1.packages.is_empty());
+
+        // Subsequent plan STILL wants to install core.base packages (`bash`, `coreutils`)!
+        let reg = Registry::load(&reg_dir).unwrap();
+        let mut paths = RuntimePaths::defaults();
+        paths.registry_dir = reg_dir.clone();
+        paths.root_dir = root.clone();
+        paths.config_path = root.join("etc/nilix/system.toml");
+        paths.profiles_dir = root.join("var/lib/nilix/profiles");
+        paths.gen_state_dir = root.join("var/lib/nilix/generations");
+        let target_prof = reg.resolve_config_file(&paths.config_path, 14).unwrap();
+        let plan_after_nopkg =
+            compute_apply_plan(&reg, &paths, Some(&lock1), &target_prof).unwrap();
+        assert!(
+            plan_after_nopkg
+                .packages_to_install
+                .contains(&"bash".to_string()),
+            "deferred packages were lost after --no-pkg: {:?}",
+            plan_after_nopkg.packages_to_install
+        );
+
+        // 2. Add `display.wayland` while ESP is NOT mounted: must defer boot sync!
+        let mut add_wl = vec![
+            "add".to_string(),
+            "display.wayland".to_string(),
+            "--no-pkg".to_string(),
+        ];
+        add_wl.extend(common_no_esp.clone());
+        assert_eq!(run_block_cli(&add_wl), 0);
+        let lock2 =
+            ProfileLock::load(&root.join("var/lib/nilix/profiles/p0002/system.lock.json")).unwrap();
+        assert!(
+            lock2.pending_boot_cmdline_sync,
+            "expected pending_boot_cmdline_sync when ESP is unmounted"
+        );
+        assert_eq!(lock2.applied_boot_cmdline_append, Some(Vec::new()));
+
+        // 3. Now mount a fresh `nilix-install` legacy ESP (`kernel.elf` + legacy `loader/nilix.cfg`,
+        //    NO `generations/index.json`!) and re-run `nilixctl apply --no-pkg --esp ...`.
+        let esp = base.join("esp");
+        fs::create_dir_all(esp.join("EFI/BOOT")).unwrap();
+        fs::create_dir_all(esp.join("loader")).unwrap();
+        write_file(&esp.join("kernel.elf"), "fake-kernel-elf-bytes");
+        write_file(
+            &esp.join("loader/nilix.cfg"),
+            "timeout 3\ndefault 0\nentry Nilix OS\n    kernel \\kernel.elf\n    cmdline console=ttyS0 selftest=0 root=PARTUUID=11111111-2222-3333-4444-555555555555 init=/mnt/sbin/nilix-init\n",
+        );
+        let mut retry_apply = vec![
+            "--no-pkg".to_string(),
+            "--esp".to_string(),
+            esp.to_string_lossy().to_string(),
+        ];
+        retry_apply.extend(common_no_esp.clone());
+        assert_eq!(run_apply_cli(&retry_apply), 0);
+
+        let lock3 =
+            ProfileLock::load(&root.join("var/lib/nilix/profiles/p0003/system.lock.json")).unwrap();
+        assert!(
+            !lock3.pending_boot_cmdline_sync,
+            "pending_boot_cmdline_sync should clear after mounted ESP retry"
+        );
+        assert_eq!(
+            lock3.applied_boot_cmdline_append,
+            Some(vec!["nilix.gui=1".to_string()])
+        );
+        let esp_cfg = fs::read_to_string(esp.join("loader/nilix.cfg")).unwrap();
+        assert!(
+            esp_cfg.contains("schema 2") && esp_cfg.contains("nilix.gui=1"),
+            "fresh nilix-install ESP was not migrated & updated with nilix.gui=1:\n{}",
+            esp_cfg
+        );
+        let gen_idx =
+            fs::read_to_string(root.join("var/lib/nilix/generations/index.json")).unwrap();
+        assert!(gen_idx.contains("nilix.gui=1"));
+        assert!(gen_idx.contains("\"channel\": \"rolling\""));
+
+        // 4. Switch `[kernel].channel` to `"stable"` without changing boot tokens and apply:
+        //    both `kernel.toml` AND `generations/index.json` must update to `"stable"`.
+        let sys_text = fs::read_to_string(root.join("etc/nilix/system.toml")).unwrap();
+        write_file(
+            &root.join("etc/nilix/system.toml"),
+            &sys_text.replace("channel = \"rolling\"", "channel = \"stable\""),
+        );
+        assert_eq!(run_apply_cli(&retry_apply), 0);
+        let ktoml2 = fs::read_to_string(root.join("etc/nilix/kernel.toml")).unwrap();
+        assert!(ktoml2.contains("channel = \"stable\""));
+        assert!(ktoml2.contains("gui_confirm_grace_secs = 45"));
+        let gen_idx2 =
+            fs::read_to_string(root.join("var/lib/nilix/generations/index.json")).unwrap();
+        assert!(
+            gen_idx2.contains("\"channel\": \"stable\""),
+            "generations/index.json did not update channel to stable:\n{}",
+            gen_idx2
         );
 
         let _ = fs::remove_dir_all(&base);
