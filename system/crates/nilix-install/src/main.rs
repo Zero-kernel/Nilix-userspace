@@ -1255,6 +1255,17 @@ pub fn run_install_with_progress(
                 .sync_all()
                 .map_err(|e| format!("failed syncing kernel.elf: {}", e))?;
 
+            let mut k_hasher = crate::sha256::Sha256::new();
+            k_hasher.update(&kern_bytes);
+            let installed_kernel_sha256 = k_hasher.finalize_hex();
+            seed_installed_declarative_state(
+                target,
+                &effective_edition,
+                opts.pkgs.as_deref(),
+                &opts.hostname,
+                &installed_kernel_sha256,
+            )?;
+
             let wants_gui = target_script_bytes.is_none()
                 && edition_wants_gui_boot(&effective_edition, opts.pkgs.as_deref());
             installed_wants_gui = wants_gui;
@@ -1732,6 +1743,266 @@ fn read_live_version_id(path: &str) -> String {
     String::from("1.0.0")
 }
 
+fn declarative_blocks_for_install(
+    effective_edition: &str,
+    pkgs: Option<&[String]>,
+) -> (&'static str, Vec<&'static str>) {
+    if effective_edition == "live" {
+        return ("musl-alpine-3.22", vec!["core.base", "core.nilix-suite"]);
+    }
+    let mut blocks = vec!["core.base", "core.nilix-suite"];
+    if let Some(list) = pkgs {
+        blocks.push("toolkit.rescue");
+        for cid in list {
+            match cid.as_str() {
+                "wayland" => {
+                    if !blocks.contains(&"display.wayland") {
+                        blocks.push("display.wayland");
+                    }
+                    if !blocks.contains(&"desktop.apps") {
+                        blocks.push("desktop.apps");
+                    }
+                }
+                "x11" => {
+                    if !blocks.contains(&"display.x11") {
+                        blocks.push("display.x11");
+                    }
+                }
+                "gcc" => {
+                    if !blocks.contains(&"dev.gcc") {
+                        blocks.push("dev.gcc");
+                    }
+                }
+                "rust" => {
+                    if !blocks.contains(&"dev.rust") {
+                        blocks.push("dev.rust");
+                    }
+                }
+                "python" => {
+                    if !blocks.contains(&"dev.python") {
+                        blocks.push("dev.python");
+                    }
+                }
+                "node" => {
+                    if !blocks.contains(&"dev.node") {
+                        blocks.push("dev.node");
+                    }
+                }
+                "go" => {
+                    if !blocks.contains(&"dev.go") {
+                        blocks.push("dev.go");
+                    }
+                }
+                "java" => {
+                    if !blocks.contains(&"dev.java") {
+                        blocks.push("dev.java");
+                    }
+                }
+                _ => {}
+            }
+        }
+        return ("glibc-debian-trixie", blocks);
+    }
+    match effective_edition {
+        "glibc-x11" => blocks.push("display.x11"),
+        "glibc-wayland" => {
+            blocks.extend_from_slice(&["display.wayland", "desktop.apps", "toolkit.rescue"]);
+        }
+        "glibc-gnome" => {
+            blocks.extend_from_slice(&["desktop.apps", "toolkit.rescue", "desktop.gnome"]);
+        }
+        "glibc-kde" => {
+            blocks.extend_from_slice(&["desktop.apps", "toolkit.rescue", "desktop.kde"]);
+        }
+        "glibc-workstation" => {
+            blocks.extend_from_slice(&[
+                "display.wayland",
+                "desktop.apps",
+                "toolkit.rescue",
+                "dev.gcc",
+                "dev.rust",
+                "dev.python",
+                "dev.node",
+                "dev.go",
+                "dev.java",
+            ]);
+        }
+        _ => blocks.push("toolkit.rescue"),
+    }
+    ("glibc-debian-trixie", blocks)
+}
+
+fn escape_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn copy_registry_tree_if_present(src: &Path, dst_root: &Path, rel_dst: &str) -> Result<(), String> {
+    if !src.is_dir() || dst_root.join(rel_dst).exists() {
+        return Ok(());
+    }
+    fn walk_copy(src_dir: &Path, dst_root: &Path, rel: &str) -> Result<(), String> {
+        let entries = fs::read_dir(src_dir)
+            .map_err(|e| format!("failed reading {}: {}", src_dir.display(), e))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("failed listing {}: {}", src_dir.display(), e))?;
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let child_rel = format!("{}/{}", rel, name);
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("failed stat {}: {}", path.display(), e))?;
+            if meta.file_type().is_dir() {
+                walk_copy(&path, dst_root, &child_rel)?;
+            } else if meta.file_type().is_file() {
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("failed reading {}: {}", path.display(), e))?;
+                let mode = meta.permissions().mode() & 0o777;
+                write_regular_file_confined(dst_root, &child_rel, &bytes, mode)?;
+            }
+        }
+        Ok(())
+    }
+    walk_copy(src, dst_root, rel_dst)
+}
+
+fn render_installed_system_toml(
+    effective_edition: &str,
+    substrate: &str,
+    blocks: &[&str],
+    hostname: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# Nilix OS Declarative System Configuration (seeded by nilix-install)\n");
+    out.push_str("schema_version = 1\n\n");
+    out.push_str("[meta]\n");
+    out.push_str(&format!(
+        "name = \"{}\"\n",
+        escape_quoted(effective_edition)
+    ));
+    out.push_str(&format!(
+        "display_name = \"Nilix OS ({})\"\n\n",
+        escape_quoted(effective_edition)
+    ));
+    out.push_str("[kernel]\n");
+    out.push_str("channel = \"rolling\"\n");
+    out.push_str("# keep_generations is derived dynamically from the installed ESP capacity\n");
+    out.push_str("auto_rollback = true\n");
+    out.push_str("boot_tries = 3\n");
+    out.push_str("confirm_mode = \"auto\"\n\n");
+    out.push_str("[userspace]\n");
+    out.push_str(&format!("substrate = \"{}\"\n", escape_quoted(substrate)));
+    out.push_str("channel = \"verified\"\n");
+    out.push_str("recommends = false\n\n");
+    out.push_str("[blocks]\n");
+    out.push_str("enable = [\n");
+    for b in blocks {
+        out.push_str(&format!("    \"{}\",\n", b));
+    }
+    out.push_str("]\n");
+    out.push_str("disable = []\n\n");
+    out.push_str("[system]\n");
+    out.push_str(&format!("hostname = \"{}\"\n", escape_quoted(hostname)));
+    out
+}
+
+fn seed_installed_declarative_state(
+    target: &Path,
+    effective_edition: &str,
+    pkgs: Option<&[String]>,
+    hostname: &str,
+    kernel_sha256: &str,
+) -> Result<(), String> {
+    copy_registry_tree_if_present(
+        Path::new("/usr/share/nilix/registry"),
+        target,
+        "usr/share/nilix/registry",
+    )?;
+    let (substrate, blocks) = declarative_blocks_for_install(effective_edition, pkgs);
+    let sys_toml_path = target.join("etc/nilix/system.toml");
+    let lock_path = target.join("var/lib/nilix/profiles/p0001/system.lock.json");
+
+    let need_write_toml = !sys_toml_path.is_file() || pkgs.is_some();
+    if need_write_toml {
+        let toml_text =
+            render_installed_system_toml(effective_edition, substrate, &blocks, hostname);
+        write_regular_file_confined(target, "etc/nilix/system.toml", toml_text.as_bytes(), 0o644)?;
+    }
+
+    let final_toml_bytes = fs::read(&sys_toml_path)
+        .map_err(|e| format!("failed reading {}: {}", sys_toml_path.display(), e))?;
+    write_regular_file_confined(
+        target,
+        "var/lib/nilix/profiles/p0001/system.toml",
+        &final_toml_bytes,
+        0o644,
+    )?;
+
+    if !lock_path.is_file() || pkgs.is_some() {
+        let mut src_hasher = crate::sha256::Sha256::new();
+        src_hasher.update(&final_toml_bytes);
+        let src_sha = src_hasher.finalize_hex();
+        let blocks_json: Vec<String> = blocks.iter().map(|b| format!("\"{}\"", b)).collect();
+        let version = escape_quoted(&read_live_version_id("/etc/os-release"));
+        let lock_json = format!(
+            "{{\n\
+               \"schema_version\": 1,\n\
+               \"profile_id\": \"p0001\",\n\
+               \"created_at\": \"1970-01-01T00:00:00Z\",\n\
+               \"source_config_sha256\": \"{}\",\n\
+               \"kernel\": {{\n\
+                 \"generation_id\": \"g0001\",\n\
+                 \"channel\": \"rolling\",\n\
+                 \"version\": \"{}\",\n\
+                 \"kernel_sha256\": \"{}\",\n\
+                 \"kernel_abi_level\": 14\n\
+               }},\n\
+               \"userspace\": {{\n\
+                 \"substrate\": \"{}\",\n\
+                 \"channel\": \"verified\",\n\
+                 \"snapshot\": \"installed\",\n\
+                 \"resolved_blocks\": [{}],\n\
+                 \"packages\": [],\n\
+                 \"managed_files\": [],\n\
+                 \"enabled_services\": [\"network\", \"firewall\"]\n\
+               }}\n\
+             }}\n",
+            src_sha,
+            version,
+            escape_quoted(kernel_sha256),
+            escape_quoted(substrate),
+            blocks_json.join(", ")
+        );
+        write_regular_file_confined(
+            target,
+            "var/lib/nilix/profiles/p0001/system.lock.json",
+            lock_json.as_bytes(),
+            0o644,
+        )?;
+    }
+
+    let cur_link = target.join("var/lib/nilix/profiles/current");
+    if cur_link.is_symlink() || cur_link.exists() {
+        let _ = fs::remove_file(&cur_link);
+    }
+    std::os::unix::fs::symlink("p0001", &cur_link)
+        .map_err(|e| format!("failed linking {}: {}", cur_link.display(), e))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1788,5 +2059,45 @@ mod tests {
         assert_eq!(choose_auto_esp_mb(1536 * 1024 * 1024, 45_000, 5_500), 264);
         // 256 MiB small test disk -> 36 MiB minimum ESP.
         assert_eq!(choose_auto_esp_mb(256 * 1024 * 1024, 10_000, 1_000), 36);
+    }
+
+    #[test]
+    fn seed_installed_declarative_state_translates_uefi_pkgs_and_writes_p0001() {
+        let td =
+            std::env::temp_dir().join(format!("nilix-install-decl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        let pkgs = vec![
+            "wayland".to_string(),
+            "rust".to_string(),
+            "python".to_string(),
+        ];
+        let ksha = "b".repeat(64);
+        seed_installed_declarative_state(&td, "glibc-workstation", Some(&pkgs), "dev-box", &ksha)
+            .unwrap();
+
+        let sys_toml = fs::read_to_string(td.join("etc/nilix/system.toml")).unwrap();
+        assert!(sys_toml.contains("substrate = \"glibc-debian-trixie\""));
+        assert!(sys_toml.contains("\"display.wayland\""));
+        assert!(sys_toml.contains("\"desktop.apps\""));
+        assert!(sys_toml.contains("\"dev.rust\""));
+        assert!(sys_toml.contains("\"dev.python\""));
+        assert!(!sys_toml.contains("\"dev.java\""));
+        assert!(sys_toml.contains("hostname = \"dev-box\""));
+
+        let lock_text =
+            fs::read_to_string(td.join("var/lib/nilix/profiles/p0001/system.lock.json")).unwrap();
+        assert!(lock_text.contains(&ksha));
+        assert!(lock_text.contains("\"dev.rust\""));
+        assert_eq!(
+            fs::read_link(td.join("var/lib/nilix/profiles/current")).unwrap(),
+            PathBuf::from("p0001")
+        );
+        assert!(td
+            .join("var/lib/nilix/profiles/p0001/system.toml")
+            .is_file());
+
+        let _ = fs::remove_dir_all(&td);
     }
 }
