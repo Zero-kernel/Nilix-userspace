@@ -1257,6 +1257,10 @@ pub fn run_install_with_progress(
                 .sync_all()
                 .map_err(|e| format!("failed syncing kernel.elf: {}", e))?;
 
+            let wants_gui = target_script_bytes.is_none()
+                && edition_wants_gui_boot(&effective_edition, opts.pkgs.as_deref());
+            installed_wants_gui = wants_gui;
+
             let mut k_hasher = crate::sha256::Sha256::new();
             k_hasher.update(&kern_bytes);
             let installed_kernel_sha256 = k_hasher.finalize_hex();
@@ -1266,11 +1270,9 @@ pub fn run_install_with_progress(
                 opts.pkgs.as_deref(),
                 &opts.hostname,
                 &installed_kernel_sha256,
+                wants_gui,
             )?;
 
-            let wants_gui = target_script_bytes.is_none()
-                && edition_wants_gui_boot(&effective_edition, opts.pkgs.as_deref());
-            installed_wants_gui = wants_gui;
             let cfg_text = build_installed_nilix_cfg(
                 opts.boot_timeout,
                 &opts.hostname,
@@ -2180,6 +2182,7 @@ fn seed_installed_declarative_state(
     pkgs: Option<&[String]>,
     hostname: &str,
     kernel_sha256: &str,
+    wants_gui: bool,
 ) -> Result<(), String> {
     copy_registry_tree_if_present(
         Path::new("/usr/share/nilix/registry"),
@@ -2211,6 +2214,12 @@ fn seed_installed_declarative_state(
     let existing_lock = fs::read_to_string(&lock_path)
         .ok()
         .and_then(|raw| MiniJson::parse(&raw));
+
+    let applied_boot_arr = if wants_gui {
+        MiniJson::Arr(vec![MiniJson::Str("nilix.gui=1".to_string())])
+    } else {
+        MiniJson::Arr(Vec::new())
+    };
 
     let (p0001_toml_bytes, final_lock) = if let Some(mut doc @ MiniJson::Obj(_)) = existing_lock {
         let existing_blocks: Vec<String> = doc
@@ -2282,6 +2291,7 @@ fn seed_installed_declarative_state(
             if payload_differs {
                 uobj.obj_set("pending_packages_sync", MiniJson::Bool(true));
             }
+            uobj.obj_set("applied_boot_cmdline_append", applied_boot_arr.clone());
             // Retain only managed files that are actually present on the installed rootfs.
             if let Some(MiniJson::Arr(mfs)) = uobj.obj_get_mut("managed_files") {
                 mfs.retain(|entry| {
@@ -2352,6 +2362,7 @@ fn seed_installed_declarative_state(
                             MiniJson::Str("firewall".to_string()),
                         ]),
                     ),
+                    ("applied_boot_cmdline_append".to_string(), applied_boot_arr),
                 ]),
             ),
         ]);
@@ -2451,8 +2462,15 @@ mod tests {
             "python".to_string(),
         ];
         let ksha = "b".repeat(64);
-        seed_installed_declarative_state(&td, "glibc-workstation", Some(&pkgs), "dev-box", &ksha)
-            .unwrap();
+        seed_installed_declarative_state(
+            &td,
+            "glibc-workstation",
+            Some(&pkgs),
+            "dev-box",
+            &ksha,
+            true,
+        )
+        .unwrap();
 
         let sys_toml = fs::read_to_string(td.join("etc/nilix/system.toml")).unwrap();
         assert!(sys_toml.contains("substrate = \"glibc-debian-trixie\""));
@@ -2533,7 +2551,8 @@ mod tests {
         .unwrap();
 
         // Case 1: No explicit `pkgs` — must still bind `kernel_sha256` to live kernel while keeping packages & existing managed_files.
-        seed_installed_declarative_state(&td, "glibc-wayland", None, "host1", &live_ksha).unwrap();
+        seed_installed_declarative_state(&td, "glibc-wayland", None, "host1", &live_ksha, true)
+            .unwrap();
         let lock_after_none =
             fs::read_to_string(td.join("var/lib/nilix/profiles/p0001/system.lock.json")).unwrap();
         assert!(lock_after_none.contains(&live_ksha));
@@ -2541,10 +2560,12 @@ mod tests {
         assert!(lock_after_none.contains("\"weston\""));
         assert!(lock_after_none.contains("/usr/bin/firefox-nilix"));
         assert!(!lock_after_none.contains("/etc/missing-file"));
+        assert!(lock_after_none.contains("\"applied_boot_cmdline_append\": [\"nilix.gui=1\"]"));
 
-        // Case 2: Explicit `pkgs = Some(["x11", "gcc"])` on an extracted Wayland payload —
-        //         must keep `p0001` truthfully describing the extracted Wayland payload with
-        //         `pending_packages_sync = true` while writing desired X11+GCC to `system.toml`.
+        // Case 2: Explicit `pkgs = Some(["x11", "gcc"])` on an extracted Wayland payload with
+        //         console boot (`wants_gui = false`) — keeps `p0001` truthfully describing the
+        //         extracted Wayland payload, flags `pending_packages_sync = true`, and records
+        //         empty `applied_boot_cmdline_append` matching the written console menu.
         let pkgs = vec!["x11".to_string(), "gcc".to_string()];
         seed_installed_declarative_state(
             &td,
@@ -2552,6 +2573,7 @@ mod tests {
             Some(&pkgs),
             "host2",
             &live_ksha,
+            false,
         )
         .unwrap();
         let lock_after_some =
@@ -2562,6 +2584,7 @@ mod tests {
         assert!(lock_after_some.contains("\"display.wayland\""));
         assert!(!lock_after_some.contains("\"display.x11\""));
         assert!(lock_after_some.contains("\"pending_packages_sync\": true"));
+        assert!(lock_after_some.contains("\"applied_boot_cmdline_append\": []"));
         assert!(lock_after_some.contains("unpinned:sha256:abc"));
         let desired_toml = fs::read_to_string(td.join("etc/nilix/system.toml")).unwrap();
         assert!(desired_toml.contains("\"display.x11\""));
@@ -2572,7 +2595,8 @@ mod tests {
             std::env::temp_dir().join(format!("nilix-install-live-sub-{}", std::process::id()));
         let _ = fs::remove_dir_all(&td_live);
         fs::create_dir_all(&td_live).unwrap();
-        seed_installed_declarative_state(&td_live, "live", None, "live-host", &live_ksha).unwrap();
+        seed_installed_declarative_state(&td_live, "live", None, "live-host", &live_ksha, false)
+            .unwrap();
         let live_toml = fs::read_to_string(td_live.join("etc/nilix/system.toml")).unwrap();
         assert!(live_toml.contains("substrate = \"nilix-minimal-live\""));
         let _ = fs::remove_dir_all(&td_live);

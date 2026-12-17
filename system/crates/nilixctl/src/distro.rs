@@ -2901,8 +2901,16 @@ fn compute_apply_plan(
             } else {
                 None
             };
+            let disk_mode = if dst.is_file() {
+                fs::metadata(&dst)
+                    .ok()
+                    .map(|m| m.permissions().mode() & 0o777)
+            } else {
+                None
+            };
+            let prev_mode = u32::from_str_radix(&pmf.mode, 8).ok();
             let (kind, note) = if pmf.strategy == "if-unmodified"
-                && disk_sha.as_deref() != Some(pmf.sha256.as_str())
+                && (disk_sha.as_deref() != Some(pmf.sha256.as_str()) || disk_mode != prev_mode)
             {
                 (
                     FileOpKind::SkipRemoveUserModified,
@@ -3652,15 +3660,20 @@ fn execute_apply(
             .map_err(|e| format!("failed writing {}: {}", cfg_dst.display(), e))?;
     }
 
-    // 6. Write new profile directory (`system.lock.json` + `system.toml` snapshot) and flip `current`.
+    // 6. Stage new profile directory (`system.lock.json` + `system.toml` snapshot)
+    //    in a temporary sibling directory, atomically rename to `pNNNN`, then flip `current`.
     fs::create_dir_all(&paths.profiles_dir)
         .map_err(|e| format!("failed creating {}: {}", paths.profiles_dir.display(), e))?;
     let new_id = next_profile_id(&paths.profiles_dir)?;
     let prof_dir = paths.profiles_dir.join(&new_id);
-    fs::create_dir(&prof_dir).map_err(|e| {
+    let tmp_dir = paths
+        .profiles_dir
+        .join(format!(".tmp-{}-{}", new_id, std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir(&tmp_dir).map_err(|e| {
         format!(
-            "failed creating profile directory {}: {}",
-            prof_dir.display(),
+            "failed creating temp profile directory {}: {}",
+            tmp_dir.display(),
             e
         )
     })?;
@@ -3676,11 +3689,36 @@ fn execute_apply(
         pending_boot_sync,
         applied_cmdline,
     );
-    write_file_synced(
-        &prof_dir.join("system.lock.json"),
-        lock.to_json_pretty().as_bytes(),
-    )?;
-    write_file_synced(&prof_dir.join("system.toml"), source_config_text.as_bytes())?;
+    let stage_res = (|| -> Result<(), String> {
+        write_file_synced(
+            &tmp_dir.join("system.lock.json"),
+            lock.to_json_pretty().as_bytes(),
+        )?;
+        write_file_synced(&tmp_dir.join("system.toml"), source_config_text.as_bytes())?;
+        // Remove any incomplete orphan directory at `prof_dir` (missing `system.lock.json`)
+        // left behind by an older crashed run before publishing the complete snapshot.
+        if prof_dir.is_dir() && !prof_dir.join("system.lock.json").is_file() {
+            fs::remove_dir_all(&prof_dir).map_err(|e| {
+                format!(
+                    "failed cleaning incomplete profile dir {}: {}",
+                    prof_dir.display(),
+                    e
+                )
+            })?;
+        }
+        fs::rename(&tmp_dir, &prof_dir).map_err(|e| {
+            format!(
+                "failed publishing profile {} -> {}: {}",
+                tmp_dir.display(),
+                prof_dir.display(),
+                e
+            )
+        })
+    })();
+    if let Err(err) = stage_res {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
     atomic_flip_current_symlink(&paths.profiles_dir, &new_id)?;
     println!(
         "Applied declarative profile {} ({} blocks)",
@@ -4066,7 +4104,10 @@ fn mutate_blocks_and_resolve(
     }
     let abi_level = paths.effective_kernel_abi_level();
     let mut merged_doc = reg.load_doc_with_extends(raw_doc, &paths.config_path, &mut seen)?;
-    let current_prof = reg.resolve_doc(merged_doc.clone(), &paths.config_path, abi_level)?;
+    // Bypass ABI ceiling when inspecting the outgoing config so users can still
+    // remove blocks exceeding a lower rolled-back kernel ABI (`block rm` recovery);
+    // the final resulting block set is strictly validated against `abi_level` below.
+    let current_prof = reg.resolve_doc(merged_doc.clone(), &paths.config_path, u64::MAX)?;
 
     for bid in add_ids.iter().chain(rm_ids.iter()) {
         if !reg.blocks.contains_key(bid) {
@@ -4548,6 +4589,21 @@ fn cmd_profile_gc(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    if !dry_run {
+        // Clean up any leftover `.tmp-*` staging directories from crashed applies.
+        if let Ok(rd) = fs::read_dir(&paths.profiles_dir) {
+            for entry in rd.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".tmp-"))
+                    && entry.path().is_dir()
+                {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
     let active = read_active_profile_id(&paths.profiles_dir);
     let ids = list_profile_ids(&paths.profiles_dir)?;
     if ids.len() <= keep_n {
@@ -5663,6 +5719,48 @@ enable = ["core.minimal"]
             live_root.to_string_lossy().to_string(),
         ];
         assert_eq!(run_apply_cli(&live_apply), 0);
+
+        // 6. Removing a block that exceeds the current kernel ABI (`app.abi14` under ABI 13)
+        //    must succeed so users can recover after rolling back to an older kernel ABI.
+        let mut add_abi14_force = vec![
+            "add".to_string(),
+            "app.abi14".to_string(),
+            "--kernel-abi".to_string(),
+            "14".to_string(),
+        ];
+        add_abi14_force.extend(common.clone());
+        assert_eq!(run_block_cli(&add_abi14_force), 0);
+        let mut rm_abi14_under_13 = vec![
+            "rm".to_string(),
+            "app.abi14".to_string(),
+            "--kernel-abi".to_string(),
+            "13".to_string(),
+        ];
+        rm_abi14_under_13.extend(common.clone());
+        assert_eq!(
+            run_block_cli(&rm_abi14_under_13),
+            0,
+            "removing a block exceeding current kernel ABI must be allowed"
+        );
+
+        // 7. Changing mode on an `if-unmodified` file preserves it on block removal.
+        let mut add_wl = vec!["add".to_string(), "display.wayland".to_string()];
+        add_wl.extend(common.clone());
+        assert_eq!(run_block_cli(&add_wl), 0);
+        let weston = root.join("etc/xdg/weston/weston.ini");
+        assert!(weston.is_file());
+        fs::set_permissions(&weston, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut rm_wl = vec!["rm".to_string(), "display.wayland".to_string()];
+        rm_wl.extend(common.clone());
+        assert_eq!(run_block_cli(&rm_wl), 0);
+        assert!(
+            weston.is_file(),
+            "mode-modified if-unmodified file must be preserved on block removal"
+        );
+        assert_eq!(
+            fs::metadata(&weston).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
