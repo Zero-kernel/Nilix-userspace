@@ -3615,10 +3615,6 @@ pub(crate) fn sync_kernel_channels(
     kernel_channel: &str,
     userspace_channel: &str,
 ) -> Result<bool, String> {
-    let idx_path = state_dir.join("index.json");
-    if !idx_path.is_file() {
-        return Ok(false);
-    }
     let _state_lock = acquire_state_lock(state_dir)?;
     let mut state = LocalKernelState::load(state_dir)?;
     let mut changed = false;

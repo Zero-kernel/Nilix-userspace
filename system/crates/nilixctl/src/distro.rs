@@ -2716,6 +2716,10 @@ fn next_profile_id(profiles_dir: &Path) -> Result<String, String> {
     Ok(format!("p{:04}", max_seq + 1))
 }
 
+fn is_direct_package_root(pkg: &LockPackage) -> bool {
+    pkg.requested_by.is_empty() || pkg.requested_by.iter().any(|r| r != "dependency")
+}
+
 fn compute_apply_plan(
     reg: &Registry,
     paths: &RuntimePaths,
@@ -2745,15 +2749,14 @@ fn compute_apply_plan(
 
     // Only treat top-level requested packages (not transitive dependency-only rows)
     // as declarative package roots so removing a block drops only packages no longer
-    // requested by any remaining block or `extra_install`.
-    let prev_pkg_roots: BTreeSet<&str> = prev_lock
+    // requested by any remaining block or `extra_install`. Also schedule installs
+    // when an existing package has a newly declared or changed version pin.
+    let prev_pkg_versions: BTreeMap<&str, &str> = prev_lock
         .map(|l| {
             l.packages
                 .iter()
-                .filter(|p| {
-                    p.requested_by.is_empty() || p.requested_by.iter().any(|r| r != "dependency")
-                })
-                .map(|p| p.name.as_str())
+                .filter(|p| is_direct_package_root(p))
+                .map(|p| (p.name.as_str(), p.version.as_str()))
                 .collect()
         })
         .unwrap_or_default();
@@ -2762,11 +2765,17 @@ fn compute_apply_plan(
     let packages_to_install: Vec<String> = target
         .packages
         .iter()
-        .filter(|p| !prev_pkg_roots.contains(p.as_str()))
+        .filter(|p| match prev_pkg_versions.get(p.as_str()) {
+            None => true,
+            Some(&prev_ver) => target
+                .package_pins
+                .get(p.as_str())
+                .is_some_and(|req_ver| prev_ver != req_ver.as_str()),
+        })
         .cloned()
         .collect();
-    let packages_to_remove: Vec<String> = prev_pkg_roots
-        .iter()
+    let packages_to_remove: Vec<String> = prev_pkg_versions
+        .keys()
         .filter(|p| !next_pkg_roots.contains(**p))
         .map(|p| (*p).to_string())
         .collect();
@@ -3067,7 +3076,15 @@ fn run_package_manager(
                         paths.root_dir.display()
                     ));
                 }
-                cmd.args(["install", "-y", "--no-install-recommends", "--"]);
+                cmd.args(["install", "-y", "--no-install-recommends"]);
+                let has_pinned_install = plan
+                    .packages_to_install
+                    .iter()
+                    .any(|p| profile.package_pins.contains_key(p));
+                if has_pinned_install {
+                    cmd.arg("--allow-downgrades");
+                }
+                cmd.arg("--");
                 for p in &plan.packages_to_install {
                     if let Some(ver) = profile.package_pins.get(p) {
                         cmd.arg(format!("{}={}", p, ver));
@@ -3083,6 +3100,43 @@ fn run_package_manager(
                 }
             }
             if !plan.packages_to_remove.is_empty() {
+                // Protect dependencies of blocks that remain enabled by marking
+                // all desired root packages manual, marking removed roots auto,
+                // and letting `apt-get autoremove` prune only unused packages.
+                if !profile.packages.is_empty() {
+                    let mut mark_man = Command::new("apt-mark");
+                    if paths.root_dir != Path::new("/") {
+                        mark_man
+                            .arg("-o")
+                            .arg(format!("Dir={}", paths.root_dir.display()));
+                    }
+                    mark_man.args(["manual", "--"]);
+                    for p in &profile.packages {
+                        mark_man.arg(p);
+                    }
+                    let st = mark_man
+                        .status()
+                        .map_err(|e| format!("failed spawning apt-mark manual: {}", e))?;
+                    if !st.success() {
+                        return Err(format!("apt-mark manual failed with status {}", st));
+                    }
+                }
+                let mut mark_auto = Command::new("apt-mark");
+                if paths.root_dir != Path::new("/") {
+                    mark_auto
+                        .arg("-o")
+                        .arg(format!("Dir={}", paths.root_dir.display()));
+                }
+                mark_auto.args(["auto", "--"]);
+                for p in &plan.packages_to_remove {
+                    mark_auto.arg(p);
+                }
+                let st = mark_auto
+                    .status()
+                    .map_err(|e| format!("failed spawning apt-mark auto: {}", e))?;
+                if !st.success() {
+                    return Err(format!("apt-mark auto failed with status {}", st));
+                }
                 let mut cmd = Command::new("apt-get");
                 cmd.env("DEBIAN_FRONTEND", "noninteractive");
                 if paths.root_dir != Path::new("/") {
@@ -3093,15 +3147,12 @@ fn run_package_manager(
                         paths.root_dir.display()
                     ));
                 }
-                cmd.args(["remove", "-y", "--"]);
-                for p in &plan.packages_to_remove {
-                    cmd.arg(p);
-                }
+                cmd.args(["autoremove", "-y"]);
                 let st = cmd
                     .status()
-                    .map_err(|e| format!("failed spawning apt-get remove: {}", e))?;
+                    .map_err(|e| format!("failed spawning apt-get autoremove: {}", e))?;
                 if !st.success() {
-                    return Err(format!("apt-get remove failed with status {}", st));
+                    return Err(format!("apt-get autoremove failed with status {}", st));
                 }
             }
         }
@@ -3215,6 +3266,41 @@ fn sync_kernel_toml(paths: &RuntimePaths, profile: &ResolvedProfile) -> Result<(
         .map_err(|e| format!("failed updating {}: {}", ktoml_path.display(), e))
 }
 
+fn resolve_active_display_launcher(profile: &ResolvedProfile) -> Option<&'static str> {
+    if profile.resolved_blocks.iter().any(|b| b == "desktop.gnome") {
+        Some("/usr/bin/start-gnome-nilix")
+    } else if profile.resolved_blocks.iter().any(|b| b == "desktop.kde") {
+        Some("/usr/bin/start-kde-nilix")
+    } else if profile
+        .resolved_blocks
+        .iter()
+        .any(|b| b == "display.wayland")
+    {
+        Some("/usr/bin/start-weston-nilix")
+    } else if profile.resolved_blocks.iter().any(|b| b == "display.x11") {
+        Some("/usr/bin/startx-nilix")
+    } else {
+        None
+    }
+}
+
+fn sync_display_launcher(paths: &RuntimePaths, profile: &ResolvedProfile) -> Result<(), String> {
+    let launcher_path = confined_root_path(&paths.root_dir, "/etc/nilix/display-launcher")?;
+    if let Some(parent) = launcher_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {}", parent.display(), e))?;
+    }
+    let body = match resolve_active_display_launcher(profile) {
+        Some(path) => format!("{}\n", path),
+        None => String::new(),
+    };
+    let tmp = launcher_path.with_file_name(".display-launcher.nilix.tmp");
+    write_file_synced(&tmp, body.as_bytes())?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+    fs::rename(&tmp, &launcher_path)
+        .map_err(|e| format!("failed updating {}: {}", launcher_path.display(), e))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_profile_lock(
     profile: &ResolvedProfile,
@@ -3222,6 +3308,7 @@ fn build_profile_lock(
     source_config_bytes: &[u8],
     paths: &RuntimePaths,
     prev_lock: Option<&ProfileLock>,
+    plan: &ApplyPlan,
     no_pkg: bool,
     pending_boot_cmdline_sync: bool,
     applied_boot_cmdline_append: Vec<String>,
@@ -3261,36 +3348,85 @@ fn build_profile_lock(
 
     // When `--no-pkg` skipped package manager execution, preserve the previously
     // applied package inventory so a subsequent ordinary `nilixctl apply` still
-    // computes and executes the deferred installs/removals.
+    // computes and executes the deferred installs/removals/pin updates.
+    // On a package no-op (`packages_to_install` and `packages_to_remove` both
+    // empty), preserve the existing resolved inventory (including transitive
+    // dependency rows and real versions) rather than stripping them.
+    let pkg_delta_empty = plan.packages_to_install.is_empty() && plan.packages_to_remove.is_empty();
     let (packages, pending_packages_sync) = if no_pkg {
         let prev_pkgs = prev_lock.map(|p| p.packages.clone()).unwrap_or_default();
-        let prev_roots: BTreeSet<&str> = prev_pkgs
-            .iter()
-            .filter(|p| {
-                p.requested_by.is_empty() || p.requested_by.iter().any(|r| r != "dependency")
-            })
-            .map(|p| p.name.as_str())
-            .collect();
-        let target_roots: BTreeSet<&str> = profile.packages.iter().map(String::as_str).collect();
-        let pending = prev_roots != target_roots;
-        (prev_pkgs, pending)
+        (prev_pkgs, !pkg_delta_empty)
+    } else if pkg_delta_empty {
+        if let Some(prev) = prev_lock {
+            let preserved = prev
+                .packages
+                .iter()
+                .map(|p| {
+                    let mut cloned = p.clone();
+                    if is_direct_package_root(p) {
+                        if let Some(req) = profile.package_requesters.get(&p.name) {
+                            cloned.requested_by = req.clone();
+                        }
+                    }
+                    cloned
+                })
+                .collect();
+            (preserved, false)
+        } else {
+            let applied: Vec<LockPackage> = profile
+                .packages
+                .iter()
+                .map(|name| LockPackage {
+                    name: name.clone(),
+                    version: profile
+                        .package_pins
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| "unpinned".to_string()),
+                    arch: profile.substrate.arch.clone(),
+                    requested_by: profile
+                        .package_requesters
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+                .collect();
+            (applied, false)
+        }
     } else {
+        let prev_by_name: BTreeMap<&str, &LockPackage> = prev_lock
+            .map(|l| l.packages.iter().map(|p| (p.name.as_str(), p)).collect())
+            .unwrap_or_default();
+        let installed_set: BTreeSet<&str> = plan
+            .packages_to_install
+            .iter()
+            .map(String::as_str)
+            .collect();
         let applied: Vec<LockPackage> = profile
             .packages
             .iter()
-            .map(|name| LockPackage {
-                name: name.clone(),
-                version: profile
-                    .package_pins
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(|| "unpinned".to_string()),
-                arch: profile.substrate.arch.clone(),
-                requested_by: profile
-                    .package_requesters
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_default(),
+            .map(|name| {
+                let (version, arch) = if let Some(pin) = profile.package_pins.get(name) {
+                    (pin.clone(), profile.substrate.arch.clone())
+                } else if !installed_set.contains(name.as_str()) {
+                    if let Some(prev_p) = prev_by_name.get(name.as_str()) {
+                        (prev_p.version.clone(), prev_p.arch.clone())
+                    } else {
+                        ("unpinned".to_string(), profile.substrate.arch.clone())
+                    }
+                } else {
+                    ("unpinned".to_string(), profile.substrate.arch.clone())
+                };
+                LockPackage {
+                    name: name.clone(),
+                    version,
+                    arch,
+                    requested_by: profile
+                        .package_requesters
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_default(),
+                }
             })
             .collect();
         (applied, false)
@@ -3365,6 +3501,17 @@ fn execute_apply(
         return Ok("dry-run".to_string());
     }
 
+    // 0. Preflight explicit `--esp` BEFORE mutating packages, overlays, or config
+    //    so an invalid or unmounted explicit ESP never leaves partial changes behind.
+    if let Some(ref explicit_esp) = paths.esp_dir {
+        if !explicit_esp.join("loader/nilix.cfg").is_file() && !explicit_esp.join("EFI").is_dir() {
+            return Err(format!(
+                "explicit --esp {} does not look like a Nilix ESP (missing loader/nilix.cfg and EFI/)",
+                explicit_esp.display()
+            ));
+        }
+    }
+
     // 1. Package convergence first (before mutating overlays, config, or profile pointer).
     if !no_pkg {
         run_package_manager(paths, target, &plan)?;
@@ -3413,7 +3560,9 @@ fn execute_apply(
         }
     }
 
-    // 3. Sync `/etc/nilix/kernel.toml`, kernel generation index channels, and boot `cmdline_append`.
+    // 3. Sync `/etc/nilix/display-launcher`, `/etc/nilix/kernel.toml`,
+    //    kernel generation index channels, and boot `cmdline_append`.
+    sync_display_launcher(paths, target)?;
     sync_kernel_toml(paths, target)?;
     kernel::sync_kernel_channels(
         &paths.gen_state_dir,
@@ -3422,14 +3571,6 @@ fn execute_apply(
     )?;
     let esp_opt = paths.effective_esp_dir();
     let esp_explicit = paths.esp_dir.is_some() || paths.root_dir != Path::new("/");
-    if let Some(ref explicit_esp) = paths.esp_dir {
-        if !explicit_esp.join("loader/nilix.cfg").is_file() && !explicit_esp.join("EFI").is_dir() {
-            return Err(format!(
-                "explicit --esp {} does not look like a Nilix ESP (missing loader/nilix.cfg and EFI/)",
-                explicit_esp.display()
-            ));
-        }
-    }
     let (pending_boot_sync, applied_cmdline) = if plan.boot_cmdline_sync_needed {
         match kernel::sync_boot_cmdline_append(
             &paths.gen_state_dir,
@@ -3490,6 +3631,7 @@ fn execute_apply(
         source_config_text.as_bytes(),
         paths,
         prev_lock.as_ref(),
+        &plan,
         no_pkg,
         pending_boot_sync,
         applied_cmdline,
@@ -4184,8 +4326,18 @@ fn cmd_profile_diff(args: &[String]) -> Result<(), String> {
         println!("  - block {}", b);
     }
 
-    let pa: BTreeSet<&str> = lock_a.packages.iter().map(|p| p.name.as_str()).collect();
-    let pb: BTreeSet<&str> = lock_b.packages.iter().map(|p| p.name.as_str()).collect();
+    let pa: BTreeSet<&str> = lock_a
+        .packages
+        .iter()
+        .filter(|p| is_direct_package_root(p))
+        .map(|p| p.name.as_str())
+        .collect();
+    let pb: BTreeSet<&str> = lock_b
+        .packages
+        .iter()
+        .filter(|p| is_direct_package_root(p))
+        .map(|p| p.name.as_str())
+        .collect();
     for p in pb.difference(&pa) {
         println!("  + pkg   {}", p);
     }
@@ -4961,6 +5113,212 @@ enable = ["core.base", "core.nilix-suite"]
             gen_idx2.contains("\"channel\": \"stable\""),
             "generations/index.json did not update channel to stable:\n{}",
             gen_idx2
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_round2_audit_esp_preflight_fresh_channel_launcher_pins_and_noop_diff() {
+        let base = temp_dir("audit-r2");
+        let reg_dir = build_test_registry(&base);
+        // Add a block that pins `bash` (already requested by core.base) to a specific version.
+        write_file(
+            &reg_dir.join("blocks/app.pinbash.toml"),
+            r#"schema_version = 1
+[block]
+id = "app.pinbash"
+category = "app"
+summary = "Pin bash version"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+min_kernel_abi = 12
+requires = ["core.base"]
+[packages.glibc-debian-trixie]
+install = ["bash"]
+[packages.glibc-debian-trixie.pin]
+bash = "5.2.37-1"
+"#,
+        );
+        // Add a display.x11 block to test active display-launcher switching.
+        write_file(
+            &reg_dir.join("blocks/display.x11.toml"),
+            r#"schema_version = 1
+[block]
+id = "display.x11"
+category = "display"
+summary = "X11"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+min_kernel_abi = 13
+requires = ["core.base", "core.nilix-suite"]
+[packages.glibc-debian-trixie]
+install = ["xserver-xorg-core"]
+[boot]
+cmdline_append = ["nilix.gui=1"]
+"#,
+        );
+
+        let root = base.join("rootfs");
+        fs::create_dir_all(&root).unwrap();
+        // Seed p0001 with direct roots + transitive dependency row (`libapt-pkg7.0`).
+        write_file(
+            &root.join("etc/nilix/system.toml"),
+            r#"schema_version = 1
+[meta]
+name = "r2-box"
+[kernel]
+channel = "stable"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["core.base", "core.nilix-suite"]
+"#,
+        );
+        write_file(
+            &root.join("var/lib/nilix/profiles/p0001/system.lock.json"),
+            r#"{
+  "schema_version": 1,
+  "profile_id": "p0001",
+  "created_at": "2026-12-01T00:00:00Z",
+  "source_config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "kernel": {
+    "generation_id": "g0001",
+    "channel": "rolling",
+    "version": "1.6.0",
+    "kernel_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "kernel_abi_level": 14
+  },
+  "userspace": {
+    "substrate": "glibc-debian-trixie",
+    "channel": "verified",
+    "snapshot": "unpinned",
+    "resolved_blocks": ["core.base", "core.nilix-suite"],
+    "packages": [
+      {"name": "bash", "version": "5.2.21-1", "arch": "amd64", "requested_by": ["core.base"]},
+      {"name": "coreutils", "version": "9.5-1", "arch": "amd64", "requested_by": ["core.base"]},
+      {"name": "libapt-pkg7.0", "version": "3.0.0", "arch": "amd64", "requested_by": ["dependency"]}
+    ],
+    "managed_files": [],
+    "enabled_services": ["network", "firewall"]
+  }
+}"#,
+        );
+        symlink("p0001", root.join("var/lib/nilix/profiles/current")).unwrap();
+
+        let common = vec![
+            "--registry".to_string(),
+            reg_dir.to_string_lossy().to_string(),
+            "--root".to_string(),
+            root.to_string_lossy().to_string(),
+        ];
+
+        // 1. Fresh install with NO `generations/index.json`: no-op package apply with
+        //    `[kernel].channel = "stable"` must persist `generations/index.json` with `"stable"`
+        //    AND preserve `libapt-pkg7.0` dependency row in p0002!
+        assert_eq!(run_apply_cli(&common), 0);
+        let gen_idx =
+            fs::read_to_string(root.join("var/lib/nilix/generations/index.json")).unwrap();
+        assert!(
+            gen_idx.contains("\"channel\": \"stable\""),
+            "fresh install channel change was not persisted:\n{}",
+            gen_idx
+        );
+        let lock2 =
+            ProfileLock::load(&root.join("var/lib/nilix/profiles/p0002/system.lock.json")).unwrap();
+        assert!(
+            lock2.packages.iter().any(|p| p.name == "libapt-pkg7.0"),
+            "no-op apply dropped dependency row from lock"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/nilix/display-launcher")).unwrap(),
+            ""
+        );
+
+        // 2. Explicit invalid/unmounted `--esp` must fail BEFORE mutating overlays!
+        let bad_esp = base.join("empty-esp");
+        fs::create_dir_all(&bad_esp).unwrap();
+        let mut bad_add = vec![
+            "add".to_string(),
+            "display.wayland".to_string(),
+            "--no-pkg".to_string(),
+            "--esp".to_string(),
+            bad_esp.to_string_lossy().to_string(),
+        ];
+        bad_add.extend(common.clone());
+        assert_ne!(run_block_cli(&bad_add), 0);
+        assert!(
+            !root.join("etc/xdg/weston/weston.ini").exists(),
+            "overlay was mutated despite invalid explicit --esp"
+        );
+
+        // 3. Switch display.wayland -> display.x11 and verify `/etc/nilix/display-launcher` updates.
+        let mut add_wl = vec![
+            "add".to_string(),
+            "display.wayland".to_string(),
+            "--no-pkg".to_string(),
+        ];
+        add_wl.extend(common.clone());
+        assert_eq!(run_block_cli(&add_wl), 0);
+        assert_eq!(
+            fs::read_to_string(root.join("etc/nilix/display-launcher")).unwrap(),
+            "/usr/bin/start-weston-nilix\n"
+        );
+        let mut rm_wl = vec![
+            "rm".to_string(),
+            "display.wayland".to_string(),
+            "--no-pkg".to_string(),
+        ];
+        rm_wl.extend(common.clone());
+        assert_eq!(run_block_cli(&rm_wl), 0);
+        let mut add_x11 = vec![
+            "add".to_string(),
+            "display.x11".to_string(),
+            "--no-pkg".to_string(),
+        ];
+        add_x11.extend(common.clone());
+        assert_eq!(run_block_cli(&add_x11), 0);
+        assert_eq!(
+            fs::read_to_string(root.join("etc/nilix/display-launcher")).unwrap(),
+            "/usr/bin/startx-nilix\n"
+        );
+
+        // 4. Adding `app.pinbash` (which pins already-requested `bash` to `5.2.37-1`)
+        //    under `--no-pkg` must mark `pending_packages_sync = true`, NOT record `5.2.37-1`,
+        //    and schedule `bash` in `compute_apply_plan`!
+        let mut add_pin = vec![
+            "add".to_string(),
+            "app.pinbash".to_string(),
+            "--no-pkg".to_string(),
+        ];
+        add_pin.extend(common.clone());
+        assert_eq!(run_block_cli(&add_pin), 0);
+        let active_lock = read_active_lock(&root.join("var/lib/nilix/profiles"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            active_lock.pending_packages_sync,
+            "pin mismatch on existing package must set pending_packages_sync under --no-pkg"
+        );
+        let bash_entry = active_lock
+            .packages
+            .iter()
+            .find(|p| p.name == "bash")
+            .unwrap();
+        assert_eq!(bash_entry.version, "5.2.21-1");
+        let reg = Registry::load(&reg_dir).unwrap();
+        let mut paths = RuntimePaths::defaults();
+        paths.registry_dir = reg_dir.clone();
+        paths.root_dir = root.clone();
+        paths.config_path = root.join("etc/nilix/system.toml");
+        paths.profiles_dir = root.join("var/lib/nilix/profiles");
+        paths.gen_state_dir = root.join("var/lib/nilix/generations");
+        let target_prof = reg.resolve_config_file(&paths.config_path, 14).unwrap();
+        let plan = compute_apply_plan(&reg, &paths, Some(&active_lock), &target_prof).unwrap();
+        assert!(
+            plan.packages_to_install.contains(&"bash".to_string()),
+            "pinned package version mismatch must schedule bash in packages_to_install: {:?}",
+            plan.packages_to_install
         );
 
         let _ = fs::remove_dir_all(&base);
