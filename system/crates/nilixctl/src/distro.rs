@@ -31,7 +31,7 @@ const VALID_CATEGORIES: &[&str] = &[
     "core", "display", "desktop", "dev", "app", "service", "toolkit",
 ];
 const VALID_LIBCS: &[&str] = &["glibc", "musl"];
-const VALID_PKG_MANAGERS: &[&str] = &["deb", "apk"];
+const VALID_PKG_MANAGERS: &[&str] = &["deb", "apk", "none"];
 const VALID_STRATEGIES: &[&str] = &["overwrite", "if-unmodified", "create-only"];
 const VALID_KERNEL_CHANNELS: &[&str] = &["stable", "rolling", "nightly", "pinned"];
 const VALID_USERSPACE_CHANNELS: &[&str] = &["verified", "bleeding"];
@@ -2523,7 +2523,7 @@ struct RuntimePaths {
     profiles_dir: PathBuf,
     gen_state_dir: PathBuf,
     esp_dir: Option<PathBuf>,
-    kernel_abi_level: u64,
+    kernel_abi_level: Option<u64>,
     socket_path: PathBuf,
 }
 
@@ -2536,9 +2536,25 @@ impl RuntimePaths {
             profiles_dir: PathBuf::from(DEFAULT_PROFILES_DIR),
             gen_state_dir: PathBuf::from(DEFAULT_GEN_STATE_DIR),
             esp_dir: None,
-            kernel_abi_level: DEFAULT_KERNEL_ABI_LEVEL,
+            kernel_abi_level: None,
             socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
         }
+    }
+
+    /// Resolve the active target kernel ABI level for block validation:
+    /// explicit `--kernel-abi` override -> active generation in `generations/index.json`
+    /// -> active profile lock -> default fallback (14).
+    fn effective_kernel_abi_level(&self) -> u64 {
+        if let Some(explicit) = self.kernel_abi_level {
+            return explicit;
+        }
+        if let Some(info) = kernel::read_active_kernel_info(&self.gen_state_dir) {
+            return info.kernel_abi_level;
+        }
+        if let Ok(Some(lock)) = read_active_lock(&self.profiles_dir) {
+            return lock.kernel_abi_level;
+        }
+        DEFAULT_KERNEL_ABI_LEVEL
     }
 
     fn effective_esp_dir(&self) -> Option<PathBuf> {
@@ -2803,6 +2819,13 @@ fn compute_apply_plan(
         } else {
             None
         };
+        let disk_mode = if dst.is_file() {
+            fs::metadata(&dst)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777)
+        } else {
+            None
+        };
         let prev_mf = prev_files.get(mf.target.as_str()).copied();
 
         let (kind, note) = if !exists {
@@ -2810,7 +2833,8 @@ fn compute_apply_plan(
                 FileOpKind::Create,
                 format!("from {} ({})", mf.owner_block, mf.mode),
             )
-        } else if disk_sha.as_deref() == Some(mf.sha256.as_str()) {
+        } else if disk_sha.as_deref() == Some(mf.sha256.as_str()) && disk_mode == Some(mf.mode_bits)
+        {
             (FileOpKind::Unchanged, "matches baseline".to_string())
         } else {
             match mf.strategy.as_str() {
@@ -2818,14 +2842,24 @@ fn compute_apply_plan(
                     FileOpKind::SkipCreateOnly,
                     "existing file preserved (create-only)".to_string(),
                 ),
-                "overwrite" => (
-                    FileOpKind::Update,
-                    format!("overwrite from {}", mf.owner_block),
-                ),
+                "overwrite" => {
+                    let msg = if disk_sha.as_deref() == Some(mf.sha256.as_str()) {
+                        format!(
+                            "restore mode {} (was {:04o}) from {}",
+                            mf.mode,
+                            disk_mode.unwrap_or(0),
+                            mf.owner_block
+                        )
+                    } else {
+                        format!("overwrite from {}", mf.owner_block)
+                    };
+                    (FileOpKind::Update, msg)
+                }
                 _ => {
-                    // `if-unmodified`: update only if disk still matches previous lock baseline.
+                    // `if-unmodified`: update only if both bytes and mode still match previous lock baseline.
                     if let (Some(pmf), Some(cur_sha)) = (prev_mf, disk_sha.as_deref()) {
-                        if cur_sha == pmf.sha256 {
+                        let prev_mode = u32::from_str_radix(&pmf.mode, 8).ok();
+                        if cur_sha == pmf.sha256 && disk_mode == prev_mode {
                             (
                                 FileOpKind::Update,
                                 format!("unmodified baseline updated by {}", mf.owner_block),
@@ -3194,6 +3228,12 @@ fn run_package_manager(
                 }
             }
         }
+        "none" => {
+            return Err(format!(
+                "substrate {:?} has no package manager (pkg_manager = \"none\"); cannot install/remove external packages",
+                profile.substrate.id
+            ));
+        }
         other => return Err(format!("unsupported pkg_manager {:?}", other)),
     }
     Ok(())
@@ -3332,7 +3372,7 @@ fn build_profile_lock(
                 "g0001".to_string(),
                 "0.0.0-local".to_string(),
                 String::new(),
-                paths.kernel_abi_level,
+                paths.effective_kernel_abi_level(),
             ),
         },
     };
@@ -3501,15 +3541,10 @@ fn execute_apply(
         return Ok("dry-run".to_string());
     }
 
-    // 0. Preflight explicit `--esp` BEFORE mutating packages, overlays, or config
-    //    so an invalid or unmounted explicit ESP never leaves partial changes behind.
+    // 0. Preflight explicit `--esp` layout AND writability BEFORE mutating packages,
+    //    overlays, or config so a read-only/invalid explicit ESP never leaves partial changes.
     if let Some(ref explicit_esp) = paths.esp_dir {
-        if !explicit_esp.join("loader/nilix.cfg").is_file() && !explicit_esp.join("EFI").is_dir() {
-            return Err(format!(
-                "explicit --esp {} does not look like a Nilix ESP (missing loader/nilix.cfg and EFI/)",
-                explicit_esp.display()
-            ));
-        }
+        kernel::preflight_esp_writable(explicit_esp, true)?;
     }
 
     // 1. Package convergence first (before mutating overlays, config, or profile pointer).
@@ -3622,8 +3657,13 @@ fn execute_apply(
         .map_err(|e| format!("failed creating {}: {}", paths.profiles_dir.display(), e))?;
     let new_id = next_profile_id(&paths.profiles_dir)?;
     let prof_dir = paths.profiles_dir.join(&new_id);
-    fs::create_dir_all(&prof_dir)
-        .map_err(|e| format!("failed creating {}: {}", prof_dir.display(), e))?;
+    fs::create_dir(&prof_dir).map_err(|e| {
+        format!(
+            "failed creating profile directory {}: {}",
+            prof_dir.display(),
+            e
+        )
+    })?;
 
     let lock = build_profile_lock(
         target,
@@ -3727,9 +3767,10 @@ fn parse_common_flags(args: &[String]) -> Result<ParsedCliFlags, String> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| "--kernel-abi requires an integer".to_string())?;
-                paths.kernel_abi_level = v
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --kernel-abi {:?}", v))?;
+                paths.kernel_abi_level = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --kernel-abi {:?}", v))?,
+                );
             }
             "--keep" => {
                 i += 1;
@@ -3894,33 +3935,58 @@ fn cmd_block_list(args: &[String]) -> Result<(), String> {
     } = parse_common_flags(args)?;
     let installed_only = pos.iter().any(|p| p == "--installed");
     let reg = Registry::load(&paths.registry_dir)?;
-    let active = if paths.config_path.is_file() {
-        reg.resolve_config_file(&paths.config_path, paths.kernel_abi_level)
-            .ok()
+    let abi_level = paths.effective_kernel_abi_level();
+    let active_lock = read_active_lock(&paths.profiles_dir)?;
+    let desired = if paths.config_path.is_file() {
+        reg.resolve_config_file(&paths.config_path, abi_level).ok()
     } else {
         None
     };
 
-    println!("{:<20} {:<10} {:<10} SUMMARY", "BLOCK", "CATEGORY", "STATE");
+    let installed_set: BTreeSet<&str> = active_lock
+        .as_ref()
+        .map(|l| l.resolved_blocks.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let desired_set: BTreeSet<&str> = desired
+        .as_ref()
+        .map(|p| p.resolved_blocks.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let substrate_id: Option<&str> = active_lock
+        .as_ref()
+        .map(|l| l.substrate.as_str())
+        .or_else(|| desired.as_ref().map(|p| p.substrate.id.as_str()));
+
+    println!("{:<20} {:<10} {:<12} SUMMARY", "BLOCK", "CATEGORY", "STATE");
     for blk in reg.blocks.values() {
-        let state = if let Some(ref prof) = active {
-            if prof.resolved_blocks.contains(&blk.id) {
-                "enabled"
-            } else if prof.disabled_blocks.contains(&blk.id) {
-                "disabled"
-            } else if blk.substrates.contains(&prof.substrate.id) {
-                "available"
+        let is_installed = installed_set.contains(blk.id.as_str());
+        let is_desired = desired_set.contains(blk.id.as_str());
+        if installed_only && !is_installed {
+            continue;
+        }
+        let state = if is_installed {
+            if desired.is_some() && !is_desired {
+                "pending-rm"
             } else {
-                "n/a"
+                "installed"
             }
+        } else if is_desired {
+            if active_lock.is_some() {
+                "pending-add"
+            } else {
+                "enabled"
+            }
+        } else if desired
+            .as_ref()
+            .is_some_and(|p| p.disabled_blocks.contains(&blk.id))
+        {
+            "disabled"
+        } else if substrate_id.is_some_and(|sub| !blk.substrates.iter().any(|s| s == sub)) {
+            "n/a"
         } else {
             "available"
         };
-        if installed_only && state != "enabled" {
-            continue;
-        }
         println!(
-            "{:<20} {:<10} {:<10} {}",
+            "{:<20} {:<10} {:<12} {}",
             blk.id, blk.category, state, blk.summary
         );
     }
@@ -3998,12 +4064,9 @@ fn mutate_blocks_and_resolve(
     if let Ok(canon) = fs::canonicalize(&paths.config_path) {
         seen.insert(canon);
     }
+    let abi_level = paths.effective_kernel_abi_level();
     let mut merged_doc = reg.load_doc_with_extends(raw_doc, &paths.config_path, &mut seen)?;
-    let current_prof = reg.resolve_doc(
-        merged_doc.clone(),
-        &paths.config_path,
-        paths.kernel_abi_level,
-    )?;
+    let current_prof = reg.resolve_doc(merged_doc.clone(), &paths.config_path, abi_level)?;
 
     for bid in add_ids.iter().chain(rm_ids.iter()) {
         if !reg.blocks.contains_key(bid) {
@@ -4025,8 +4088,11 @@ fn mutate_blocks_and_resolve(
             enable.push(bid.clone());
         }
     }
+    // Remove all requested IDs first so multi-block removals (e.g. `dev.gcc dev.rust`)
+    // are validated against the final remaining set rather than order-dependently.
+    let rm_set: BTreeSet<&str> = rm_ids.iter().map(String::as_str).collect();
+    enable.retain(|e| !rm_set.contains(e.as_str()));
     for bid in rm_ids {
-        enable.retain(|e| e != bid);
         let mut dependents = Vec::new();
         for other in &enable {
             if let Some(blk) = reg.blocks.get(other) {
@@ -4065,9 +4131,13 @@ fn mutate_blocks_and_resolve(
     );
     merged_doc.insert("blocks".to_string(), TomlVal::Table(blk_tbl));
 
-    let next_prof = reg.resolve_doc(merged_doc, &paths.config_path, paths.kernel_abi_level)?;
+    let next_prof = reg.resolve_doc(merged_doc, &paths.config_path, abi_level)?;
     let rendered = render_system_toml(&next_prof);
     Ok((next_prof, rendered))
+}
+
+fn acquire_profiles_lock(profiles_dir: &Path) -> Result<kernel::DirLockGuard, String> {
+    kernel::acquire_dir_lock(profiles_dir, ".nilix-profiles.lock")
 }
 
 fn cmd_block_add(args: &[String]) -> Result<(), String> {
@@ -4082,6 +4152,11 @@ fn cmd_block_add(args: &[String]) -> Result<(), String> {
     if pos.is_empty() {
         return Err("block add requires at least one <block-id>".to_string());
     }
+    let _profiles_lock = if !dry_run {
+        Some(acquire_profiles_lock(&paths.profiles_dir)?)
+    } else {
+        None
+    };
     let reg = Registry::load(&paths.registry_dir)?;
     let (next_prof, rendered) = mutate_blocks_and_resolve(&reg, &paths, &pos, &[])?;
 
@@ -4131,6 +4206,11 @@ fn cmd_block_rm(args: &[String]) -> Result<(), String> {
     if pos.is_empty() {
         return Err("block rm requires at least one <block-id>".to_string());
     }
+    let _profiles_lock = if !dry_run {
+        Some(acquire_profiles_lock(&paths.profiles_dir)?)
+    } else {
+        None
+    };
     let reg = Registry::load(&paths.registry_dir)?;
     let (next_prof, rendered) = mutate_blocks_and_resolve(&reg, &paths, &[], &pos)?;
 
@@ -4179,10 +4259,15 @@ fn cmd_apply(args: &[String]) -> Result<(), String> {
     if !pos.is_empty() {
         return Err(format!("unexpected positional arguments: {:?}", pos));
     }
+    let _profiles_lock = if !dry_run {
+        Some(acquire_profiles_lock(&paths.profiles_dir)?)
+    } else {
+        None
+    };
     let reg = Registry::load(&paths.registry_dir)?;
     let raw_text = fs::read_to_string(&paths.config_path)
         .map_err(|e| format!("failed reading {}: {}", paths.config_path.display(), e))?;
-    let target = reg.resolve_config_file(&paths.config_path, paths.kernel_abi_level)?;
+    let target = reg.resolve_config_file(&paths.config_path, paths.effective_kernel_abi_level())?;
     let _ = execute_apply(&reg, &paths, &target, &raw_text, None, dry_run, no_pkg)?;
     Ok(())
 }
@@ -4256,11 +4341,23 @@ fn cmd_profile_status(args: &[String]) -> Result<(), String> {
             println!("  drift [missing]  {}", mf.target);
         } else {
             let cur = sha256_file_hex(&dst)?;
-            if cur == mf.sha256 {
+            let cur_mode = fs::metadata(&dst)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777);
+            let want_mode = u32::from_str_radix(&mf.mode, 8).ok();
+            if cur == mf.sha256 && cur_mode == want_mode {
                 clean += 1;
-            } else {
+            } else if cur != mf.sha256 {
                 modified += 1;
                 println!("  drift [modified] {}", mf.target);
+            } else {
+                modified += 1;
+                println!(
+                    "  drift [mode {:04o} != {}] {}",
+                    cur_mode.unwrap_or(0),
+                    mf.mode,
+                    mf.target
+                );
             }
         }
     }
@@ -4378,6 +4475,11 @@ fn cmd_profile_rollback(args: &[String]) -> Result<(), String> {
         no_pkg,
         ..
     } = parse_common_flags(args)?;
+    let _profiles_lock = if !dry_run {
+        Some(acquire_profiles_lock(&paths.profiles_dir)?)
+    } else {
+        None
+    };
     let active = read_active_profile_id(&paths.profiles_dir);
     let ids = list_profile_ids(&paths.profiles_dir)?;
     let target_id = match pos.first() {
@@ -4415,7 +4517,11 @@ fn cmd_profile_rollback(args: &[String]) -> Result<(), String> {
 
     let reg = Registry::load(&paths.registry_dir)?;
     let raw_doc = parse_toml(&toml_text).map_err(|e| format!("{}: {}", target_id, e))?;
-    let target_prof = reg.resolve_doc(raw_doc, &saved_toml_path, paths.kernel_abi_level)?;
+    let target_prof = reg.resolve_doc(
+        raw_doc,
+        &saved_toml_path,
+        paths.effective_kernel_abi_level(),
+    )?;
 
     println!("Rolling back to profile {}...", target_id);
     let _ = execute_apply(
@@ -4437,6 +4543,11 @@ fn cmd_profile_gc(args: &[String]) -> Result<(), String> {
         keep_n,
         ..
     } = parse_common_flags(args)?;
+    let _profiles_lock = if !dry_run {
+        Some(acquire_profiles_lock(&paths.profiles_dir)?)
+    } else {
+        None
+    };
     let active = read_active_profile_id(&paths.profiles_dir);
     let ids = list_profile_ids(&paths.profiles_dir)?;
     if ids.len() <= keep_n {
@@ -5320,6 +5431,238 @@ enable = ["core.base", "core.nilix-suite"]
             "pinned package version mismatch must schedule bash in packages_to_install: {:?}",
             plan.packages_to_install
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_round3_audit_ro_esp_abi_mode_drift_multi_rm_and_minimal_live() {
+        let base = temp_dir("audit-r3");
+        let reg_dir = build_test_registry(&base);
+        // Add `nilix-minimal-live` substrate (`pkg_manager = "none"`) and dev.gcc/dev.rust pair.
+        write_file(
+            &reg_dir.join("substrates/nilix-minimal-live.toml"),
+            r#"schema_version = 1
+[substrate]
+id = "nilix-minimal-live"
+display_name = "Nilix Minimal Live"
+libc = "musl"
+pkg_manager = "none"
+arch = "x86_64"
+[upstream]
+mirror = "https://github.com/Zero-kernel/Nilix"
+suite = "live"
+verified_snapshot = "self-contained"
+"#,
+        );
+        write_file(
+            &reg_dir.join("blocks/dev.gcc.toml"),
+            r#"schema_version = 1
+[block]
+id = "dev.gcc"
+category = "dev"
+summary = "GCC"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+min_kernel_abi = 12
+requires = ["core.base"]
+[packages.glibc-debian-trixie]
+install = ["gcc"]
+"#,
+        );
+        write_file(
+            &reg_dir.join("blocks/dev.rust.toml"),
+            r#"schema_version = 1
+[block]
+id = "dev.rust"
+category = "dev"
+summary = "Rust"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+min_kernel_abi = 12
+requires = ["core.base", "dev.gcc"]
+[packages.glibc-debian-trixie]
+install = ["rustc"]
+"#,
+        );
+        write_file(
+            &reg_dir.join("blocks/core.nilix-suite.toml"),
+            r#"schema_version = 1
+[block]
+id = "core.nilix-suite"
+category = "core"
+summary = "Nilix suite"
+[compatibility]
+substrates = ["glibc-debian-trixie", "musl-alpine-3.22", "nilix-minimal-live"]
+min_kernel_abi = 12
+requires = ["core.base"]
+[services]
+enable = ["network", "firewall"]
+"#,
+        );
+        write_file(
+            &reg_dir.join("blocks/desktop.apps.toml"),
+            &fs::read_to_string(reg_dir.join("blocks/desktop.apps.toml"))
+                .unwrap()
+                .replace("min_kernel_abi = 14", "min_kernel_abi = 13"),
+        );
+        write_file(
+            &reg_dir.join("blocks/app.abi14.toml"),
+            r#"schema_version = 1
+[block]
+id = "app.abi14"
+category = "app"
+summary = "Needs ABI 14"
+[compatibility]
+substrates = ["glibc-debian-trixie"]
+min_kernel_abi = 14
+requires = ["core.base"]
+"#,
+        );
+
+        let root = base.join("rootfs");
+        fs::create_dir_all(&root).unwrap();
+        // 1. Dynamic target kernel ABI from `generations/index.json` (ABI 13) rejects `app.abi14`.
+        write_file(
+            &root.join("var/lib/nilix/generations/index.json"),
+            r#"{
+  "schema_version": 1,
+  "channel": "rolling",
+  "userspace_channel": "verified",
+  "last_sequence": 1,
+  "next_gen_seq": 2,
+  "root_partuuid": "11111111-2222-3333-4444-555555555555",
+  "base_cmdline": "console=ttyS0 selftest=0 init=/mnt/sbin/nilix-init",
+  "timeout_secs": 3,
+  "generations": [
+    {
+      "id": "g0001",
+      "seq": 1,
+      "version": "1.5.0",
+      "channel": "rolling",
+      "role": "known-good",
+      "kernel_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bootinfo_version": 3,
+      "kernel_abi_level": 13,
+      "tries": 0,
+      "pinned": false,
+      "published_at": "2026-12-01T00:00:00Z"
+    }
+  ]
+}"#,
+        );
+        write_file(
+            &root.join("etc/nilix/system.toml"),
+            r#"schema_version = 1
+[meta]
+name = "r3-box"
+[userspace]
+substrate = "glibc-debian-trixie"
+[blocks]
+enable = ["core.base", "core.nilix-suite", "desktop.apps", "dev.gcc", "dev.rust"]
+"#,
+        );
+        let common = vec![
+            "--registry".to_string(),
+            reg_dir.to_string_lossy().to_string(),
+            "--root".to_string(),
+            root.to_string_lossy().to_string(),
+            "--no-pkg".to_string(),
+        ];
+        assert_eq!(run_apply_cli(&common), 0);
+
+        // ABI 13 active generation rejects ABI 14 block without explicit `--kernel-abi`.
+        let mut add_abi14 = vec!["add".to_string(), "app.abi14".to_string()];
+        add_abi14.extend(common.clone());
+        assert_ne!(run_block_cli(&add_abi14), 0);
+
+        // 2. Mode drift on `overwrite` file (`/usr/bin/firefox-nilix`, declared `0755`):
+        //    chmod to `0644` -> `apply` detects mode drift and restores `0755`!
+        let ff = root.join("usr/bin/firefox-nilix");
+        assert_eq!(
+            fs::metadata(&ff).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        fs::set_permissions(&ff, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(run_apply_cli(&common), 0);
+        assert_eq!(
+            fs::metadata(&ff).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "overwrite file mode drift was not restored"
+        );
+
+        // 3. Multi-block removal `dev.gcc dev.rust` (dependency before dependent!) succeeds.
+        let mut multi_rm = vec![
+            "rm".to_string(),
+            "dev.gcc".to_string(),
+            "dev.rust".to_string(),
+        ];
+        multi_rm.extend(common.clone());
+        assert_eq!(run_block_cli(&multi_rm), 0);
+        let after_rm = fs::read_to_string(root.join("etc/nilix/system.toml")).unwrap();
+        assert!(!after_rm.contains("dev.gcc"));
+        assert!(!after_rm.contains("dev.rust"));
+
+        // 4. Read-only explicit `--esp` fails BEFORE mutating overlays!
+        let ro_esp = base.join("ro-esp");
+        fs::create_dir_all(ro_esp.join("loader")).unwrap();
+        write_file(&ro_esp.join("loader/nilix.cfg"), "schema 2\n");
+        fs::set_permissions(ro_esp.join("loader"), fs::Permissions::from_mode(0o555)).unwrap();
+        let mut add_wl_ro = vec![
+            "add".to_string(),
+            "display.wayland".to_string(),
+            "--esp".to_string(),
+            ro_esp.to_string_lossy().to_string(),
+        ];
+        add_wl_ro.extend(common.clone());
+        let rc_ro = run_block_cli(&add_wl_ro);
+        // Restore permissions before cleanup even if test fails.
+        let _ = fs::set_permissions(ro_esp.join("loader"), fs::Permissions::from_mode(0o755));
+        // Only assert failure when not running as root (root bypasses 0555 DAC bits).
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        if unsafe { geteuid() } != 0 {
+            assert_ne!(rc_ro, 0, "read-only explicit --esp must fail preflight");
+            assert!(
+                !root.join("etc/xdg/weston/weston.ini").exists(),
+                "overlay was created despite read-only explicit --esp"
+            );
+        }
+
+        // 5. `pkg_manager = "none"` (`nilix-minimal-live`) succeeds on apply with zero packages.
+        let live_root = base.join("live-root");
+        fs::create_dir_all(&live_root).unwrap();
+        write_file(
+            &reg_dir.join("blocks/core.minimal.toml"),
+            r#"schema_version = 1
+[block]
+id = "core.minimal"
+category = "core"
+summary = "Minimal live"
+[compatibility]
+substrates = ["nilix-minimal-live"]
+min_kernel_abi = 12
+"#,
+        );
+        write_file(
+            &live_root.join("etc/nilix/system.toml"),
+            r#"schema_version = 1
+[meta]
+name = "live"
+[userspace]
+substrate = "nilix-minimal-live"
+[blocks]
+enable = ["core.minimal"]
+"#,
+        );
+        let live_apply = vec![
+            "--registry".to_string(),
+            reg_dir.to_string_lossy().to_string(),
+            "--root".to_string(),
+            live_root.to_string_lossy().to_string(),
+        ];
+        assert_eq!(run_apply_cli(&live_apply), 0);
 
         let _ = fs::remove_dir_all(&base);
     }

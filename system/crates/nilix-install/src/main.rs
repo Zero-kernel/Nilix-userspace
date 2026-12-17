@@ -1752,11 +1752,18 @@ fn push_unique_block(blocks: &mut Vec<&'static str>, bid: &'static str) {
 }
 
 fn declarative_blocks_for_install(
+    target: &Path,
     effective_edition: &str,
     pkgs: Option<&[String]>,
 ) -> (&'static str, Vec<&'static str>) {
     if effective_edition == "live" {
-        return ("musl-alpine-3.22", vec!["core.base", "core.nilix-suite"]);
+        let has_apk = target.join("sbin/apk").is_file() || target.join("usr/bin/apk").is_file();
+        let sub = if has_apk {
+            "musl-alpine-3.22"
+        } else {
+            "nilix-minimal-live"
+        };
+        return (sub, vec!["core.base", "core.nilix-suite"]);
     }
     let mut blocks = vec!["core.base", "core.nilix-suite"];
     if let Some(list) = pkgs {
@@ -2179,9 +2186,10 @@ fn seed_installed_declarative_state(
         target,
         "usr/share/nilix/registry",
     )?;
-    let (substrate, blocks) = declarative_blocks_for_install(effective_edition, pkgs);
+    let (substrate, blocks) = declarative_blocks_for_install(target, effective_edition, pkgs);
     let sys_toml_path = target.join("etc/nilix/system.toml");
     let lock_path = target.join("var/lib/nilix/profiles/p0001/system.lock.json");
+    let orig_sys_toml_bytes = fs::read(&sys_toml_path).ok();
 
     let need_write_toml = !sys_toml_path.is_file() || pkgs.is_some();
     if need_write_toml {
@@ -2192,28 +2200,48 @@ fn seed_installed_declarative_state(
 
     let final_toml_bytes = fs::read(&sys_toml_path)
         .map_err(|e| format!("failed reading {}: {}", sys_toml_path.display(), e))?;
-    write_regular_file_confined(
-        target,
-        "var/lib/nilix/profiles/p0001/system.toml",
-        &final_toml_bytes,
-        0o644,
-    )?;
-
-    let mut src_hasher = crate::sha256::Sha256::new();
-    src_hasher.update(&final_toml_bytes);
-    let src_sha = src_hasher.finalize_hex();
     let live_version = read_live_version_id("/etc/os-release");
 
-    // Preserve any existing tarball lock inventory (`packages`, `managed_files`,
-    // `snapshot`, `enabled_services`) while ALWAYS binding `source_config_sha256`,
-    // `kernel.kernel_sha256`, and `kernel.version` to the actually installed system.
+    // Preserve any existing tarball lock inventory (`resolved_blocks`, `packages`,
+    // `managed_files`, `snapshot`, `enabled_services`) so `p0001` truthfully reflects
+    // the extracted payload, while ALWAYS binding `kernel.kernel_sha256` and
+    // `kernel.version` to the live kernel written to the ESP. When explicit `pkgs`
+    // differ from the extracted payload's blocks, keep `p0001` describing the actual
+    // payload and flag `pending_packages_sync = true` so `nilixctl apply` converges.
     let existing_lock = fs::read_to_string(&lock_path)
         .ok()
         .and_then(|raw| MiniJson::parse(&raw));
 
-    let final_lock = if let Some(mut doc @ MiniJson::Obj(_)) = existing_lock {
+    let (p0001_toml_bytes, final_lock) = if let Some(mut doc @ MiniJson::Obj(_)) = existing_lock {
+        let existing_blocks: Vec<String> = doc
+            .obj_get("userspace")
+            .and_then(|u| u.obj_get("resolved_blocks"))
+            .and_then(|v| match v {
+                MiniJson::Arr(arr) => Some(
+                    arr.iter()
+                        .filter_map(MiniJson::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let req_set: std::collections::BTreeSet<&str> = blocks.iter().copied().collect();
+        let ext_set: std::collections::BTreeSet<&str> =
+            existing_blocks.iter().map(String::as_str).collect();
+        let payload_differs = pkgs.is_some() && !existing_blocks.is_empty() && req_set != ext_set;
+
+        let p0001_toml = if payload_differs {
+            orig_sys_toml_bytes.unwrap_or_else(|| final_toml_bytes.clone())
+        } else {
+            final_toml_bytes.clone()
+        };
+        let mut src_hasher = crate::sha256::Sha256::new();
+        src_hasher.update(&p0001_toml);
+        let src_sha = src_hasher.finalize_hex();
+
         doc.obj_set("profile_id", MiniJson::Str("p0001".to_string()));
-        doc.obj_set("source_config_sha256", MiniJson::Str(src_sha.clone()));
+        doc.obj_set("source_config_sha256", MiniJson::Str(src_sha));
         if let Some(kobj) = doc.obj_get_mut("kernel") {
             kobj.obj_set("generation_id", MiniJson::Str("g0001".to_string()));
             kobj.obj_set("version", MiniJson::Str(live_version.clone()));
@@ -2240,7 +2268,7 @@ fn seed_installed_declarative_state(
             );
         }
         if let Some(uobj) = doc.obj_get_mut("userspace") {
-            if pkgs.is_some() {
+            if existing_blocks.is_empty() {
                 uobj.obj_set(
                     "resolved_blocks",
                     MiniJson::Arr(
@@ -2250,6 +2278,9 @@ fn seed_installed_declarative_state(
                             .collect(),
                     ),
                 );
+            }
+            if payload_differs {
+                uobj.obj_set("pending_packages_sync", MiniJson::Bool(true));
             }
             // Retain only managed files that are actually present on the installed rootfs.
             if let Some(MiniJson::Arr(mfs)) = uobj.obj_get_mut("managed_files") {
@@ -2261,8 +2292,11 @@ fn seed_installed_declarative_state(
                 });
             }
         }
-        doc.to_pretty(0) + "\n"
+        (p0001_toml, doc.to_pretty(0) + "\n")
     } else {
+        let mut src_hasher = crate::sha256::Sha256::new();
+        src_hasher.update(&final_toml_bytes);
+        let src_sha = src_hasher.finalize_hex();
         let blocks_arr = MiniJson::Arr(
             blocks
                 .iter()
@@ -2321,9 +2355,15 @@ fn seed_installed_declarative_state(
                 ]),
             ),
         ]);
-        doc.to_pretty(0) + "\n"
+        (final_toml_bytes, doc.to_pretty(0) + "\n")
     };
 
+    write_regular_file_confined(
+        target,
+        "var/lib/nilix/profiles/p0001/system.toml",
+        &p0001_toml_bytes,
+        0o644,
+    )?;
     write_regular_file_confined(
         target,
         "var/lib/nilix/profiles/p0001/system.lock.json",
@@ -2502,17 +2542,40 @@ mod tests {
         assert!(lock_after_none.contains("/usr/bin/firefox-nilix"));
         assert!(!lock_after_none.contains("/etc/missing-file"));
 
-        // Case 2: Explicit `pkgs = Some(["wayland"])` — must retain extracted packages & present managed_files instead of wiping to [].
-        let pkgs = vec!["wayland".to_string()];
-        seed_installed_declarative_state(&td, "glibc-wayland", Some(&pkgs), "host2", &live_ksha)
-            .unwrap();
+        // Case 2: Explicit `pkgs = Some(["x11", "gcc"])` on an extracted Wayland payload —
+        //         must keep `p0001` truthfully describing the extracted Wayland payload with
+        //         `pending_packages_sync = true` while writing desired X11+GCC to `system.toml`.
+        let pkgs = vec!["x11".to_string(), "gcc".to_string()];
+        seed_installed_declarative_state(
+            &td,
+            "glibc-workstation",
+            Some(&pkgs),
+            "host2",
+            &live_ksha,
+        )
+        .unwrap();
         let lock_after_some =
             fs::read_to_string(td.join("var/lib/nilix/profiles/p0001/system.lock.json")).unwrap();
         assert!(lock_after_some.contains(&live_ksha));
         assert!(lock_after_some.contains("\"weston\""));
         assert!(lock_after_some.contains("/usr/bin/firefox-nilix"));
-        assert!(lock_after_some.contains("\"desktop.apps\""));
+        assert!(lock_after_some.contains("\"display.wayland\""));
+        assert!(!lock_after_some.contains("\"display.x11\""));
+        assert!(lock_after_some.contains("\"pending_packages_sync\": true"));
         assert!(lock_after_some.contains("unpinned:sha256:abc"));
+        let desired_toml = fs::read_to_string(td.join("etc/nilix/system.toml")).unwrap();
+        assert!(desired_toml.contains("\"display.x11\""));
+        assert!(desired_toml.contains("\"dev.gcc\""));
+
+        // Case 3: Default `live` install without `apk` uses `nilix-minimal-live` substrate.
+        let td_live =
+            std::env::temp_dir().join(format!("nilix-install-live-sub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td_live);
+        fs::create_dir_all(&td_live).unwrap();
+        seed_installed_declarative_state(&td_live, "live", None, "live-host", &live_ksha).unwrap();
+        let live_toml = fs::read_to_string(td_live.join("etc/nilix/system.toml")).unwrap();
+        assert!(live_toml.contains("substrate = \"nilix-minimal-live\""));
+        let _ = fs::remove_dir_all(&td_live);
 
         let _ = fs::remove_dir_all(&td);
     }
