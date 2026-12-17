@@ -769,6 +769,7 @@ struct ResolvedProfile {
     packages: Vec<String>,
     package_requesters: BTreeMap<String, Vec<String>>,
     package_pins: BTreeMap<String, String>,
+    profile_pins: BTreeMap<String, String>,
     extra_install: Vec<String>,
     profile_exclude: Vec<String>,
     managed_files: Vec<ManagedFileSpec>,
@@ -1319,7 +1320,10 @@ impl Registry {
                 excl_merged.push(p);
             }
         }
-        if !extra_merged.is_empty() || !excl_merged.is_empty() {
+        let p_pin = require_optional_table(p_pkg, "pin", &parent_path)?;
+        let c_pin = require_optional_table(c_pkg, "pin", ctx)?;
+        let pin_merged = deep_merge_tables(p_pin, c_pin);
+        if !extra_merged.is_empty() || !excl_merged.is_empty() || !pin_merged.is_empty() {
             let mut pkg_out = BTreeMap::new();
             pkg_out.insert(
                 "extra_install".to_string(),
@@ -1329,6 +1333,9 @@ impl Registry {
                 "exclude".to_string(),
                 TomlVal::Arr(excl_merged.into_iter().map(TomlVal::Str).collect()),
             );
+            if !pin_merged.is_empty() {
+                pkg_out.insert("pin".to_string(), TomlVal::Table(pin_merged));
+            }
             merged.insert("packages".to_string(), TomlVal::Table(pkg_out));
         }
 
@@ -1351,6 +1358,16 @@ impl Registry {
         raw_doc: BTreeMap<String, TomlVal>,
         ctx: &Path,
         kernel_abi_level: u64,
+    ) -> Result<ResolvedProfile, String> {
+        self.resolve_doc_inner(raw_doc, ctx, kernel_abi_level, kernel_abi_level)
+    }
+
+    fn resolve_doc_inner(
+        &self,
+        raw_doc: BTreeMap<String, TomlVal>,
+        ctx: &Path,
+        explicit_abi_level: u64,
+        recommends_abi_level: u64,
     ) -> Result<ResolvedProfile, String> {
         let mut seen = BTreeSet::new();
         if let Ok(canon) = fs::canonicalize(ctx) {
@@ -1489,7 +1506,7 @@ impl Registry {
                 root,
                 false,
                 &substrate.id,
-                kernel_abi_level,
+                explicit_abi_level,
                 &disable_set,
                 &mut visited,
                 &mut resolved_order,
@@ -1527,7 +1544,7 @@ impl Registry {
                     if !self.collect_rec_closure(
                         &rec,
                         &substrate.id,
-                        kernel_abi_level,
+                        recommends_abi_level,
                         &disable_set,
                         &visited,
                         &mut seen_local,
@@ -1647,6 +1664,45 @@ impl Registry {
         for p in &extra_install {
             add_pkg(p, "system.extra")?;
         }
+        let raw_profile_pins = require_optional_table(pkg_tbl, "pin", ctx)?;
+        let mut profile_pins: BTreeMap<String, String> = BTreeMap::new();
+        for (p, pv) in raw_profile_pins {
+            if !is_valid_pkg_name(p) {
+                return Err(format!(
+                    "{}: invalid pinned package name {:?}",
+                    ctx.display(),
+                    p
+                ));
+            }
+            let Some(ver) = pv.as_str() else {
+                return Err(format!(
+                    "{}: [packages.pin] must map package -> version string",
+                    ctx.display()
+                ));
+            };
+            if ver.is_empty() || ver.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!(
+                    "{}: invalid pin version {:?} for package {:?}",
+                    ctx.display(),
+                    ver,
+                    p
+                ));
+            }
+            if let Some(prev) = pkg_pins.get(p) {
+                if prev != ver {
+                    return Err(format!(
+                        "{}: conflicting version pins for {:?}: {:?} vs {:?}",
+                        ctx.display(),
+                        p,
+                        prev,
+                        ver
+                    ));
+                }
+            } else {
+                pkg_pins.insert(p.clone(), ver.to_string());
+            }
+            profile_pins.insert(p.clone(), ver.to_string());
+        }
 
         // 4. Managed files (filtered by substrate + when_blocks/unless_blocks).
         let mut managed_files = Vec::new();
@@ -1725,6 +1781,7 @@ impl Registry {
             packages: pkg_order,
             package_requesters: pkg_req,
             package_pins: pkg_pins,
+            profile_pins,
             extra_install,
             profile_exclude,
             managed_files,
@@ -2013,6 +2070,13 @@ fn render_system_toml(profile: &ResolvedProfile) -> String {
             lines.push(format!("    {},", json_escape(p)));
         }
         lines.push("]".to_string());
+    }
+    if !profile.profile_pins.is_empty() {
+        lines.push(String::new());
+        lines.push("[packages.pin]".to_string());
+        for (pkg, ver) in &profile.profile_pins {
+            lines.push(format!("{} = {}", format_toml_key(pkg), json_escape(ver)));
+        }
     }
 
     if !profile.system_section.is_empty() {
@@ -4153,10 +4217,21 @@ fn mutate_blocks_and_resolve(
     }
     let abi_level = paths.effective_kernel_abi_level();
     let mut merged_doc = reg.load_doc_with_extends(raw_doc, &paths.config_path, &mut seen)?;
-    // Bypass ABI ceiling when inspecting the outgoing config so users can still
-    // remove blocks exceeding a lower rolled-back kernel ABI (`block rm` recovery);
-    // the final resulting block set is strictly validated against `abi_level` below.
-    let current_prof = reg.resolve_doc(merged_doc.clone(), &paths.config_path, u64::MAX)?;
+    // Only bypass the explicit block ABI ceiling during `block rm` recovery so
+    // users can remove blocks exceeding a lower rolled-back kernel ABI; always
+    // evaluate optional `recommends` against the actual target `abi_level` so
+    // incompatible recommendations (e.g. ABI 99) are never promoted into `enable`.
+    let explicit_inspect_abi = if rm_ids.is_empty() {
+        abi_level
+    } else {
+        u64::MAX
+    };
+    let current_prof = reg.resolve_doc_inner(
+        merged_doc.clone(),
+        &paths.config_path,
+        explicit_inspect_abi,
+        abi_level,
+    )?;
 
     for bid in add_ids.iter().chain(rm_ids.iter()) {
         if !reg.blocks.contains_key(bid) {
@@ -6003,6 +6078,72 @@ enable = ["core.minimal"]
             diff_text.contains("~ userspace.channel verified -> rolling"),
             "profile diff missing userspace.channel change:\n{}",
             diff_text
+        );
+
+        // 13. Incompatible optional recommendations (ABI 99) stay optional during
+        //     `block add` / `block rm` edits, and `[packages.pin]` is preserved
+        //     across `block add --no-apply`.
+        write_file(
+            &reg_dir.join("blocks/app.future.toml"),
+            "schema_version = 1\n[block]\nid = \"app.future\"\ncategory = \"toolkit\"\nsummary = \"Future ABI\"\n[compatibility]\nsubstrates = [\"glibc-debian-trixie\"]\nmin_kernel_abi = 99\n[packages.glibc-debian-trixie]\ninstall = [\"future-tool\"]\n",
+        );
+        write_file(
+            &reg_dir.join("blocks/app.recommender.toml"),
+            "schema_version = 1\n[block]\nid = \"app.recommender\"\ncategory = \"toolkit\"\nsummary = \"Recommends future\"\n[compatibility]\nsubstrates = [\"glibc-debian-trixie\"]\nmin_kernel_abi = 12\nrecommends = [\"app.future\"]\n[packages.glibc-debian-trixie]\ninstall = []\n",
+        );
+        let rec_cfg = base.join("rec-pins.toml");
+        write_file(
+            &rec_cfg,
+            "schema_version = 1\n\
+             [meta]\nname = \"rec-pins\"\n\
+             [userspace]\nsubstrate = \"glibc-debian-trixie\"\nrecommends = true\n\
+             [blocks]\nenable = [\"core.base\", \"core.nilix-suite\", \"app.recommender\"]\ndisable = []\n\
+             [packages]\nextra_install = [\"jq\"]\nexclude = []\n\
+             [packages.pin]\ncurl = \"8.0.0\"\n\
+             [system]\nhostname = \"pin-host\"\n",
+        );
+        let add_with_rec_and_pin = vec![
+            "add".to_string(),
+            "dev.gcc".to_string(),
+            "--no-apply".to_string(),
+            "--registry".to_string(),
+            reg_dir.to_string_lossy().into_owned(),
+            "--config".to_string(),
+            rec_cfg.to_string_lossy().into_owned(),
+            "--profiles-dir".to_string(),
+            prof_dir.to_string_lossy().into_owned(),
+            "--root".to_string(),
+            root.to_string_lossy().into_owned(),
+            "--kernel-abi".to_string(),
+            "14".to_string(),
+        ];
+        assert_eq!(
+            run_block_cli(&add_with_rec_and_pin),
+            0,
+            "block add must succeed when recommends=true skips an ABI-99 recommendation"
+        );
+        let updated_rec_cfg = fs::read_to_string(&rec_cfg).unwrap();
+        assert!(
+            !updated_rec_cfg.contains("app.future"),
+            "incompatible ABI-99 recommendation must not be promoted into enable:\n{}",
+            updated_rec_cfg
+        );
+        assert!(
+            updated_rec_cfg.contains("\"dev.gcc\""),
+            "dev.gcc missing from updated config:\n{}",
+            updated_rec_cfg
+        );
+        assert!(
+            updated_rec_cfg.contains("[packages.pin]")
+                && updated_rec_cfg.contains("curl = \"8.0.0\""),
+            "[packages.pin] was lost during block add:\n{}",
+            updated_rec_cfg
+        );
+        let reg_reloaded = Registry::load(&reg_dir).unwrap();
+        let resolved_pinned = reg_reloaded.resolve_config_file(&rec_cfg, 14).unwrap();
+        assert_eq!(
+            resolved_pinned.package_pins.get("curl").map(String::as_str),
+            Some("8.0.0")
         );
 
         let _ = fs::remove_dir_all(&base);
