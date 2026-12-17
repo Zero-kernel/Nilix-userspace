@@ -2701,6 +2701,24 @@ fn read_active_lock(profiles_dir: &Path) -> Result<Option<ProfileLock>, String> 
     ProfileLock::load(&lock_path).map(Some)
 }
 
+fn profile_seq(id: &str) -> u64 {
+    id.strip_prefix('p')
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn is_profile_staging_tmp_dir(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".tmp-") else {
+        return false;
+    };
+    let Some((pid_str, proc_id_str)) = rest.split_once('-') else {
+        return false;
+    };
+    is_valid_profile_id(pid_str)
+        && !proc_id_str.is_empty()
+        && proc_id_str.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn list_profile_ids(profiles_dir: &Path) -> Result<Vec<String>, String> {
     if !profiles_dir.is_dir() {
         return Ok(Vec::new());
@@ -3549,8 +3567,13 @@ fn execute_apply(
         return Ok("dry-run".to_string());
     }
 
-    // 0. Preflight explicit `--esp` layout AND writability BEFORE mutating packages,
-    //    overlays, or config so a read-only/invalid explicit ESP never leaves partial changes.
+    // 0. Resolve the effective ESP ONCE and preflight writability BEFORE mutating
+    //    packages, overlays, or config. Explicit `--esp` fails fast on read-only/invalid
+    //    ESP; implicitly discovered ESPs (live `/boot/efi` or `--root <dir>/boot/efi`)
+    //    consistently defer boot sync as `PendingNoEsp` when unmounted or read-only.
+    let esp_opt = paths.effective_esp_dir();
+    let esp_explicit = paths.esp_dir.is_some();
+    let check_proc_mounts = !esp_explicit && paths.root_dir == Path::new("/");
     if let Some(ref explicit_esp) = paths.esp_dir {
         kernel::preflight_esp_writable(explicit_esp, true)?;
     }
@@ -3612,13 +3635,12 @@ fn execute_apply(
         &target.kernel_channel,
         &target.userspace_channel,
     )?;
-    let esp_opt = paths.effective_esp_dir();
-    let esp_explicit = paths.esp_dir.is_some() || paths.root_dir != Path::new("/");
     let (pending_boot_sync, applied_cmdline) = if plan.boot_cmdline_sync_needed {
         match kernel::sync_boot_cmdline_append(
             &paths.gen_state_dir,
             esp_opt.as_deref(),
             esp_explicit,
+            check_proc_mounts,
             &plan.prev_cmdline_append,
             &plan.next_cmdline_append,
             &target.kernel_channel,
@@ -3719,7 +3741,10 @@ fn execute_apply(
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(err);
     }
-    atomic_flip_current_symlink(&paths.profiles_dir, &new_id)?;
+    if let Err(err) = atomic_flip_current_symlink(&paths.profiles_dir, &new_id) {
+        let _ = fs::remove_dir_all(&prof_dir);
+        return Err(err);
+    }
     println!(
         "Applied declarative profile {} ({} blocks)",
         new_id,
@@ -4429,10 +4454,11 @@ fn cmd_profile_diff(args: &[String]) -> Result<(), String> {
         0 => {
             let cur = read_active_profile_id(&paths.profiles_dir)
                 .ok_or_else(|| "no active profile to diff".to_string())?;
+            let cur_seq = profile_seq(&cur);
             let prev = ids
                 .iter()
                 .rev()
-                .find(|id| *id != &cur)
+                .find(|id| profile_seq(id) < cur_seq)
                 .ok_or_else(|| "need at least 2 profiles to diff".to_string())?
                 .clone();
             (prev, cur)
@@ -4534,9 +4560,10 @@ fn cmd_profile_rollback(args: &[String]) -> Result<(), String> {
             let cur = active
                 .as_deref()
                 .ok_or_else(|| "no active profile to roll back from".to_string())?;
+            let cur_seq = profile_seq(cur);
             ids.iter()
                 .rev()
-                .find(|id| id.as_str() != cur)
+                .find(|id| profile_seq(id) < cur_seq)
                 .ok_or_else(|| "no previous profile available for rollback".to_string())?
                 .clone()
         }
@@ -4589,24 +4616,55 @@ fn cmd_profile_gc(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    if !dry_run {
-        // Clean up any leftover `.tmp-*` staging directories from crashed applies.
-        if let Ok(rd) = fs::read_dir(&paths.profiles_dir) {
-            for entry in rd.flatten() {
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(".tmp-"))
-                    && entry.path().is_dir()
-                {
-                    let _ = fs::remove_dir_all(entry.path());
-                }
+    let mut stale_tmp_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&paths.profiles_dir) {
+        for entry in rd.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_profile_staging_tmp_dir)
+                && entry.path().is_dir()
+            {
+                stale_tmp_dirs.push(entry.path());
             }
         }
     }
+    stale_tmp_dirs.sort();
+    for tmp_path in &stale_tmp_dirs {
+        let name = tmp_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(".tmp");
+        if dry_run {
+            println!("Dry-run: would remove stale staging directory {}", name);
+        } else {
+            fs::remove_dir_all(tmp_path)
+                .map_err(|e| format!("failed removing {}: {}", tmp_path.display(), e))?;
+            println!("Removed stale staging directory {}", name);
+        }
+    }
+
     let active = read_active_profile_id(&paths.profiles_dir);
     let ids = list_profile_ids(&paths.profiles_dir)?;
-    if ids.len() <= keep_n {
+    // Exclude unactivated snapshots strictly newer than `current` (e.g. from an
+    // interrupted publication) from the retention window so they never displace
+    // valid rollback history.
+    let active_seq = active.as_deref().map(profile_seq);
+    let activated_ids: Vec<&String> = match active_seq {
+        Some(cur_seq) => ids.iter().filter(|id| profile_seq(id) <= cur_seq).collect(),
+        None => ids.iter().collect(),
+    };
+    let mut keep_set: BTreeSet<String> = activated_ids
+        .iter()
+        .rev()
+        .take(keep_n)
+        .map(|id| (*id).clone())
+        .collect();
+    if let Some(ref cur) = active {
+        keep_set.insert(cur.clone());
+    }
+    let to_prune: Vec<&String> = ids.iter().filter(|id| !keep_set.contains(*id)).collect();
+    if to_prune.is_empty() {
         println!(
             "Profile GC: {} profile(s) present (keep={}), nothing to prune",
             ids.len(),
@@ -4614,15 +4672,8 @@ fn cmd_profile_gc(args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
-    let mut keep_set: BTreeSet<String> = ids.iter().rev().take(keep_n).cloned().collect();
-    if let Some(ref cur) = active {
-        keep_set.insert(cur.clone());
-    }
     let mut removed = 0usize;
-    for id in &ids {
-        if keep_set.contains(id) {
-            continue;
-        }
+    for id in to_prune {
         let dir = paths.profiles_dir.join(id);
         if dry_run {
             println!("Dry-run: would prune profile {}", id);
@@ -5760,6 +5811,81 @@ enable = ["core.minimal"]
         assert_eq!(
             fs::metadata(&weston).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+
+        // 8. Implicitly discovered read-only `--root <dir>/boot/efi` (WITHOUT `--esp`)
+        //    must defer boot sync cleanly (`pending_boot_cmdline_sync = true`) rather than
+        //    aborting mid-apply after mutating packages/overlays.
+        let _ = fs::remove_file(&weston);
+        let implicit_esp = root.join("boot/efi");
+        fs::create_dir_all(implicit_esp.join("loader")).unwrap();
+        write_file(
+            &implicit_esp.join("loader/nilix.cfg"),
+            "timeout 0\ndefault 0\nentry Nilix\n    kernel \\kernel.elf\n    cmdline console=ttyS0 selftest=0 root=PARTUUID=11111111-2222-3333-4444-555555555555 init=/mnt/sbin/nilix-init\n",
+        );
+        write_file(&implicit_esp.join("kernel.elf"), "fake-kernel");
+        // Clear generations index so we also test legacy migration preserving `timeout 0`!
+        let _ = fs::remove_file(root.join("var/lib/nilix/generations/index.json"));
+        fs::set_permissions(
+            implicit_esp.join("loader"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let rc_impl_ro = run_block_cli(&add_wl);
+        let _ = fs::set_permissions(
+            implicit_esp.join("loader"),
+            fs::Permissions::from_mode(0o755),
+        );
+        assert_eq!(
+            rc_impl_ro, 0,
+            "implicit read-only ESP under --root must defer boot sync instead of aborting"
+        );
+        if unsafe { geteuid() } != 0 {
+            let lock_ro = read_active_lock(&root.join("var/lib/nilix/profiles"))
+                .unwrap()
+                .unwrap();
+            assert!(
+                lock_ro.pending_boot_cmdline_sync,
+                "implicit read-only ESP must record pending_boot_cmdline_sync"
+            );
+        }
+        // Now writable: retry `apply` migrates legacy ESP preserving `timeout 0` and writes `nilix.gui=1`.
+        assert_eq!(run_apply_cli(&common), 0);
+        let migrated_cfg = fs::read_to_string(implicit_esp.join("loader/nilix.cfg")).unwrap();
+        assert!(
+            migrated_cfg.contains("timeout 0\n"),
+            "legacy ESP migration dropped timeout 0:\n{}",
+            migrated_cfg
+        );
+        assert!(migrated_cfg.contains("nilix.gui=1"));
+
+        // 9. GC staging cleanup ONLY removes `.tmp-p<digits>-<pid>`, preserving unrelated `.tmp-backup`,
+        //    and prunes unactivated snapshots newer than `current` (leaving valid rollback history).
+        let prof_dir = root.join("var/lib/nilix/profiles");
+        fs::create_dir_all(prof_dir.join(".tmp-backup")).unwrap();
+        fs::create_dir_all(prof_dir.join(".tmp-p9999-42")).unwrap();
+        let orphan_dir = prof_dir.join("p9999");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        let cur_id = read_active_profile_id(&prof_dir).unwrap();
+        fs::copy(
+            prof_dir.join(&cur_id).join("system.lock.json"),
+            orphan_dir.join("system.lock.json"),
+        )
+        .unwrap();
+        let mut gc_args = vec!["gc".to_string(), "--keep".to_string(), "10".to_string()];
+        gc_args.extend(common.clone());
+        assert_eq!(run_profile_cli(&gc_args), 0);
+        assert!(
+            prof_dir.join(".tmp-backup").is_dir(),
+            "unrelated .tmp-backup directory must not be deleted by profile gc"
+        );
+        assert!(
+            !prof_dir.join(".tmp-p9999-42").exists(),
+            "stale writer staging dir .tmp-p9999-42 must be cleaned by profile gc"
+        );
+        assert!(
+            !orphan_dir.exists(),
+            "unactivated profile newer than current must be pruned by profile gc"
         );
 
         let _ = fs::remove_dir_all(&base);
