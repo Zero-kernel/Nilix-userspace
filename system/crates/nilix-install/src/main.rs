@@ -2176,6 +2176,174 @@ fn target_managed_file_exists(target_root: &Path, abs_target: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn render_blocks_section(blocks: &[&str]) -> String {
+    let mut out = String::from("[blocks]\nenable = [\n");
+    for b in blocks {
+        out.push_str(&format!("    \"{}\",\n", b));
+    }
+    out.push_str("]\ndisable = []\n");
+    out
+}
+
+fn parse_toml_section_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    // Strip trailing comment outside quotes.
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut end = trimmed.len();
+    for (idx, ch) in trimmed.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+        } else if ch == '#' {
+            end = idx;
+            break;
+        }
+    }
+    let code = trimmed[..end].trim();
+    if code.starts_with('[') && code.ends_with(']') && code.len() >= 2 {
+        Some(code[1..code.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+fn update_toml_bracket_depth(line: &str, depth: &mut usize) {
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else {
+            match ch {
+                '"' => in_str = true,
+                '#' => break,
+                '[' => *depth = depth.saturating_add(1),
+                ']' => *depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Patch an existing payload `system.toml` while preserving all non-overridden
+/// sections (`[packages]`, `[packages.pin]`, `[kernel]`, `[userspace]`, `[meta]`,
+/// etc.). When `new_blocks` is `Some`, replaces `[blocks]`; always updates
+/// `[system].hostname` to `hostname`.
+fn patch_system_toml_blocks_and_hostname(
+    orig: &str,
+    new_blocks: Option<&[&str]>,
+    hostname: &str,
+) -> String {
+    let mut sections: Vec<(Option<String>, Vec<String>)> = vec![(None, Vec::new())];
+    let mut bracket_depth = 0usize;
+    for line in orig.lines() {
+        if bracket_depth == 0 {
+            if let Some(hdr) = parse_toml_section_header(line) {
+                sections.push((Some(hdr.to_string()), vec![line.to_string()]));
+                continue;
+            }
+        }
+        update_toml_bracket_depth(line, &mut bracket_depth);
+        sections.last_mut().unwrap().1.push(line.to_string());
+    }
+
+    let mut saw_blocks = false;
+    let mut saw_system = false;
+    let mut out = String::new();
+    for (idx, (hdr, lines)) in sections.into_iter().enumerate() {
+        match hdr.as_deref() {
+            Some("blocks") if new_blocks.is_some() => {
+                saw_blocks = true;
+                if !out.is_empty() && !out.ends_with("\n\n") {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&render_blocks_section(new_blocks.unwrap()));
+            }
+            Some("system") => {
+                saw_system = true;
+                let mut replaced_host = false;
+                let mut sec_lines: Vec<String> = Vec::with_capacity(lines.len() + 1);
+                for l in lines {
+                    let trimmed = l.trim_start();
+                    if let Some(rest) = trimmed.strip_prefix("hostname") {
+                        let rest = rest.trim_start();
+                        if rest.starts_with('=') {
+                            sec_lines.push(format!("hostname = \"{}\"", escape_quoted(hostname)));
+                            replaced_host = true;
+                            continue;
+                        }
+                    }
+                    sec_lines.push(l);
+                }
+                if !replaced_host {
+                    let insert_pos = sec_lines
+                        .iter()
+                        .rposition(|l| !l.trim().is_empty())
+                        .map(|p| p + 1)
+                        .unwrap_or(sec_lines.len());
+                    sec_lines.insert(
+                        insert_pos,
+                        format!("hostname = \"{}\"", escape_quoted(hostname)),
+                    );
+                }
+                for l in sec_lines {
+                    out.push_str(&l);
+                    out.push('\n');
+                }
+            }
+            _ => {
+                // Skip empty synthetic preamble only if nothing was in it.
+                if idx == 0 && lines.is_empty() {
+                    continue;
+                }
+                for l in lines {
+                    out.push_str(&l);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    if let Some(blocks) = new_blocks {
+        if !saw_blocks {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str(&render_blocks_section(blocks));
+        }
+    }
+    if !saw_system {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[system]\nhostname = \"{}\"\n",
+            escape_quoted(hostname)
+        ));
+    }
+    out
+}
+
 fn seed_installed_declarative_state(
     target: &Path,
     effective_edition: &str,
@@ -2194,10 +2362,47 @@ fn seed_installed_declarative_state(
     let lock_path = target.join("var/lib/nilix/profiles/p0001/system.lock.json");
     let orig_sys_toml_bytes = fs::read(&sys_toml_path).ok();
 
+    // Inspect any existing payload lock BEFORE writing `/etc/nilix/system.toml` so
+    // we can preserve `[packages]` (e.g. `extra_install`, `exclude`, `[packages.pin]`),
+    // `[kernel]`, and `[userspace]` settings from the extracted tarball.
+    let existing_lock = fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|raw| MiniJson::parse(&raw));
+    let existing_blocks: Vec<String> = existing_lock
+        .as_ref()
+        .and_then(|doc| doc.obj_get("userspace"))
+        .and_then(|u| u.obj_get("resolved_blocks"))
+        .and_then(|v| match v {
+            MiniJson::Arr(arr) => Some(
+                arr.iter()
+                    .filter_map(MiniJson::as_str)
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let req_set: std::collections::BTreeSet<&str> = blocks.iter().copied().collect();
+    let ext_set: std::collections::BTreeSet<&str> =
+        existing_blocks.iter().map(String::as_str).collect();
+    let payload_differs = pkgs.is_some() && !existing_blocks.is_empty() && req_set != ext_set;
+
     let need_write_toml = !sys_toml_path.is_file() || pkgs.is_some();
     if need_write_toml {
-        let toml_text =
-            render_installed_system_toml(effective_edition, substrate, &blocks, hostname);
+        let toml_text = match orig_sys_toml_bytes
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+        {
+            Some(orig_str) => {
+                let override_blocks = if !existing_blocks.is_empty() && !payload_differs {
+                    None
+                } else {
+                    Some(blocks.as_slice())
+                };
+                patch_system_toml_blocks_and_hostname(orig_str, override_blocks, hostname)
+            }
+            None => render_installed_system_toml(effective_edition, substrate, &blocks, hostname),
+        };
         write_regular_file_confined(target, "etc/nilix/system.toml", toml_text.as_bytes(), 0o644)?;
     }
 
@@ -2211,10 +2416,6 @@ fn seed_installed_declarative_state(
     // `kernel.version` to the live kernel written to the ESP. When explicit `pkgs`
     // differ from the extracted payload's blocks, keep `p0001` describing the actual
     // payload and flag `pending_packages_sync = true` so `nilixctl apply` converges.
-    let existing_lock = fs::read_to_string(&lock_path)
-        .ok()
-        .and_then(|raw| MiniJson::parse(&raw));
-
     let applied_boot_arr = if wants_gui {
         MiniJson::Arr(vec![MiniJson::Str("nilix.gui=1".to_string())])
     } else {
@@ -2222,24 +2423,6 @@ fn seed_installed_declarative_state(
     };
 
     let (p0001_toml_bytes, final_lock) = if let Some(mut doc @ MiniJson::Obj(_)) = existing_lock {
-        let existing_blocks: Vec<String> = doc
-            .obj_get("userspace")
-            .and_then(|u| u.obj_get("resolved_blocks"))
-            .and_then(|v| match v {
-                MiniJson::Arr(arr) => Some(
-                    arr.iter()
-                        .filter_map(MiniJson::as_str)
-                        .map(str::to_string)
-                        .collect(),
-                ),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let req_set: std::collections::BTreeSet<&str> = blocks.iter().copied().collect();
-        let ext_set: std::collections::BTreeSet<&str> =
-            existing_blocks.iter().map(String::as_str).collect();
-        let payload_differs = pkgs.is_some() && !existing_blocks.is_empty() && req_set != ext_set;
-
         let p0001_toml = if payload_differs {
             orig_sys_toml_bytes.unwrap_or_else(|| final_toml_bytes.clone())
         } else {
@@ -2600,6 +2783,147 @@ mod tests {
         let live_toml = fs::read_to_string(td_live.join("etc/nilix/system.toml")).unwrap();
         assert!(live_toml.contains("substrate = \"nilix-minimal-live\""));
         let _ = fs::remove_dir_all(&td_live);
+
+        // Case 4: Tarball built with `--extra-pkg jq` installed with `--profile glibc-base --pkgs none`
+        //         preserves `[packages].extra_install` & `[packages.pin]` in BOTH `/etc/nilix/system.toml`
+        //         and `p0001/system.toml` so `profile rollback p0001` does not remove `jq`.
+        let td_extra =
+            std::env::temp_dir().join(format!("nilix-install-extra-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td_extra);
+        fs::create_dir_all(td_extra.join("etc/nilix")).unwrap();
+        fs::create_dir_all(td_extra.join("var/lib/nilix/profiles/p0001")).unwrap();
+        let extra_toml = r#"schema_version = 1
+
+[meta]
+name = "glibc-base"
+display_name = "Nilix OS (glibc-base)"
+
+[kernel]
+channel = "rolling"
+auto_rollback = true
+boot_tries = 3
+confirm_mode = "manual"
+
+[userspace]
+substrate = "glibc-debian-trixie"
+channel = "verified"
+recommends = false
+
+[blocks]
+enable = [
+    "core.base",
+    "core.nilix-suite",
+    "toolkit.rescue",
+]
+disable = []
+
+[packages]
+extra_install = [
+    "jq",
+]
+exclude = []
+
+[packages.pin]
+curl = "8.0.0"
+
+[system]
+hostname = "nilix"
+"#;
+        let extra_lock = format!(
+            r#"{{
+  "schema_version": 1,
+  "profile_id": "p0001",
+  "created_at": "2026-12-17T00:00:00Z",
+  "source_config_sha256": "{}",
+  "kernel": {{
+    "generation_id": "g0001",
+    "channel": "rolling",
+    "version": "1.0.0",
+    "kernel_sha256": "{}",
+    "kernel_abi_level": 14
+  }},
+  "userspace": {{
+    "substrate": "glibc-debian-trixie",
+    "channel": "verified",
+    "snapshot": "unpinned:sha256:abc",
+    "resolved_blocks": ["core.base", "core.nilix-suite", "toolkit.rescue"],
+    "packages": [
+      {{"name": "jq", "version": "1.7", "arch": "amd64", "requested_by": ["profile.extra_install"]}}
+    ],
+    "managed_files": [],
+    "enabled_services": ["network", "firewall"]
+  }}
+}}"#,
+            "3".repeat(64),
+            stale_ksha
+        );
+        fs::write(td_extra.join("etc/nilix/system.toml"), extra_toml).unwrap();
+        fs::write(
+            td_extra.join("var/lib/nilix/profiles/p0001/system.lock.json"),
+            &extra_lock,
+        )
+        .unwrap();
+        let empty_pkgs: Vec<String> = Vec::new();
+        seed_installed_declarative_state(
+            &td_extra,
+            "glibc-base",
+            Some(&empty_pkgs),
+            "custom-host",
+            &live_ksha,
+            false,
+        )
+        .unwrap();
+        let installed_sys_toml =
+            fs::read_to_string(td_extra.join("etc/nilix/system.toml")).unwrap();
+        let installed_p1_toml =
+            fs::read_to_string(td_extra.join("var/lib/nilix/profiles/p0001/system.toml")).unwrap();
+        for (label, text) in [
+            ("etc/nilix/system.toml", &installed_sys_toml),
+            ("p0001/system.toml", &installed_p1_toml),
+        ] {
+            assert!(
+                text.contains("\"jq\""),
+                "{} lost [packages].extra_install:\n{}",
+                label,
+                text
+            );
+            assert!(
+                text.contains("curl = \"8.0.0\""),
+                "{} lost [packages.pin]:\n{}",
+                label,
+                text
+            );
+            assert!(
+                text.contains("confirm_mode = \"manual\""),
+                "{} lost [kernel].confirm_mode:\n{}",
+                label,
+                text
+            );
+            assert!(
+                text.contains("hostname = \"custom-host\""),
+                "{} did not update hostname:\n{}",
+                label,
+                text
+            );
+        }
+        // Also verify when explicit `--pkgs gcc` differs from the payload, `[packages]`
+        // is still preserved in `/etc/nilix/system.toml` while `[blocks]` gets `dev.gcc`.
+        let gcc_pkgs = vec!["gcc".to_string()];
+        seed_installed_declarative_state(
+            &td_extra,
+            "glibc-base",
+            Some(&gcc_pkgs),
+            "gcc-host",
+            &live_ksha,
+            false,
+        )
+        .unwrap();
+        let gcc_sys_toml = fs::read_to_string(td_extra.join("etc/nilix/system.toml")).unwrap();
+        assert!(gcc_sys_toml.contains("\"dev.gcc\""));
+        assert!(gcc_sys_toml.contains("\"jq\""));
+        assert!(gcc_sys_toml.contains("curl = \"8.0.0\""));
+        assert!(gcc_sys_toml.contains("hostname = \"gcc-host\""));
+        let _ = fs::remove_dir_all(&td_extra);
 
         let _ = fs::remove_dir_all(&td);
     }

@@ -3567,16 +3567,21 @@ fn execute_apply(
         return Ok("dry-run".to_string());
     }
 
-    // 0. Resolve the effective ESP ONCE and preflight writability BEFORE mutating
-    //    packages, overlays, or config. Explicit `--esp` fails fast on read-only/invalid
-    //    ESP; implicitly discovered ESPs (live `/boot/efi` or `--root <dir>/boot/efi`)
-    //    consistently defer boot sync as `PendingNoEsp` when unmounted or read-only.
+    // 0. Resolve the effective ESP ONCE and preflight state index + ESP writability
+    //    BEFORE mutating packages, overlays, or config. Explicit `--esp` fails fast
+    //    on read-only/invalid ESP; a managed Schema v2 ESP with an empty/missing
+    //    generation index fails fast whenever boot sync is needed; implicitly
+    //    discovered unmounted/read-only ESPs defer cleanly as `PendingNoEsp`.
     let esp_opt = paths.effective_esp_dir();
     let esp_explicit = paths.esp_dir.is_some();
     let check_proc_mounts = !esp_explicit && paths.root_dir == Path::new("/");
-    if let Some(ref explicit_esp) = paths.esp_dir {
-        kernel::preflight_esp_writable(explicit_esp, true)?;
-    }
+    kernel::preflight_boot_sync(
+        &paths.gen_state_dir,
+        esp_opt.as_deref(),
+        esp_explicit,
+        check_proc_mounts,
+        plan.boot_cmdline_sync_needed,
+    )?;
 
     // 1. Package convergence first (before mutating overlays, config, or profile pointer).
     if !no_pkg {
@@ -3686,6 +3691,25 @@ fn execute_apply(
     //    in a temporary sibling directory, atomically rename to `pNNNN`, then flip `current`.
     fs::create_dir_all(&paths.profiles_dir)
         .map_err(|e| format!("failed creating {}: {}", paths.profiles_dir.display(), e))?;
+    // Under the profile writer lock, remove any unactivated snapshots strictly newer
+    // than `current` (left behind by an interrupted publication after rename but before
+    // flipping `current`) so a retry reuses that slot instead of promoting the failed
+    // snapshot into rollback history.
+    if let Some(active_id) = read_active_profile_id(&paths.profiles_dir) {
+        let active_seq = profile_seq(&active_id);
+        for orphan_id in list_profile_ids(&paths.profiles_dir)? {
+            if profile_seq(&orphan_id) > active_seq {
+                let orphan_dir = paths.profiles_dir.join(&orphan_id);
+                fs::remove_dir_all(&orphan_dir).map_err(|e| {
+                    format!(
+                        "failed removing unactivated profile snapshot {}: {}",
+                        orphan_dir.display(),
+                        e
+                    )
+                })?;
+            }
+        }
+    }
     let new_id = next_profile_id(&paths.profiles_dir)?;
     let prof_dir = paths.profiles_dir.join(&new_id);
     let tmp_dir = paths
@@ -4477,17 +4501,35 @@ fn cmd_profile_diff(args: &[String]) -> Result<(), String> {
     let lock_a = ProfileLock::load(&paths.profiles_dir.join(&id_a).join("system.lock.json"))?;
     let lock_b = ProfileLock::load(&paths.profiles_dir.join(&id_b).join("system.lock.json"))?;
 
-    println!(
-        "=== Profile Diff: {} -> {} ===",
+    print!("{}", format_profile_diff(&lock_a, &lock_b));
+    Ok(())
+}
+
+fn format_profile_diff(lock_a: &ProfileLock, lock_b: &ProfileLock) -> String {
+    let mut out = format!(
+        "=== Profile Diff: {} -> {} ===\n",
         lock_a.profile_id, lock_b.profile_id
     );
+    if lock_a.kernel_channel != lock_b.kernel_channel {
+        out.push_str(&format!(
+            "  ~ kernel.channel    {} -> {}\n",
+            lock_a.kernel_channel, lock_b.kernel_channel
+        ));
+    }
+    if lock_a.userspace_channel != lock_b.userspace_channel {
+        out.push_str(&format!(
+            "  ~ userspace.channel {} -> {}\n",
+            lock_a.userspace_channel, lock_b.userspace_channel
+        ));
+    }
+
     let ba: BTreeSet<&str> = lock_a.resolved_blocks.iter().map(String::as_str).collect();
     let bb: BTreeSet<&str> = lock_b.resolved_blocks.iter().map(String::as_str).collect();
     for b in bb.difference(&ba) {
-        println!("  + block {}", b);
+        out.push_str(&format!("  + block {}\n", b));
     }
     for b in ba.difference(&bb) {
-        println!("  - block {}", b);
+        out.push_str(&format!("  - block {}\n", b));
     }
 
     let pa: BTreeSet<&str> = lock_a
@@ -4503,10 +4545,10 @@ fn cmd_profile_diff(args: &[String]) -> Result<(), String> {
         .map(|p| p.name.as_str())
         .collect();
     for p in pb.difference(&pa) {
-        println!("  + pkg   {}", p);
+        out.push_str(&format!("  + pkg   {}\n", p));
     }
     for p in pa.difference(&pb) {
-        println!("  - pkg   {}", p);
+        out.push_str(&format!("  - pkg   {}\n", p));
     }
 
     let fa: BTreeMap<&str, &str> = lock_a
@@ -4521,17 +4563,17 @@ fn cmd_profile_diff(args: &[String]) -> Result<(), String> {
         .collect();
     for (t, sha) in &fb {
         match fa.get(t) {
-            None => println!("  + file  {}", t),
-            Some(old) if old != sha => println!("  ~ file  {}", t),
+            None => out.push_str(&format!("  + file  {}\n", t)),
+            Some(old) if old != sha => out.push_str(&format!("  ~ file  {}\n", t)),
             _ => {}
         }
     }
     for t in fa.keys() {
         if !fb.contains_key(t) {
-            println!("  - file  {}", t);
+            out.push_str(&format!("  - file  {}\n", t));
         }
     }
-    Ok(())
+    out
 }
 
 fn cmd_profile_rollback(args: &[String]) -> Result<(), String> {
@@ -5886,6 +5928,81 @@ enable = ["core.minimal"]
         assert!(
             !orphan_dir.exists(),
             "unactivated profile newer than current must be pruned by profile gc"
+        );
+
+        // 10. Preflight rejects a managed Schema v2 ESP paired with an empty state dir
+        //     BEFORE removing packages or overlays (`weston.ini` remains untouched).
+        let empty_state = base.join("empty-state");
+        fs::create_dir_all(&empty_state).unwrap();
+        let mut rm_wl_empty_state = vec![
+            "rm".to_string(),
+            "display.wayland".to_string(),
+            "--no-pkg".to_string(),
+            "--esp".to_string(),
+            implicit_esp.to_string_lossy().into_owned(),
+            "--state-dir".to_string(),
+            empty_state.to_string_lossy().into_owned(),
+            "--registry".to_string(),
+            reg_dir.to_string_lossy().into_owned(),
+            "--root".to_string(),
+            root.to_string_lossy().into_owned(),
+        ];
+        assert!(weston.is_file());
+        let rc_empty_state = run_block_cli(&rm_wl_empty_state);
+        assert_ne!(
+            rc_empty_state, 0,
+            "managed Schema v2 ESP with empty state dir must fail preflight before mutating files"
+        );
+        assert!(
+            weston.is_file(),
+            "overlay must not be removed when managed ESP preflight rejects empty state dir"
+        );
+        rm_wl_empty_state.clear();
+
+        // 11. Interrupted snapshot newer than `current` is cleaned on retry `apply`
+        //     before assigning the next ID, so rollback still targets the previous
+        //     activated profile and `gc --keep 2` preserves it.
+        let prev_active = read_active_profile_id(&prof_dir).unwrap();
+        let next_num = profile_seq(&prev_active) + 1;
+        let ghost_id = format!("p{:04}", next_num);
+        let ghost_dir = prof_dir.join(&ghost_id);
+        fs::create_dir_all(&ghost_dir).unwrap();
+        fs::copy(
+            prof_dir.join(&prev_active).join("system.lock.json"),
+            ghost_dir.join("system.lock.json"),
+        )
+        .unwrap();
+        fs::copy(
+            prof_dir.join(&prev_active).join("system.toml"),
+            ghost_dir.join("system.toml"),
+        )
+        .unwrap();
+        assert_eq!(run_apply_cli(&common), 0);
+        let after_retry = read_active_profile_id(&prof_dir).unwrap();
+        assert_eq!(
+            after_retry, ghost_id,
+            "retry apply must clean interrupted snapshot and reuse its slot instead of advancing"
+        );
+
+        // 12. `format_profile_diff` reports kernel and userspace channel changes.
+        let mut lock_ch_a = read_active_lock(&prof_dir).unwrap().unwrap();
+        let mut lock_ch_b = lock_ch_a.clone();
+        lock_ch_a.profile_id = "p0001".to_string();
+        lock_ch_b.profile_id = "p0002".to_string();
+        lock_ch_a.kernel_channel = "rolling".to_string();
+        lock_ch_b.kernel_channel = "stable".to_string();
+        lock_ch_a.userspace_channel = "verified".to_string();
+        lock_ch_b.userspace_channel = "rolling".to_string();
+        let diff_text = format_profile_diff(&lock_ch_a, &lock_ch_b);
+        assert!(
+            diff_text.contains("~ kernel.channel    rolling -> stable"),
+            "profile diff missing kernel.channel change:\n{}",
+            diff_text
+        );
+        assert!(
+            diff_text.contains("~ userspace.channel verified -> rolling"),
+            "profile diff missing userspace.channel change:\n{}",
+            diff_text
         );
 
         let _ = fs::remove_dir_all(&base);
