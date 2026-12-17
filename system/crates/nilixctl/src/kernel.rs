@@ -1871,6 +1871,7 @@ struct CommonPaths {
     esp_mb_override: Option<u64>,
     cmdline_override: Option<String>,
     proc_root_override: Option<PathBuf>,
+    gui_startup_wait_secs_override: Option<u64>,
     gui_grace_secs_override: Option<u64>,
 }
 
@@ -1912,6 +1913,7 @@ impl CommonPaths {
             esp_mb_override: None,
             cmdline_override: None,
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         }
     }
@@ -1986,6 +1988,12 @@ impl CommonPaths {
             .min(60)
     }
 
+    fn effective_gui_startup_wait_secs(&self, grace_secs: u64) -> u64 {
+        self.gui_startup_wait_secs_override
+            .unwrap_or_else(|| grace_secs.max(30))
+            .min(120)
+    }
+
     fn proc_root(&self) -> &Path {
         self.proc_root_override
             .as_deref()
@@ -2052,32 +2060,30 @@ fn find_running_gui_compositor(proc_root: &Path) -> Option<(u32, String)> {
     None
 }
 
-fn check_gui_compositor_alive(proc_root: &Path, grace_secs: u64) -> Result<String, String> {
-    if grace_secs == 0 {
-        return find_running_gui_compositor(proc_root)
-            .map(|(pid, name)| format!("{} (pid={})", name, pid))
-            .ok_or_else(|| {
-                "GUI display/compositor health check failed under nilix.gui=1: no active compositor found; leaving generation staged".to_string()
-            });
-    }
-
-    let startup_wait = grace_secs.max(30);
+fn check_gui_compositor_alive(
+    proc_root: &Path,
+    startup_wait_secs: u64,
+    grace_secs: u64,
+) -> Result<String, String> {
     let mut first_seen = None;
-    for sec in 0..=startup_wait {
+    for sec in 0..=startup_wait_secs {
         if let Some(found) = find_running_gui_compositor(proc_root) {
             first_seen = Some(found);
             break;
         }
-        if sec < startup_wait {
+        if sec < startup_wait_secs {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
     let Some((first_pid, first_name)) = first_seen else {
         return Err(format!(
             "GUI display/compositor health check failed under nilix.gui=1: no compositor appeared within {}s; leaving generation staged",
-            startup_wait
+            startup_wait_secs
         ));
     };
+    if grace_secs == 0 {
+        return Ok(format!("{} (pid={})", first_name, first_pid));
+    }
     std::thread::sleep(Duration::from_secs(grace_secs));
     match find_running_gui_compositor(proc_root) {
         Some((pid, name)) => Ok(format!(
@@ -2685,7 +2691,8 @@ fn cmd_confirm(
         };
         if need_gui_check {
             let grace = paths.effective_gui_grace_secs();
-            let comp = check_gui_compositor_alive(paths.proc_root(), grace)?;
+            let startup_wait = paths.effective_gui_startup_wait_secs(grace);
+            let comp = check_gui_compositor_alive(paths.proc_root(), startup_wait, grace)?;
             println!(
                 "GUI compositor health check passed ({}) after {}s grace window.",
                 comp, grace
@@ -3668,6 +3675,7 @@ mod tests {
             esp_mb_override: Some(48),
             cmdline_override: Some("nilix.gen=g0005".to_string()),
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         let removed = run_gc_internal(&mut st, &paths, None).unwrap();
@@ -3733,6 +3741,7 @@ mod tests {
             esp_mb_override: None,
             cmdline_override: None,
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         assert_eq!(paths.effective_keep_generations(None), 5);
@@ -3813,6 +3822,7 @@ mod tests {
             esp_mb_override: None,
             cmdline_override: Some("nilix.gen=g0002".to_string()),
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         assert!(paths.require_writable_esp().is_err());
@@ -3884,6 +3894,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: Some("nilix.gen=g0001".to_string()),
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         cmd_confirm(&paths, None, None, false).unwrap();
@@ -3921,6 +3932,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: None,
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         let mut st = LocalKernelState::load(&state_dir).unwrap();
@@ -3954,6 +3966,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: None,
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         assert!(cmd_confirm(&bad_confirm_paths, Some("g0001"), Some("g0003"), false).is_err());
@@ -3981,6 +3994,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: None,
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         let mut retry_st = LocalKernelState::default_empty();
@@ -4094,6 +4108,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: None,
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
 
@@ -4137,6 +4152,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: None,
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         let st = LocalKernelState::default_empty();
@@ -4195,6 +4211,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: None,
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         assert!(install_boot_config_and_commit_state_with_efi(
@@ -4224,6 +4241,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: None,
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         let removed_empty = run_gc_internal(&mut empty_st, &orphan_paths, None).unwrap();
@@ -4269,6 +4287,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: Some("nilix.gen=g0001".to_string()),
             proc_root_override: None,
+            gui_startup_wait_secs_override: None,
             gui_grace_secs_override: None,
         };
         // Also verify orphan per-generation state snapshot (`<state_dir>/g0099/core-bin`)
@@ -4403,6 +4422,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: Some("nilix.gen=g0002".to_string()),
             proc_root_override: Some(proc_dir.clone()),
+            gui_startup_wait_secs_override: Some(0),
             gui_grace_secs_override: Some(0),
         };
         cmd_confirm(&manual_paths, None, None, true).unwrap();
@@ -4451,6 +4471,7 @@ mod tests {
             esp_mb_override: Some(256),
             cmdline_override: Some("nilix.gen=g0002 nilix.gui=1".to_string()),
             proc_root_override: Some(proc_dir.clone()),
+            gui_startup_wait_secs_override: Some(0),
             gui_grace_secs_override: Some(0),
         };
         assert!(cmd_confirm(&gui_paths, None, None, true).is_err());
@@ -4459,16 +4480,32 @@ mod tests {
             GenRole::Staged
         );
 
-        // 3. Live compositor running -> --auto passes and promotes g0002 to known-good!
-        let live_pid = proc_dir.join("99");
-        fs::create_dir_all(&live_pid).unwrap();
-        fs::write(live_pid.join("comm"), "weston\n").unwrap();
-        fs::write(
-            live_pid.join("status"),
-            "Name:\tweston\nState:\tS (sleeping)\n",
-        )
-        .unwrap();
-        cmd_confirm(&gui_paths, None, None, true).unwrap();
+        // 3. Zero grace_secs must STILL retain bounded startup wait for compositor launch!
+        assert_eq!(gui_paths.effective_gui_grace_secs(), 0);
+        let default_wait_paths = CommonPaths {
+            gui_startup_wait_secs_override: None,
+            ..gui_paths
+        };
+        assert!(default_wait_paths.effective_gui_startup_wait_secs(0) >= 30);
+
+        let delayed_proc = proc_dir.clone();
+        let spawner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            let live_pid = delayed_proc.join("99");
+            fs::create_dir_all(&live_pid).unwrap();
+            fs::write(live_pid.join("comm"), "weston\n").unwrap();
+            fs::write(
+                live_pid.join("status"),
+                "Name:\tweston\nState:\tS (sleeping)\n",
+            )
+            .unwrap();
+        });
+        let wait_paths = CommonPaths {
+            gui_startup_wait_secs_override: Some(3),
+            ..default_wait_paths
+        };
+        cmd_confirm(&wait_paths, None, None, true).unwrap();
+        spawner.join().unwrap();
         let st_done = LocalKernelState::load(&state_dir).unwrap();
         assert_eq!(st_done.generations[1].role, GenRole::KnownGood);
         assert!(!tries_path.exists());
