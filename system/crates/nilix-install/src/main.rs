@@ -1743,6 +1743,12 @@ fn read_live_version_id(path: &str) -> String {
     String::from("1.0.0")
 }
 
+fn push_unique_block(blocks: &mut Vec<&'static str>, bid: &'static str) {
+    if !blocks.contains(&bid) {
+        blocks.push(bid);
+    }
+}
+
 fn declarative_blocks_for_install(
     effective_edition: &str,
     pkgs: Option<&[String]>,
@@ -1756,48 +1762,16 @@ fn declarative_blocks_for_install(
         for cid in list {
             match cid.as_str() {
                 "wayland" => {
-                    if !blocks.contains(&"display.wayland") {
-                        blocks.push("display.wayland");
-                    }
-                    if !blocks.contains(&"desktop.apps") {
-                        blocks.push("desktop.apps");
-                    }
+                    push_unique_block(&mut blocks, "display.wayland");
+                    push_unique_block(&mut blocks, "desktop.apps");
                 }
-                "x11" => {
-                    if !blocks.contains(&"display.x11") {
-                        blocks.push("display.x11");
-                    }
-                }
-                "gcc" => {
-                    if !blocks.contains(&"dev.gcc") {
-                        blocks.push("dev.gcc");
-                    }
-                }
-                "rust" => {
-                    if !blocks.contains(&"dev.rust") {
-                        blocks.push("dev.rust");
-                    }
-                }
-                "python" => {
-                    if !blocks.contains(&"dev.python") {
-                        blocks.push("dev.python");
-                    }
-                }
-                "node" => {
-                    if !blocks.contains(&"dev.node") {
-                        blocks.push("dev.node");
-                    }
-                }
-                "go" => {
-                    if !blocks.contains(&"dev.go") {
-                        blocks.push("dev.go");
-                    }
-                }
-                "java" => {
-                    if !blocks.contains(&"dev.java") {
-                        blocks.push("dev.java");
-                    }
-                }
+                "x11" => push_unique_block(&mut blocks, "display.x11"),
+                "gcc" => push_unique_block(&mut blocks, "dev.gcc"),
+                "rust" => push_unique_block(&mut blocks, "dev.rust"),
+                "python" => push_unique_block(&mut blocks, "dev.python"),
+                "node" => push_unique_block(&mut blocks, "dev.node"),
+                "go" => push_unique_block(&mut blocks, "dev.go"),
+                "java" => push_unique_block(&mut blocks, "dev.java"),
                 _ => {}
             }
         }
