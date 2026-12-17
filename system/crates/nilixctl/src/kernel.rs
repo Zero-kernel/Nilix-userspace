@@ -37,7 +37,7 @@ const DEFAULT_CONFIG_PATH: &str = "/etc/nilix/kernel.toml";
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Int(i64),
@@ -47,31 +47,31 @@ enum JsonVal {
 }
 
 impl JsonVal {
-    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
+    pub(crate) fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
         match self {
             JsonVal::Obj(m) => Some(m),
             _ => None,
         }
     }
-    fn as_arr(&self) -> Option<&[JsonVal]> {
+    pub(crate) fn as_arr(&self) -> Option<&[JsonVal]> {
         match self {
             JsonVal::Arr(a) => Some(a),
             _ => None,
         }
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             JsonVal::Str(s) => Some(s),
             _ => None,
         }
     }
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             JsonVal::Int(n) if *n >= 0 => Some(*n as u64),
             _ => None,
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             JsonVal::Bool(b) => Some(*b),
             _ => None,
@@ -79,13 +79,13 @@ impl JsonVal {
     }
 }
 
-struct JsonParser<'a> {
+pub(crate) struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> JsonParser<'a> {
-    fn parse(input: &'a str) -> Result<JsonVal, String> {
+    pub(crate) fn parse(input: &'a str) -> Result<JsonVal, String> {
         let mut p = Self {
             bytes: input.as_bytes(),
             pos: 0,
@@ -273,7 +273,7 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -890,7 +890,7 @@ fn parse_kernel_toml_gui_grace_secs(config_path: &Path) -> Option<u64> {
         .map(|n| n as u64)
 }
 
-fn write_file_synced(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_synced(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating {}: {}", parent.display(), e))?;
@@ -3574,6 +3574,100 @@ pub fn run_kernel_cli(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveKernelInfo {
+    pub generation_id: String,
+    pub version: String,
+    pub kernel_sha256: String,
+    pub kernel_abi_level: u64,
+}
+
+pub(crate) fn read_active_kernel_info(state_dir: &Path) -> Option<ActiveKernelInfo> {
+    let idx_path = state_dir.join("index.json");
+    if !idx_path.is_file() {
+        return None;
+    }
+    let state = LocalKernelState::load(state_dir).ok()?;
+    let active = state
+        .generations
+        .iter()
+        .find(|g| g.role == GenRole::Staged)
+        .or_else(|| state.known_good())
+        .or_else(|| state.generations.last())?;
+    Some(ActiveKernelInfo {
+        generation_id: active.id.clone(),
+        version: active.version.clone(),
+        kernel_sha256: active.kernel_sha256.clone(),
+        kernel_abi_level: active.kernel_abi_level,
+    })
+}
+
+pub(crate) fn sync_boot_cmdline_append(
+    state_dir: &Path,
+    esp_dir: Option<&Path>,
+    prev_tokens: &[String],
+    next_tokens: &[String],
+) -> Result<bool, String> {
+    let idx_path = state_dir.join("index.json");
+    if !idx_path.is_file() {
+        return Ok(false);
+    }
+    let mut state = LocalKernelState::load(state_dir)?;
+    let next_set: BTreeSet<&str> = next_tokens.iter().map(String::as_str).collect();
+    let prev_set: BTreeSet<&str> = prev_tokens.iter().map(String::as_str).collect();
+
+    let mut updated_tokens: Vec<String> = Vec::new();
+    for tok in state.base_cmdline.split_ascii_whitespace() {
+        if prev_set.contains(tok) && !next_set.contains(tok) {
+            continue;
+        }
+        if !updated_tokens.iter().any(|existing| existing == tok) {
+            updated_tokens.push(tok.to_string());
+        }
+    }
+    for tok in next_tokens {
+        if !updated_tokens.iter().any(|existing| existing == tok) {
+            updated_tokens.push(tok.clone());
+        }
+    }
+    let new_base = updated_tokens.join(" ");
+    if new_base == state.base_cmdline {
+        return Ok(false);
+    }
+    state.base_cmdline = new_base;
+
+    let known_good_id = state
+        .known_good()
+        .map(|g| g.id.clone())
+        .or_else(|| state.generations.first().map(|g| g.id.clone()));
+    let default_id = state
+        .generations
+        .iter()
+        .find(|g| g.role == GenRole::Staged)
+        .map(|g| g.id.clone())
+        .or_else(|| known_good_id.clone());
+
+    let rendered_cfg = if let (Some(def_id), Some(kg_id)) = (&default_id, &known_good_id) {
+        Some(render_schema_v2_boot_cfg(&state, def_id, kg_id)?)
+    } else {
+        None
+    };
+
+    let staged_idx = state.stage_save(state_dir)?;
+    if let (Some(esp), Some(cfg_text)) = (esp_dir, rendered_cfg.as_deref()) {
+        if esp.join("loader/nilix.cfg").is_file() || esp.join("EFI").is_dir() {
+            if let Err(err) =
+                atomic_install_boot_config(esp, cfg_text, BootTriesAction::PreserveExisting)
+            {
+                let _ = fs::remove_file(&staged_idx);
+                return Err(err);
+            }
+        }
+    }
+    LocalKernelState::commit_staged_save(&staged_idx, state_dir)?;
+    Ok(true)
 }
 
 #[cfg(test)]

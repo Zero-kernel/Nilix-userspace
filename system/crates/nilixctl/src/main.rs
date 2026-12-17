@@ -1,5 +1,6 @@
 //! `nilixctl` — Unified service & system control CLI for Nilix.
 
+mod distro;
 mod ed25519;
 mod kernel;
 mod sha256;
@@ -32,7 +33,12 @@ fn print_usage() {
            mem                   Show memory counters from /proc/meminfo\n\
          \n\
          Rolling kernel management:\n\
-           kernel <subcmd> ...   Manage rolling kernel generations (list/status/update/confirm/rollback/gc/pin/channel/migrate)"
+           kernel <subcmd> ...   Manage rolling kernel generations (list/status/update/confirm/rollback/gc/pin/channel/migrate)\n\
+         \n\
+         Declarative userspace blocks & profiles (P3):\n\
+           block <subcmd> ...    Manage declarative blocks (list/info/add/rm)\n\
+           apply [options]       Converge system to /etc/nilix/system.toml\n\
+           profile <subcmd> ...  Inspect or roll back userspace profiles (list/status/diff/rollback/gc)"
     );
 }
 
@@ -219,6 +225,9 @@ fn main() {
         "mounts" => cmd_mounts(),
         "mem" => cmd_mem(),
         "kernel" => kernel::run_kernel_cli(&args[idx + 1..]),
+        "block" => distro::run_block_cli(&args[idx + 1..]),
+        "apply" => distro::run_apply_cli(&args[idx + 1..]),
+        "profile" => distro::run_profile_cli(&args[idx + 1..]),
         other => {
             eprintln!("nilixctl: unknown command '{}'", other);
             print_usage();
