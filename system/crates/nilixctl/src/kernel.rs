@@ -3640,18 +3640,38 @@ pub(crate) fn sync_kernel_channels(
     Ok(true)
 }
 
-pub(crate) fn preflight_esp_writable(esp_dir: &Path, esp_explicit: bool) -> Result<(), String> {
-    let has_esp_layout = esp_dir.join("loader/nilix.cfg").is_file() || esp_dir.join("EFI").is_dir();
+pub(crate) fn preflight_boot_sync(
+    state_dir: &Path,
+    esp_dir: Option<&Path>,
+    esp_explicit: bool,
+    check_proc_mounts: bool,
+    boot_cmdline_sync_needed: bool,
+) -> Result<(), String> {
+    // Acquire state lock and validate index parseability up front before any
+    // package or overlay mutations run.
+    let _state_lock = acquire_state_lock(state_dir)?;
+    let state = LocalKernelState::load(state_dir)?;
+
+    if !esp_explicit && !boot_cmdline_sync_needed {
+        return Ok(());
+    }
+    let Some(esp) = esp_dir else {
+        return Ok(());
+    };
+    let has_esp_layout = esp.join("loader/nilix.cfg").is_file() || esp.join("EFI").is_dir();
     if !has_esp_layout {
-        return Err(format!(
-            "explicit --esp {} does not look like a Nilix ESP (missing loader/nilix.cfg and EFI/)",
-            esp_dir.display()
-        ));
+        if esp_explicit {
+            return Err(format!(
+                "explicit --esp {} does not look like a Nilix ESP (missing loader/nilix.cfg and EFI/)",
+                esp.display()
+            ));
+        }
+        return Ok(());
     }
     let paths = CommonPaths {
-        esp_dir: esp_dir.to_path_buf(),
-        esp_explicit,
-        state_dir: PathBuf::from(DEFAULT_STATE_DIR),
+        esp_dir: esp.to_path_buf(),
+        esp_explicit: !check_proc_mounts,
+        state_dir: state_dir.to_path_buf(),
         keys_dir: PathBuf::from(DEFAULT_KEYS_DIR),
         config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
         esp_mb_override: None,
@@ -3660,11 +3680,32 @@ pub(crate) fn preflight_esp_writable(esp_dir: &Path, esp_explicit: bool) -> Resu
         gui_startup_wait_secs_override: None,
         gui_grace_secs_override: None,
     };
-    paths.require_writable_esp()?;
+    if let Err(err) = paths.require_writable_esp() {
+        if esp_explicit {
+            return Err(err);
+        }
+        return Ok(());
+    }
     // Verify actual write access to the ESP loader directory even when
     // `--esp` was explicitly supplied (catches read-only mounts/directories).
-    let _esp_lock = acquire_esp_lock(esp_dir)
-        .map_err(|e| format!("ESP at {} is not writable: {}", esp_dir.display(), e))?;
+    let _esp_lock = match acquire_esp_lock(esp) {
+        Ok(guard) => guard,
+        Err(err) => {
+            if esp_explicit {
+                return Err(format!("ESP at {} is not writable: {}", esp.display(), err));
+            }
+            return Ok(());
+        }
+    };
+    // When boot cmdline sync will run against a writable managed Schema v2 ESP,
+    // refuse a missing/empty generation index before mutating packages or files.
+    if boot_cmdline_sync_needed && state.generations.is_empty() && esp_has_managed_layout(esp)? {
+        return Err(format!(
+            "refusing boot cmdline sync on {}: ESP already has a managed Schema v2 menu or generation directories, but state index in {} is missing/empty",
+            esp.display(),
+            state_dir.display()
+        ));
+    }
     Ok(())
 }
 
