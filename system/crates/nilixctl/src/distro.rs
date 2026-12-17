@@ -1269,7 +1269,7 @@ impl Registry {
         let c_enable_set: BTreeSet<String> = c_enable.iter().cloned().collect();
         let c_disable_set: BTreeSet<String> = c_disable.iter().cloned().collect();
         let mut enable_merged = Vec::new();
-        for b in p_enable.into_iter().chain(c_enable.into_iter()) {
+        for b in p_enable.into_iter().chain(c_enable) {
             if !enable_merged.contains(&b) {
                 enable_merged.push(b);
             }
@@ -1303,7 +1303,7 @@ impl Registry {
         let mut extra_merged = Vec::new();
         for p in require_str_list(p_pkg, "extra_install", &parent_path, true)?
             .into_iter()
-            .chain(require_str_list(c_pkg, "extra_install", ctx, true)?.into_iter())
+            .chain(require_str_list(c_pkg, "extra_install", ctx, true)?)
         {
             if !extra_merged.contains(&p) {
                 extra_merged.push(p);
@@ -1312,7 +1312,7 @@ impl Registry {
         let mut excl_merged = Vec::new();
         for p in require_str_list(p_pkg, "exclude", &parent_path, true)?
             .into_iter()
-            .chain(require_str_list(c_pkg, "exclude", ctx, true)?.into_iter())
+            .chain(require_str_list(c_pkg, "exclude", ctx, true)?)
         {
             if !excl_merged.contains(&p) {
                 excl_merged.push(p);
