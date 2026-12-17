@@ -1993,15 +1993,7 @@ impl CommonPaths {
     }
 }
 
-const GUI_COMPOSITOR_NAMES: &[&str] = &[
-    "weston",
-    "xorg",
-    "gnome-shell",
-    "mutter",
-    "kwin_wayland",
-    "plasmashell",
-    "seatd",
-];
+const GUI_COMPOSITOR_NAMES: &[&str] = &["weston", "xorg", "gnome-shell", "mutter", "kwin_wayland"];
 
 fn is_gui_compositor_name(name: &str) -> bool {
     let base = name
@@ -2992,6 +2984,71 @@ fn run_gc_internal(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(format!("failed reading {}: {}", gen_root.display(), e));
+            }
+        }
+
+        // Also reclaim orphaned per-generation rootfs snapshot directories
+        // (`<state_dir>/gNNNN`) left behind by interrupted updates, under the
+        // exact same reliable-index, running-gen, and boot-cfg protections.
+        match fs::read_dir(&paths.state_dir) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let entry = entry_res.map_err(|e| {
+                        format!("failed iterating {}: {}", paths.state_dir.display(), e)
+                    })?;
+                    let name = match entry.file_name().into_string() {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    let name_lower = name.to_ascii_lowercase();
+                    let is_gen_dir_name = name_lower.len() >= 2
+                        && name_lower.starts_with('g')
+                        && name_lower[1..].bytes().all(|b| b.is_ascii_digit());
+                    if !is_gen_dir_name {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let is_indexed = state
+                        .generations
+                        .iter()
+                        .any(|g| g.id.eq_ignore_ascii_case(&name_lower));
+                    let is_running = running_id
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(&name_lower));
+                    let is_referenced = cfg_refs.contains(&name_lower);
+                    if !is_indexed && !is_running && !is_referenced {
+                        match fs::remove_dir_all(&path) {
+                            Ok(()) => {
+                                if !orphan_removed
+                                    .iter()
+                                    .any(|r| r.eq_ignore_ascii_case(&name_lower))
+                                {
+                                    orphan_removed.push(name);
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                failed_removals.push(format!(
+                                    "{} ({}): {}",
+                                    name,
+                                    path.display(),
+                                    e
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed reading {}: {}",
+                    paths.state_dir.display(),
+                    e
+                ));
             }
         }
     }
@@ -4214,10 +4271,26 @@ mod tests {
             proc_root_override: None,
             gui_grace_secs_override: None,
         };
+        // Also verify orphan per-generation state snapshot (`<state_dir>/g0099/core-bin`)
+        // left behind by an interrupted update is reclaimed by GC while indexed `g0001` stays!
+        let fat_state_dir_ref = fat_paths.state_dir.clone();
+        fs::create_dir_all(fat_state_dir_ref.join("g0001/core-bin")).unwrap();
+        fs::write(fat_state_dir_ref.join("g0001/core-bin/nilix-init"), b"keep").unwrap();
+        fs::create_dir_all(fat_state_dir_ref.join("g0099/core-bin")).unwrap();
+        fs::write(
+            fat_state_dir_ref.join("g0099/core-bin/nilix-init"),
+            b"orphan",
+        )
+        .unwrap();
         let removed_case = run_gc_internal(&mut fat_st, &fat_paths, None).unwrap();
-        assert_eq!(removed_case, vec!["G9999"]);
+        assert!(removed_case.contains(&"G9999".to_string()));
+        assert!(removed_case.contains(&"g0099".to_string()));
         assert!(fat_case_esp.join("nilix/gen/G0001/kernel.elf").is_file());
         assert!(!fat_case_esp.join("nilix/gen/G9999").exists());
+        assert!(fat_state_dir_ref
+            .join("g0001/core-bin/nilix-init")
+            .is_file());
+        assert!(!fat_state_dir_ref.join("g0099").exists());
 
         // Verify `restore_esp_boot_state` restores tries + tries.bak + active EFI.
         fs::remove_file(&tries_path).unwrap();
@@ -4337,7 +4410,8 @@ mod tests {
         assert_eq!(st_mid.generations[1].role, GenRole::Staged);
         assert_eq!(fs::read_to_string(&tries_path).unwrap(), "g0002 2\n");
 
-        // 2. confirm_mode = "auto" with nilix.gui=1: missing or zombie compositor fails --auto!
+        // 2. confirm_mode = "auto" with nilix.gui=1: missing, zombie compositor, or
+        //    seatd/desktop-client-only processes must NOT satisfy the compositor gate!
         fs::write(
             &toml_path,
             "channel = \"rolling\"\nconfirm_mode = \"auto\"\n",
@@ -4349,6 +4423,22 @@ mod tests {
         fs::write(
             zombie_pid.join("status"),
             "Name:\tweston\nState:\tZ (zombie)\n",
+        )
+        .unwrap();
+        let seatd_pid = proc_dir.join("43");
+        fs::create_dir_all(&seatd_pid).unwrap();
+        fs::write(seatd_pid.join("comm"), "seatd\n").unwrap();
+        fs::write(
+            seatd_pid.join("status"),
+            "Name:\tseatd\nState:\tS (sleeping)\n",
+        )
+        .unwrap();
+        let plasma_pid = proc_dir.join("44");
+        fs::create_dir_all(&plasma_pid).unwrap();
+        fs::write(plasma_pid.join("comm"), "plasmashell\n").unwrap();
+        fs::write(
+            plasma_pid.join("status"),
+            "Name:\tplasmashell\nState:\tS (sleeping)\n",
         )
         .unwrap();
 
