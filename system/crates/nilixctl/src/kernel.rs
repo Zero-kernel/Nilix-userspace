@@ -649,13 +649,13 @@ extern "C" {
 
 const LOCK_EX: i32 = 2;
 
-struct DirLockGuard {
+pub(crate) struct DirLockGuard {
     _file: File,
 }
 
 /// Acquire an exclusive advisory lock inside `dir` so concurrent mutating
-/// `nilixctl kernel` commands serialize cleanly.
-fn acquire_dir_lock(dir: &Path, lock_name: &str) -> Result<DirLockGuard, String> {
+/// `nilixctl` commands serialize cleanly.
+pub(crate) fn acquire_dir_lock(dir: &Path, lock_name: &str) -> Result<DirLockGuard, String> {
     fs::create_dir_all(dir).map_err(|e| format!("failed creating {}: {}", dir.display(), e))?;
     let lock_path = dir.join(lock_name);
     let file = OpenOptions::new()
@@ -3633,6 +3633,34 @@ pub(crate) fn sync_kernel_channels(
     Ok(true)
 }
 
+pub(crate) fn preflight_esp_writable(esp_dir: &Path, esp_explicit: bool) -> Result<(), String> {
+    let has_esp_layout = esp_dir.join("loader/nilix.cfg").is_file() || esp_dir.join("EFI").is_dir();
+    if !has_esp_layout {
+        return Err(format!(
+            "explicit --esp {} does not look like a Nilix ESP (missing loader/nilix.cfg and EFI/)",
+            esp_dir.display()
+        ));
+    }
+    let paths = CommonPaths {
+        esp_dir: esp_dir.to_path_buf(),
+        esp_explicit,
+        state_dir: PathBuf::from(DEFAULT_STATE_DIR),
+        keys_dir: PathBuf::from(DEFAULT_KEYS_DIR),
+        config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+        esp_mb_override: None,
+        cmdline_override: None,
+        proc_root_override: None,
+        gui_startup_wait_secs_override: None,
+        gui_grace_secs_override: None,
+    };
+    paths.require_writable_esp()?;
+    // Verify actual write access to the ESP loader directory even when
+    // `--esp` was explicitly supplied (catches read-only mounts/directories).
+    let _esp_lock = acquire_esp_lock(esp_dir)
+        .map_err(|e| format!("ESP at {} is not writable: {}", esp_dir.display(), e))?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_boot_cmdline_append(
     state_dir: &Path,
@@ -3680,7 +3708,15 @@ pub(crate) fn sync_boot_cmdline_append(
     // Acquire locks in canonical state-then-ESP order to serialize with
     // `kernel update`, `confirm`, `rollback`, `gc`, `channel`, and `migrate`.
     let _state_lock = acquire_state_lock(state_dir)?;
-    let _esp_lock = acquire_esp_lock(esp)?;
+    let _esp_lock = match acquire_esp_lock(esp) {
+        Ok(guard) => guard,
+        Err(err) => {
+            if esp_explicit {
+                return Err(err);
+            }
+            return Ok(BootCmdlineSyncResult::PendingNoEsp);
+        }
+    };
     let mut state = LocalKernelState::load(state_dir)?;
     let mut migrated = false;
 
