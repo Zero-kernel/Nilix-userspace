@@ -3604,17 +3604,108 @@ pub(crate) fn read_active_kernel_info(state_dir: &Path) -> Option<ActiveKernelIn
     })
 }
 
-pub(crate) fn sync_boot_cmdline_append(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BootCmdlineSyncResult {
+    Synced,
+    PendingNoEsp,
+}
+
+pub(crate) fn sync_kernel_channels(
     state_dir: &Path,
-    esp_dir: Option<&Path>,
-    prev_tokens: &[String],
-    next_tokens: &[String],
+    kernel_channel: &str,
+    userspace_channel: &str,
 ) -> Result<bool, String> {
     let idx_path = state_dir.join("index.json");
     if !idx_path.is_file() {
         return Ok(false);
     }
+    let _state_lock = acquire_state_lock(state_dir)?;
     let mut state = LocalKernelState::load(state_dir)?;
+    let mut changed = false;
+    if state.channel != kernel_channel {
+        state.channel = kernel_channel.to_string();
+        changed = true;
+    }
+    if state.userspace_channel != userspace_channel {
+        state.userspace_channel = userspace_channel.to_string();
+        changed = true;
+    }
+    if !changed {
+        return Ok(false);
+    }
+    state.save(state_dir)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_boot_cmdline_append(
+    state_dir: &Path,
+    esp_dir: Option<&Path>,
+    esp_explicit: bool,
+    prev_tokens: &[String],
+    next_tokens: &[String],
+    kernel_channel: &str,
+    userspace_channel: &str,
+    force_reconcile: bool,
+) -> Result<BootCmdlineSyncResult, String> {
+    let Some(esp) = esp_dir else {
+        return Ok(BootCmdlineSyncResult::PendingNoEsp);
+    };
+    let has_esp_layout = esp.join("loader/nilix.cfg").is_file() || esp.join("EFI").is_dir();
+    if !has_esp_layout {
+        if esp_explicit {
+            return Err(format!(
+                "explicit --esp {} does not look like a Nilix ESP (missing loader/nilix.cfg and EFI/)",
+                esp.display()
+            ));
+        }
+        return Ok(BootCmdlineSyncResult::PendingNoEsp);
+    }
+
+    let paths = CommonPaths {
+        esp_dir: esp.to_path_buf(),
+        esp_explicit,
+        state_dir: state_dir.to_path_buf(),
+        keys_dir: PathBuf::from(DEFAULT_KEYS_DIR),
+        config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+        esp_mb_override: None,
+        cmdline_override: None,
+        proc_root_override: None,
+        gui_startup_wait_secs_override: None,
+        gui_grace_secs_override: None,
+    };
+    if let Err(err) = paths.require_writable_esp() {
+        if esp_explicit {
+            return Err(err);
+        }
+        return Ok(BootCmdlineSyncResult::PendingNoEsp);
+    }
+
+    // Acquire locks in canonical state-then-ESP order to serialize with
+    // `kernel update`, `confirm`, `rollback`, `gc`, `channel`, and `migrate`.
+    let _state_lock = acquire_state_lock(state_dir)?;
+    let _esp_lock = acquire_esp_lock(esp)?;
+    let mut state = LocalKernelState::load(state_dir)?;
+    let mut migrated = false;
+
+    if state.generations.is_empty() {
+        state.channel = kernel_channel.to_string();
+        state.userspace_channel = userspace_channel.to_string();
+        if esp_has_managed_layout(esp)? {
+            return Err(format!(
+                "refusing boot cmdline sync on {}: ESP already has a managed Schema v2 menu or generation directories, but state index in {} is missing/empty",
+                esp.display(),
+                state_dir.display()
+            ));
+        }
+        if esp.join("kernel.elf").is_file() {
+            migrate_legacy_esp_into_state(&paths, &mut state)?;
+            migrated = true;
+        } else {
+            return Ok(BootCmdlineSyncResult::PendingNoEsp);
+        }
+    }
+
     let next_set: BTreeSet<&str> = next_tokens.iter().map(String::as_str).collect();
     let prev_set: BTreeSet<&str> = prev_tokens.iter().map(String::as_str).collect();
 
@@ -3633,10 +3724,12 @@ pub(crate) fn sync_boot_cmdline_append(
         }
     }
     let new_base = updated_tokens.join(" ");
-    if new_base == state.base_cmdline {
-        return Ok(false);
-    }
+    let base_changed = new_base != state.base_cmdline;
+    let channel_changed =
+        state.channel != kernel_channel || state.userspace_channel != userspace_channel;
     state.base_cmdline = new_base;
+    state.channel = kernel_channel.to_string();
+    state.userspace_channel = userspace_channel.to_string();
 
     let known_good_id = state
         .known_good()
@@ -3649,25 +3742,24 @@ pub(crate) fn sync_boot_cmdline_append(
         .map(|g| g.id.clone())
         .or_else(|| known_good_id.clone());
 
-    let rendered_cfg = if let (Some(def_id), Some(kg_id)) = (&default_id, &known_good_id) {
-        Some(render_schema_v2_boot_cfg(&state, def_id, kg_id)?)
-    } else {
-        None
+    let (Some(def_id), Some(kg_id)) = (&default_id, &known_good_id) else {
+        return Ok(BootCmdlineSyncResult::PendingNoEsp);
     };
+    let cfg_text = render_schema_v2_boot_cfg(&state, def_id, kg_id)?;
+    let existing_cfg = fs::read_to_string(esp.join("loader/nilix.cfg")).ok();
+    let cfg_differs = existing_cfg.as_deref() != Some(cfg_text.as_str());
 
-    let staged_idx = state.stage_save(state_dir)?;
-    if let (Some(esp), Some(cfg_text)) = (esp_dir, rendered_cfg.as_deref()) {
-        if esp.join("loader/nilix.cfg").is_file() || esp.join("EFI").is_dir() {
-            if let Err(err) =
-                atomic_install_boot_config(esp, cfg_text, BootTriesAction::PreserveExisting)
-            {
-                let _ = fs::remove_file(&staged_idx);
-                return Err(err);
-            }
-        }
+    if !base_changed && !channel_changed && !cfg_differs && !migrated && !force_reconcile {
+        return Ok(BootCmdlineSyncResult::Synced);
     }
-    LocalKernelState::commit_staged_save(&staged_idx, state_dir)?;
-    Ok(true)
+
+    install_boot_config_and_commit_state(
+        &paths,
+        &state,
+        &cfg_text,
+        BootTriesAction::PreserveExisting,
+    )?;
+    Ok(BootCmdlineSyncResult::Synced)
 }
 
 #[cfg(test)]

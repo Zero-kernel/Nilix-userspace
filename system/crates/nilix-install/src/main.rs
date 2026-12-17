@@ -1166,9 +1166,11 @@ pub fn run_install_with_progress(
                         .unwrap_or(false);
                     if is_real_file {
                         if let Ok(text) = fs::read_to_string(&desktop_script) {
-                            if text.contains("weston")
-                                || text.contains("Xorg")
-                                || text.contains("nilix-glibc-desktop")
+                            let is_gui_gated = text.contains("nilix.gui=1");
+                            if !is_gui_gated
+                                && (text.contains("weston")
+                                    || text.contains("Xorg")
+                                    || text.contains("nilix-glibc-desktop"))
                             {
                                 let backup =
                                     target.join("etc/nilix/boot-script.sh.desktop-disabled");
@@ -1893,6 +1895,278 @@ fn render_installed_system_toml(
     out
 }
 
+#[derive(Clone, Debug)]
+enum MiniJson {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<MiniJson>),
+    Obj(Vec<(String, MiniJson)>),
+}
+
+impl MiniJson {
+    fn parse(input: &str) -> Option<Self> {
+        let mut idx = 0usize;
+        let bytes = input.as_bytes();
+        let val = Self::parse_value(bytes, &mut idx)?;
+        Self::skip_ws(bytes, &mut idx);
+        if idx == bytes.len() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn skip_ws(b: &[u8], i: &mut usize) {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\n' | b'\r' | b'\t') {
+            *i += 1;
+        }
+    }
+
+    fn parse_str(b: &[u8], i: &mut usize) -> Option<String> {
+        if *i >= b.len() || b[*i] != b'"' {
+            return None;
+        }
+        *i += 1;
+        let mut out = String::new();
+        while *i < b.len() {
+            let c = b[*i];
+            if c == b'"' {
+                *i += 1;
+                return Some(out);
+            }
+            if c == b'\\' {
+                *i += 1;
+                if *i >= b.len() {
+                    return None;
+                }
+                match b[*i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'u' => {
+                        if *i + 4 >= b.len() {
+                            return None;
+                        }
+                        let hex = std::str::from_utf8(&b[*i + 1..*i + 5]).ok()?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                        *i += 4;
+                    }
+                    _ => return None,
+                }
+                *i += 1;
+            } else {
+                let start = *i;
+                while *i < b.len() && b[*i] != b'"' && b[*i] != b'\\' {
+                    *i += 1;
+                }
+                out.push_str(std::str::from_utf8(&b[start..*i]).ok()?);
+            }
+        }
+        None
+    }
+
+    fn parse_value(b: &[u8], i: &mut usize) -> Option<Self> {
+        Self::skip_ws(b, i);
+        if *i >= b.len() {
+            return None;
+        }
+        match b[*i] {
+            b'"' => Self::parse_str(b, i).map(MiniJson::Str),
+            b'{' => {
+                *i += 1;
+                let mut entries = Vec::new();
+                Self::skip_ws(b, i);
+                if *i < b.len() && b[*i] == b'}' {
+                    *i += 1;
+                    return Some(MiniJson::Obj(entries));
+                }
+                loop {
+                    Self::skip_ws(b, i);
+                    let k = Self::parse_str(b, i)?;
+                    Self::skip_ws(b, i);
+                    if *i >= b.len() || b[*i] != b':' {
+                        return None;
+                    }
+                    *i += 1;
+                    let v = Self::parse_value(b, i)?;
+                    entries.push((k, v));
+                    Self::skip_ws(b, i);
+                    if *i >= b.len() {
+                        return None;
+                    }
+                    if b[*i] == b',' {
+                        *i += 1;
+                        continue;
+                    }
+                    if b[*i] == b'}' {
+                        *i += 1;
+                        return Some(MiniJson::Obj(entries));
+                    }
+                    return None;
+                }
+            }
+            b'[' => {
+                *i += 1;
+                let mut items = Vec::new();
+                Self::skip_ws(b, i);
+                if *i < b.len() && b[*i] == b']' {
+                    *i += 1;
+                    return Some(MiniJson::Arr(items));
+                }
+                loop {
+                    let v = Self::parse_value(b, i)?;
+                    items.push(v);
+                    Self::skip_ws(b, i);
+                    if *i >= b.len() {
+                        return None;
+                    }
+                    if b[*i] == b',' {
+                        *i += 1;
+                        continue;
+                    }
+                    if b[*i] == b']' {
+                        *i += 1;
+                        return Some(MiniJson::Arr(items));
+                    }
+                    return None;
+                }
+            }
+            b't' if b[*i..].starts_with(b"true") => {
+                *i += 4;
+                Some(MiniJson::Bool(true))
+            }
+            b'f' if b[*i..].starts_with(b"false") => {
+                *i += 5;
+                Some(MiniJson::Bool(false))
+            }
+            b'n' if b[*i..].starts_with(b"null") => {
+                *i += 4;
+                Some(MiniJson::Null)
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = *i;
+                while *i < b.len()
+                    && matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    *i += 1;
+                }
+                let s = std::str::from_utf8(&b[start..*i]).ok()?;
+                Some(MiniJson::Num(s.to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    fn obj_get(&self, key: &str) -> Option<&MiniJson> {
+        if let MiniJson::Obj(entries) = self {
+            entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
+
+    fn obj_get_mut(&mut self, key: &str) -> Option<&mut MiniJson> {
+        if let MiniJson::Obj(entries) = self {
+            entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
+
+    fn obj_set(&mut self, key: &str, val: MiniJson) {
+        if let MiniJson::Obj(entries) = self {
+            if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == key) {
+                *existing = val;
+            } else {
+                entries.push((key.to_string(), val));
+            }
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        if let MiniJson::Str(s) = self {
+            Some(s.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn to_pretty(&self, indent: usize) -> String {
+        let pad = " ".repeat(indent);
+        let child_pad = " ".repeat(indent + 2);
+        match self {
+            MiniJson::Null => "null".to_string(),
+            MiniJson::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            MiniJson::Num(n) => n.clone(),
+            MiniJson::Str(s) => format!("\"{}\"", escape_quoted(s)),
+            MiniJson::Arr(items) => {
+                if items.is_empty() {
+                    return "[]".to_string();
+                }
+                let all_scalars = items
+                    .iter()
+                    .all(|v| matches!(v, MiniJson::Str(_) | MiniJson::Num(_) | MiniJson::Bool(_)));
+                if all_scalars && items.len() <= 8 {
+                    let parts: Vec<String> = items.iter().map(|v| v.to_pretty(0)).collect();
+                    return format!("[{}]", parts.join(", "));
+                }
+                let mut out = String::from("[\n");
+                for (idx, item) in items.iter().enumerate() {
+                    out.push_str(&child_pad);
+                    out.push_str(&item.to_pretty(indent + 2));
+                    if idx + 1 < items.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&pad);
+                out.push(']');
+                out
+            }
+            MiniJson::Obj(entries) => {
+                if entries.is_empty() {
+                    return "{}".to_string();
+                }
+                let mut out = String::from("{\n");
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    out.push_str(&child_pad);
+                    out.push_str(&format!(
+                        "\"{}\": {}",
+                        escape_quoted(k),
+                        v.to_pretty(indent + 2)
+                    ));
+                    if idx + 1 < entries.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&pad);
+                out.push('}');
+                out
+            }
+        }
+    }
+}
+
+fn target_managed_file_exists(target_root: &Path, abs_target: &str) -> bool {
+    let rel = abs_target.trim_start_matches('/');
+    if rel.is_empty() || rel.split('/').any(|s| s == "..") {
+        return false;
+    }
+    let full = target_root.join(rel);
+    fs::symlink_metadata(&full)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
 fn seed_installed_declarative_state(
     target: &Path,
     effective_edition: &str,
@@ -1925,48 +2199,137 @@ fn seed_installed_declarative_state(
         0o644,
     )?;
 
-    if !lock_path.is_file() || pkgs.is_some() {
-        let mut src_hasher = crate::sha256::Sha256::new();
-        src_hasher.update(&final_toml_bytes);
-        let src_sha = src_hasher.finalize_hex();
-        let blocks_json: Vec<String> = blocks.iter().map(|b| format!("\"{}\"", b)).collect();
-        let version = escape_quoted(&read_live_version_id("/etc/os-release"));
-        let lock_json = format!(
-            "{{\n\
-               \"schema_version\": 1,\n\
-               \"profile_id\": \"p0001\",\n\
-               \"created_at\": \"1970-01-01T00:00:00Z\",\n\
-               \"source_config_sha256\": \"{}\",\n\
-               \"kernel\": {{\n\
-                 \"generation_id\": \"g0001\",\n\
-                 \"channel\": \"rolling\",\n\
-                 \"version\": \"{}\",\n\
-                 \"kernel_sha256\": \"{}\",\n\
-                 \"kernel_abi_level\": 14\n\
-               }},\n\
-               \"userspace\": {{\n\
-                 \"substrate\": \"{}\",\n\
-                 \"channel\": \"verified\",\n\
-                 \"snapshot\": \"installed\",\n\
-                 \"resolved_blocks\": [{}],\n\
-                 \"packages\": [],\n\
-                 \"managed_files\": [],\n\
-                 \"enabled_services\": [\"network\", \"firewall\"]\n\
-               }}\n\
-             }}\n",
-            src_sha,
-            version,
-            escape_quoted(kernel_sha256),
-            escape_quoted(substrate),
-            blocks_json.join(", ")
+    let mut src_hasher = crate::sha256::Sha256::new();
+    src_hasher.update(&final_toml_bytes);
+    let src_sha = src_hasher.finalize_hex();
+    let live_version = read_live_version_id("/etc/os-release");
+
+    // Preserve any existing tarball lock inventory (`packages`, `managed_files`,
+    // `snapshot`, `enabled_services`) while ALWAYS binding `source_config_sha256`,
+    // `kernel.kernel_sha256`, and `kernel.version` to the actually installed system.
+    let existing_lock = fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|raw| MiniJson::parse(&raw));
+
+    let final_lock = if let Some(mut doc @ MiniJson::Obj(_)) = existing_lock {
+        doc.obj_set("profile_id", MiniJson::Str("p0001".to_string()));
+        doc.obj_set("source_config_sha256", MiniJson::Str(src_sha.clone()));
+        if let Some(kobj) = doc.obj_get_mut("kernel") {
+            kobj.obj_set("generation_id", MiniJson::Str("g0001".to_string()));
+            kobj.obj_set("version", MiniJson::Str(live_version.clone()));
+            kobj.obj_set("kernel_sha256", MiniJson::Str(kernel_sha256.to_string()));
+        } else {
+            doc.obj_set(
+                "kernel",
+                MiniJson::Obj(vec![
+                    (
+                        "generation_id".to_string(),
+                        MiniJson::Str("g0001".to_string()),
+                    ),
+                    ("channel".to_string(), MiniJson::Str("rolling".to_string())),
+                    ("version".to_string(), MiniJson::Str(live_version.clone())),
+                    (
+                        "kernel_sha256".to_string(),
+                        MiniJson::Str(kernel_sha256.to_string()),
+                    ),
+                    (
+                        "kernel_abi_level".to_string(),
+                        MiniJson::Num("14".to_string()),
+                    ),
+                ]),
+            );
+        }
+        if let Some(uobj) = doc.obj_get_mut("userspace") {
+            if pkgs.is_some() {
+                uobj.obj_set(
+                    "resolved_blocks",
+                    MiniJson::Arr(
+                        blocks
+                            .iter()
+                            .map(|b| MiniJson::Str((*b).to_string()))
+                            .collect(),
+                    ),
+                );
+            }
+            // Retain only managed files that are actually present on the installed rootfs.
+            if let Some(MiniJson::Arr(mfs)) = uobj.obj_get_mut("managed_files") {
+                mfs.retain(|entry| {
+                    entry
+                        .obj_get("target")
+                        .and_then(MiniJson::as_str)
+                        .is_some_and(|t| target_managed_file_exists(target, t))
+                });
+            }
+        }
+        doc.to_pretty(0) + "\n"
+    } else {
+        let blocks_arr = MiniJson::Arr(
+            blocks
+                .iter()
+                .map(|b| MiniJson::Str((*b).to_string()))
+                .collect(),
         );
-        write_regular_file_confined(
-            target,
-            "var/lib/nilix/profiles/p0001/system.lock.json",
-            lock_json.as_bytes(),
-            0o644,
-        )?;
-    }
+        let doc = MiniJson::Obj(vec![
+            ("schema_version".to_string(), MiniJson::Num("1".to_string())),
+            ("profile_id".to_string(), MiniJson::Str("p0001".to_string())),
+            (
+                "created_at".to_string(),
+                MiniJson::Str("1970-01-01T00:00:00Z".to_string()),
+            ),
+            ("source_config_sha256".to_string(), MiniJson::Str(src_sha)),
+            (
+                "kernel".to_string(),
+                MiniJson::Obj(vec![
+                    (
+                        "generation_id".to_string(),
+                        MiniJson::Str("g0001".to_string()),
+                    ),
+                    ("channel".to_string(), MiniJson::Str("rolling".to_string())),
+                    ("version".to_string(), MiniJson::Str(live_version)),
+                    (
+                        "kernel_sha256".to_string(),
+                        MiniJson::Str(kernel_sha256.to_string()),
+                    ),
+                    (
+                        "kernel_abi_level".to_string(),
+                        MiniJson::Num("14".to_string()),
+                    ),
+                ]),
+            ),
+            (
+                "userspace".to_string(),
+                MiniJson::Obj(vec![
+                    (
+                        "substrate".to_string(),
+                        MiniJson::Str(substrate.to_string()),
+                    ),
+                    ("channel".to_string(), MiniJson::Str("verified".to_string())),
+                    (
+                        "snapshot".to_string(),
+                        MiniJson::Str("installed".to_string()),
+                    ),
+                    ("resolved_blocks".to_string(), blocks_arr),
+                    ("packages".to_string(), MiniJson::Arr(Vec::new())),
+                    ("managed_files".to_string(), MiniJson::Arr(Vec::new())),
+                    (
+                        "enabled_services".to_string(),
+                        MiniJson::Arr(vec![
+                            MiniJson::Str("network".to_string()),
+                            MiniJson::Str("firewall".to_string()),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        doc.to_pretty(0) + "\n"
+    };
+
+    write_regular_file_confined(
+        target,
+        "var/lib/nilix/profiles/p0001/system.lock.json",
+        final_lock.as_bytes(),
+        0o644,
+    )?;
 
     let cur_link = target.join("var/lib/nilix/profiles/current");
     if cur_link.is_symlink() || cur_link.exists() {
@@ -2071,6 +2434,85 @@ mod tests {
         assert!(td
             .join("var/lib/nilix/profiles/p0001/system.toml")
             .is_file());
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn seed_installed_declarative_state_merges_existing_inventory_and_always_binds_kernel_sha() {
+        let td =
+            std::env::temp_dir().join(format!("nilix-install-merge-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("var/lib/nilix/profiles/p0001")).unwrap();
+        fs::create_dir_all(td.join("etc/nilix")).unwrap();
+        fs::create_dir_all(td.join("usr/bin")).unwrap();
+        fs::write(td.join("usr/bin/firefox-nilix"), "#!/bin/sh\n").unwrap();
+
+        let stale_ksha = "1".repeat(64);
+        let live_ksha = "f".repeat(64);
+        let preseeded_lock = format!(
+            r#"{{
+  "schema_version": 1,
+  "profile_id": "p0001",
+  "created_at": "2026-12-01T00:00:00Z",
+  "source_config_sha256": "{}",
+  "kernel": {{
+    "generation_id": "g0001",
+    "channel": "rolling",
+    "version": "0.9.0",
+    "kernel_sha256": "{}",
+    "kernel_abi_level": 14
+  }},
+  "userspace": {{
+    "substrate": "glibc-debian-trixie",
+    "channel": "verified",
+    "snapshot": "unpinned:sha256:abc",
+    "resolved_blocks": ["core.base", "core.nilix-suite", "display.wayland", "desktop.apps"],
+    "packages": [
+      {{"name": "weston", "version": "14.0", "arch": "amd64", "requested_by": ["display.wayland"]}}
+    ],
+    "managed_files": [
+      {{"target": "/usr/bin/firefox-nilix", "source": "overlays/desktop.apps/usr/bin/firefox-nilix", "sha256": "deadbeef", "mode": "0755", "strategy": "if-unmodified", "owner_block": "desktop.apps"}},
+      {{"target": "/etc/missing-file", "source": "overlays/foo", "sha256": "0000", "mode": "0644", "strategy": "if-unmodified", "owner_block": "desktop.apps"}}
+    ],
+    "enabled_services": ["network", "firewall"]
+  }}
+}}"#,
+            "2".repeat(64),
+            stale_ksha
+        );
+        fs::write(
+            td.join("var/lib/nilix/profiles/p0001/system.lock.json"),
+            &preseeded_lock,
+        )
+        .unwrap();
+        fs::write(
+            td.join("etc/nilix/system.toml"),
+            "schema_version = 1\n[meta]\nname = \"glibc-wayland\"\n",
+        )
+        .unwrap();
+
+        // Case 1: No explicit `pkgs` — must still bind `kernel_sha256` to live kernel while keeping packages & existing managed_files.
+        seed_installed_declarative_state(&td, "glibc-wayland", None, "host1", &live_ksha).unwrap();
+        let lock_after_none =
+            fs::read_to_string(td.join("var/lib/nilix/profiles/p0001/system.lock.json")).unwrap();
+        assert!(lock_after_none.contains(&live_ksha));
+        assert!(!lock_after_none.contains(&stale_ksha));
+        assert!(lock_after_none.contains("\"weston\""));
+        assert!(lock_after_none.contains("/usr/bin/firefox-nilix"));
+        assert!(!lock_after_none.contains("/etc/missing-file"));
+
+        // Case 2: Explicit `pkgs = Some(["wayland"])` — must retain extracted packages & present managed_files instead of wiping to [].
+        let pkgs = vec!["wayland".to_string()];
+        seed_installed_declarative_state(&td, "glibc-wayland", Some(&pkgs), "host2", &live_ksha)
+            .unwrap();
+        let lock_after_some =
+            fs::read_to_string(td.join("var/lib/nilix/profiles/p0001/system.lock.json")).unwrap();
+        assert!(lock_after_some.contains(&live_ksha));
+        assert!(lock_after_some.contains("\"weston\""));
+        assert!(lock_after_some.contains("/usr/bin/firefox-nilix"));
+        assert!(lock_after_some.contains("\"desktop.apps\""));
+        assert!(lock_after_some.contains("unpinned:sha256:abc"));
 
         let _ = fs::remove_dir_all(&td);
     }
