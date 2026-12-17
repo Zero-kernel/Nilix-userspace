@@ -2106,6 +2106,7 @@ struct LockPackage {
     version: String,
     arch: String,
     requested_by: Vec<String>,
+    pinned_version: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2252,6 +2253,11 @@ impl ProfileLock {
                             .unwrap_or("amd64")
                             .to_string(),
                         requested_by: json_str_array(pm.get("requested_by")),
+                        pinned_version: pm
+                            .get("pinned_version")
+                            .and_then(JsonVal::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
                     });
                 }
             }
@@ -2400,7 +2406,15 @@ impl ProfileLock {
                 }
                 out.push_str(&json_escape(r));
             }
-            out.push_str("]\n");
+            if let Some(ref pv) = p.pinned_version {
+                out.push_str("],\n");
+                out.push_str(&format!(
+                    "        \"pinned_version\": {}\n",
+                    json_escape(pv)
+                ));
+            } else {
+                out.push_str("]\n");
+            }
             if i + 1 < self.packages.len() {
                 out.push_str("      },\n");
             } else {
@@ -2818,6 +2832,29 @@ fn is_direct_package_root(pkg: &LockPackage) -> bool {
     pkg.requested_by.is_empty() || pkg.requested_by.iter().any(|r| r != "dependency")
 }
 
+/// Inspect `{root_dir}/etc/apk/world` for packages carrying an explicit APK
+/// version constraint (e.g. `python3=3.12.10-r0`, `foo~1.2`, `bar<2.0`).
+fn apk_world_constrained_packages(root_dir: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let world_path = root_dir.join("etc/apk/world");
+    let Ok(text) = fs::read_to_string(&world_path) else {
+        return out;
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(idx) = line.find(['=', '~', '<', '>']) {
+            let pkg = line[..idx].trim();
+            if !pkg.is_empty() {
+                out.insert(pkg.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn compute_apply_plan(
     reg: &Registry,
     paths: &RuntimePaths,
@@ -2848,31 +2885,46 @@ fn compute_apply_plan(
     // Only treat top-level requested packages (not transitive dependency-only rows)
     // as declarative package roots so removing a block drops only packages no longer
     // requested by any remaining block or `extra_install`. Also schedule installs
-    // when an existing package has a newly declared or changed version pin.
-    let prev_pkg_versions: BTreeMap<&str, &str> = prev_lock
+    // when an existing package has a newly declared/changed version pin, or on APK
+    // when removing a previously applied pin so `apk add -- <pkg>` clears the
+    // version constraint persisted in `/etc/apk/world`.
+    let prev_pkg_info: BTreeMap<&str, (&str, Option<&str>)> = prev_lock
         .map(|l| {
             l.packages
                 .iter()
                 .filter(|p| is_direct_package_root(p))
-                .map(|p| (p.name.as_str(), p.version.as_str()))
+                .map(|p| {
+                    (
+                        p.name.as_str(),
+                        (p.version.as_str(), p.pinned_version.as_deref()),
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
+    let apk_world_constrained = if target.substrate.pkg_manager == "apk" {
+        apk_world_constrained_packages(&paths.root_dir)
+    } else {
+        BTreeSet::new()
+    };
     let next_pkg_roots: BTreeSet<&str> = target.packages.iter().map(String::as_str).collect();
 
     let packages_to_install: Vec<String> = target
         .packages
         .iter()
-        .filter(|p| match prev_pkg_versions.get(p.as_str()) {
+        .filter(|p| match prev_pkg_info.get(p.as_str()) {
             None => true,
-            Some(&prev_ver) => target
-                .package_pins
-                .get(p.as_str())
-                .is_some_and(|req_ver| prev_ver != req_ver.as_str()),
+            Some(&(prev_ver, prev_pin)) => match target.package_pins.get(p.as_str()) {
+                Some(req_ver) => prev_ver != req_ver.as_str() || prev_pin != Some(req_ver.as_str()),
+                None => {
+                    target.substrate.pkg_manager == "apk"
+                        && (prev_pin.is_some() || apk_world_constrained.contains(p.as_str()))
+                }
+            },
         })
         .cloned()
         .collect();
-    let packages_to_remove: Vec<String> = prev_pkg_versions
+    let packages_to_remove: Vec<String> = prev_pkg_info
         .keys()
         .filter(|p| !next_pkg_roots.contains(**p))
         .map(|p| (*p).to_string())
@@ -3497,6 +3549,7 @@ fn build_profile_lock(
                         if let Some(req) = profile.package_requesters.get(&p.name) {
                             cloned.requested_by = req.clone();
                         }
+                        cloned.pinned_version = profile.package_pins.get(&p.name).cloned();
                     }
                     cloned
                 })
@@ -3506,19 +3559,19 @@ fn build_profile_lock(
             let applied: Vec<LockPackage> = profile
                 .packages
                 .iter()
-                .map(|name| LockPackage {
-                    name: name.clone(),
-                    version: profile
-                        .package_pins
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| "unpinned".to_string()),
-                    arch: profile.substrate.arch.clone(),
-                    requested_by: profile
-                        .package_requesters
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_default(),
+                .map(|name| {
+                    let pin = profile.package_pins.get(name).cloned();
+                    LockPackage {
+                        name: name.clone(),
+                        version: pin.clone().unwrap_or_else(|| "unpinned".to_string()),
+                        arch: profile.substrate.arch.clone(),
+                        requested_by: profile
+                            .package_requesters
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_default(),
+                        pinned_version: pin,
+                    }
                 })
                 .collect();
             (applied, false)
@@ -3536,8 +3589,9 @@ fn build_profile_lock(
             .packages
             .iter()
             .map(|name| {
-                let (version, arch) = if let Some(pin) = profile.package_pins.get(name) {
-                    (pin.clone(), profile.substrate.arch.clone())
+                let pin = profile.package_pins.get(name).cloned();
+                let (version, arch) = if let Some(ref pver) = pin {
+                    (pver.clone(), profile.substrate.arch.clone())
                 } else if !installed_set.contains(name.as_str()) {
                     if let Some(prev_p) = prev_by_name.get(name.as_str()) {
                         (prev_p.version.clone(), prev_p.arch.clone())
@@ -3556,6 +3610,7 @@ fn build_profile_lock(
                         .get(name)
                         .cloned()
                         .unwrap_or_default(),
+                    pinned_version: pin,
                 }
             })
             .collect();
@@ -4607,23 +4662,31 @@ fn format_profile_diff(lock_a: &ProfileLock, lock_b: &ProfileLock) -> String {
         out.push_str(&format!("  - block {}\n", b));
     }
 
-    let pa: BTreeSet<&str> = lock_a
+    let pa: BTreeMap<&str, &str> = lock_a
         .packages
         .iter()
         .filter(|p| is_direct_package_root(p))
-        .map(|p| p.name.as_str())
+        .map(|p| (p.name.as_str(), p.version.as_str()))
         .collect();
-    let pb: BTreeSet<&str> = lock_b
+    let pb: BTreeMap<&str, &str> = lock_b
         .packages
         .iter()
         .filter(|p| is_direct_package_root(p))
-        .map(|p| p.name.as_str())
+        .map(|p| (p.name.as_str(), p.version.as_str()))
         .collect();
-    for p in pb.difference(&pa) {
-        out.push_str(&format!("  + pkg   {}\n", p));
+    for (p, new_ver) in &pb {
+        match pa.get(p) {
+            None => out.push_str(&format!("  + pkg   {}\n", p)),
+            Some(old_ver) if old_ver != new_ver => {
+                out.push_str(&format!("  ~ pkg   {} {} -> {}\n", p, old_ver, new_ver));
+            }
+            _ => {}
+        }
     }
-    for p in pa.difference(&pb) {
-        out.push_str(&format!("  - pkg   {}\n", p));
+    for p in pa.keys() {
+        if !pb.contains_key(p) {
+            out.push_str(&format!("  - pkg   {}\n", p));
+        }
     }
 
     let fa: BTreeMap<&str, &str> = lock_a
@@ -6145,6 +6208,149 @@ enable = ["core.minimal"]
             resolved_pinned.package_pins.get("curl").map(String::as_str),
             Some("8.0.0")
         );
+
+        // 14. `format_profile_diff` shows version changes for direct packages.
+        let mut lock_ver_a = read_active_lock(&prof_dir).unwrap().unwrap();
+        let mut lock_ver_b = lock_ver_a.clone();
+        lock_ver_a.packages = vec![LockPackage {
+            name: "curl".to_string(),
+            version: "8.0.0".to_string(),
+            arch: "amd64".to_string(),
+            requested_by: vec!["core.base".to_string()],
+            pinned_version: Some("8.0.0".to_string()),
+        }];
+        lock_ver_b.packages = vec![LockPackage {
+            name: "curl".to_string(),
+            version: "8.1.0".to_string(),
+            arch: "amd64".to_string(),
+            requested_by: vec!["core.base".to_string()],
+            pinned_version: Some("8.1.0".to_string()),
+        }];
+        let ver_diff = format_profile_diff(&lock_ver_a, &lock_ver_b);
+        assert!(
+            ver_diff.contains("~ pkg   curl 8.0.0 -> 8.1.0"),
+            "profile diff missing direct package version transition:\n{}",
+            ver_diff
+        );
+
+        // 15. Clearing an APK `[packages.pin]` schedules `apk add -- <pkg>` to remove
+        //     the world constraint (detected via lock `pinned_version` and/or `/etc/apk/world`).
+        let apk_base = base.join("apk-unpin");
+        let apk_reg_dir = apk_base.join("reg");
+        let apk_root = apk_base.join("rootfs");
+        let apk_cfg = apk_root.join("etc/nilix/system.toml");
+        write_file(
+            &apk_reg_dir.join("substrates/musl-alpine-3.22.toml"),
+            "schema_version = 1\n[substrate]\nid = \"musl-alpine-3.22\"\ndisplay_name = \"Alpine\"\nlibc = \"musl\"\npkg_manager = \"apk\"\narch = \"x86_64\"\n[upstream]\nmirror = \"https://example.invalid\"\nsuite = \"v3.22\"\nverified_snapshot = \"2026-12-01\"\nindex_path = \"x86_64/APKINDEX.tar.gz\"\n[policy]\nexclude_packages = []\n",
+        );
+        write_file(
+            &apk_reg_dir.join("blocks/core.base.toml"),
+            "schema_version = 1\n[block]\nid = \"core.base\"\ncategory = \"core\"\nsummary = \"Base\"\n[compatibility]\nsubstrates = [\"musl-alpine-3.22\"]\n[packages.\"musl-alpine-3.22\"]\ninstall = [\"busybox\"]\n",
+        );
+        write_file(
+            &apk_reg_dir.join("blocks/core.nilix-suite.toml"),
+            "schema_version = 1\n[block]\nid = \"core.nilix-suite\"\ncategory = \"core\"\nsummary = \"Suite\"\n[compatibility]\nsubstrates = [\"musl-alpine-3.22\"]\nrequires = [\"core.base\"]\n[packages.\"musl-alpine-3.22\"]\ninstall = []\n",
+        );
+        write_file(
+            &apk_reg_dir.join("blocks/dev.python.toml"),
+            "schema_version = 1\n[block]\nid = \"dev.python\"\ncategory = \"dev\"\nsummary = \"Python\"\n[compatibility]\nsubstrates = [\"musl-alpine-3.22\"]\nrequires = [\"core.base\"]\n[packages.\"musl-alpine-3.22\"]\ninstall = [\"python3\"]\n",
+        );
+        let pinned_toml = "schema_version = 1\n[meta]\nname = \"musl-pin\"\n[userspace]\nsubstrate = \"musl-alpine-3.22\"\n[blocks]\nenable = [\"core.base\", \"core.nilix-suite\", \"dev.python\"]\ndisable = []\n[packages.pin]\npython3 = \"3.12.10-r0\"\n";
+        let unpinned_toml = "schema_version = 1\n[meta]\nname = \"musl-pin\"\n[userspace]\nsubstrate = \"musl-alpine-3.22\"\n[blocks]\nenable = [\"core.base\", \"core.nilix-suite\", \"dev.python\"]\ndisable = []\n";
+        write_file(&apk_cfg, pinned_toml);
+        let apk_reg = Registry::load(&apk_reg_dir).unwrap();
+        let apk_paths = RuntimePaths {
+            registry_dir: apk_reg_dir.clone(),
+            config_path: apk_cfg.clone(),
+            root_dir: apk_root.clone(),
+            profiles_dir: apk_root.join("var/lib/nilix/profiles"),
+            gen_state_dir: apk_root.join("var/lib/nilix/generations"),
+            esp_dir: None,
+            socket_path: apk_base.join("init.sock"),
+            kernel_abi_level: Some(14),
+        };
+        let prof_pinned = apk_reg.resolve_config_file(&apk_cfg, 14).unwrap();
+        let plan_pin = compute_apply_plan(&apk_reg, &apk_paths, None, &prof_pinned).unwrap();
+        assert!(plan_pin
+            .packages_to_install
+            .contains(&"python3".to_string()));
+        let lock_pinned = build_profile_lock(
+            &prof_pinned,
+            "p0001",
+            pinned_toml.as_bytes(),
+            &apk_paths,
+            None,
+            &plan_pin,
+            false,
+            false,
+            Vec::new(),
+        );
+        let py_pinned = lock_pinned
+            .packages
+            .iter()
+            .find(|p| p.name == "python3")
+            .unwrap();
+        assert_eq!(py_pinned.pinned_version.as_deref(), Some("3.12.10-r0"));
+        assert_eq!(py_pinned.version, "3.12.10-r0");
+
+        // Removing the pin must schedule `python3` in `packages_to_install` (for `apk add -- python3`)
+        // both via `pinned_version` AND via `/etc/apk/world` fallback for older locks.
+        write_file(&apk_cfg, unpinned_toml);
+        let prof_unpinned = apk_reg.resolve_config_file(&apk_cfg, 14).unwrap();
+        let plan_unpin =
+            compute_apply_plan(&apk_reg, &apk_paths, Some(&lock_pinned), &prof_unpinned).unwrap();
+        assert!(
+            plan_unpin
+                .packages_to_install
+                .contains(&"python3".to_string()),
+            "unpinning python3 on APK must schedule python3 install to clear world constraint"
+        );
+        assert!(
+            !prof_unpinned.package_pins.contains_key("python3"),
+            "unpinned profile must not carry python3 pin"
+        );
+        // Also verify `/etc/apk/world` detection when an older lock omitted `pinned_version`.
+        let mut legacy_lock = lock_pinned.clone();
+        for p in &mut legacy_lock.packages {
+            p.pinned_version = None;
+        }
+        write_file(
+            &apk_root.join("etc/apk/world"),
+            "busybox\npython3=3.12.10-r0\n",
+        );
+        let plan_unpin_world =
+            compute_apply_plan(&apk_reg, &apk_paths, Some(&legacy_lock), &prof_unpinned).unwrap();
+        assert!(
+            plan_unpin_world
+                .packages_to_install
+                .contains(&"python3".to_string()),
+            "APK world constraint `python3=3.12.10-r0` must trigger unpin install even without lock pinned_version"
+        );
+        let lock_unpinned = build_profile_lock(
+            &prof_unpinned,
+            "p0002",
+            unpinned_toml.as_bytes(),
+            &apk_paths,
+            Some(&lock_pinned),
+            &plan_unpin,
+            false,
+            false,
+            Vec::new(),
+        );
+        let py_unpinned = lock_unpinned
+            .packages
+            .iter()
+            .find(|p| p.name == "python3")
+            .unwrap();
+        assert_eq!(py_unpinned.pinned_version, None);
+        assert_eq!(py_unpinned.version, "unpinned");
+        let unpin_diff = format_profile_diff(&lock_pinned, &lock_unpinned);
+        assert!(
+            unpin_diff.contains("~ pkg   python3 3.12.10-r0 -> unpinned"),
+            "profile diff missing unpinned version transition:\n{}",
+            unpin_diff
+        );
+        let _ = fs::remove_dir_all(&apk_base);
 
         let _ = fs::remove_dir_all(&base);
     }
