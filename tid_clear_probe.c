@@ -104,7 +104,7 @@ static pid_t raw_clone_x86_64(int (*fn)(void *), void *stack_top, int flags,
 
 static int tid_clear_reap(pid_t child, int *status) {
     for (unsigned attempt = 0; attempt < 1200; ++attempt) {
-        pid_t result = waitpid(child, status, WNOHANG);
+        pid_t result = waitpid(child, status, WNOHANG | __WALL);
         if (result == child) return 1;
         if (result < 0 && errno != EINTR) break;
         if (attempt == 999) kill(child, SIGKILL);
@@ -154,7 +154,7 @@ static int tid_clear_smoke(void) {
         state.deadline = now.tv_sec + TID_CLEAR_TIMEOUT_SECONDS;
         __atomic_store_n(&state.word, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&state.reader_ready, 0, __ATOMIC_RELAXED);
-        /* Zero-OS accepts no CSIGNAL bits; wait4 selects this ordinary child. */
+        /* Clone child with exit_signal == 0; reap via __WALL under Linux wait4 rules. */
         pid_t child = raw_clone_x86_64(tid_clear_child, stack + TID_CLEAR_STACK_BYTES,
                                        CLONE_VM | CLONE_CHILD_CLEARTID, &state, NULL, NULL,
                                        &state.word);

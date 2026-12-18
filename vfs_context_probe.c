@@ -235,9 +235,7 @@ done:
 /* CLONE_NEWUSER is supported on the CLONE_VM path. The child inherits local
  * UID/GID zero; the parent publishes their nonroot host mappings before it runs
  * any syscall. There is no setuid/setgid/setgroups ABI in this kernel.
- * Zero-OS rejects all low CSIGNAL flag bits. Its wait4 selects regular children
- * without Linux's __WCLONE filter, and termination always notifies the parent;
- * use exactly CLONE_VM | CLONE_NEWUSER with ordinary waitpid(child, ..., 0).
+ * Clone child with CLONE_VM | CLONE_NEWUSER (exit_signal == 0); reap with __WALL.
  *
  * No CLONE_SETTLS means libc TLS (including errno) is shared. Only the parent
  * uses libc before release, only the child uses it until completion. The child
@@ -365,7 +363,7 @@ static int vctx_mapped_run(const char *base, int primary_group) {
     stage = record->stage;
     saved = record->error;
     pid_t observed;
-    do { observed = waitpid(child, &status, 0); } while (observed < 0 && errno == EINTR);
+    do { observed = waitpid(child, &status, __WALL); } while (observed < 0 && errno == EINTR);
     if (observed != child) { stage = "reap mapped child"; saved = errno; goto done; }
     reaped = 1;
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || record->result != 0)
@@ -390,7 +388,7 @@ done:
         int killed = kill(child, SIGKILL);
         if (!killed || errno == ESRCH) {
             pid_t observed;
-            do { observed = waitpid(child, &status, 0); } while (observed < 0 && errno == EINTR);
+            do { observed = waitpid(child, &status, __WALL); } while (observed < 0 && errno == EINTR);
             reaped = observed == child;
         }
         if (!reaped)
