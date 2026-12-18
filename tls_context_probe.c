@@ -129,7 +129,7 @@ static int tls_context_wait_phase(struct tls_context_record *record, pid_t *pid,
                    __atomic_load_n(&record->observed_gs, __ATOMIC_RELAXED) == record->gs_cookie;
         }
         int status = -1;
-        pid_t result = waitpid(*pid, &status, WNOHANG);
+        pid_t result = waitpid(*pid, &status, WNOHANG | __WALL);
         if (result == *pid) {
             printf("MUSL-TLS-IRQ-WORKER-EXIT pid=%ld status=%d phase=%d\n", (long)*pid, status, phase);
             *status_out = status;
@@ -191,8 +191,7 @@ static int tls_context_smoke(void) {
         record->wanted_cpu = (int)targets[index == 2 ? 1 : 0];
         record->phase = 1;
         stage = "clone raw TLS worker";
-        /* Zero-OS accepts no CSIGNAL bits; its wait4 selects these ordinary
-         * children without Linux's __WCLONE filter, as in the VFS probe. */
+        /* Clone worker with exit_signal == 0; reaped via __WALL under Linux wait4 rules. */
         children[index] = raw_clone_x86_64(index == 0 ? tls_context_worker : tls_context_helper,
                                            storage + (index + 1) * STRIDE,
                                            CLONE_VM | CLONE_SETTLS, record, NULL,
@@ -249,7 +248,7 @@ cleanup:
         for (unsigned index = 0; index < WORKERS; ++index) {
             if (children[index] <= 0) continue;
             int status = -1;
-            pid_t result = waitpid(children[index], &status, WNOHANG);
+            pid_t result = waitpid(children[index], &status, WNOHANG | __WALL);
             if (result == children[index]) {
                 child_status[index] = status;
                 if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) failed = 1;
