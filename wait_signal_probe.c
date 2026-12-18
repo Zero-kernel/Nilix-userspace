@@ -13,6 +13,12 @@ static int wait_exact_code(pid_t child, int code) {
            WIFEXITED(status) && WEXITSTATUS(status) == code;
 }
 
+static int wait_exact_signal(pid_t child, int sig) {
+    int status = -1;
+    return child > 0 && waitpid(child, &status, 0) == child &&
+           WIFSIGNALED(status) && WTERMSIG(status) == sig;
+}
+
 static int procfs_fd_lock_smoke(void) {
     char contents[128];
     int fd = open("/proc/self/stat", O_RDWR | O_CLOEXEC);
@@ -175,9 +181,11 @@ static int blocked_default_signal_smoke(void) {
         }
         close(ready[0]);
         if (!ok && child > 0) kill(child, SIGKILL);
-        /* Zero-OS currently exposes signal death using normal-exit 128+signal. */
-        int expected = mode == 0 ? 128 + SIGTERM : (mode == 4 ? 128 + SIGKILL : 0);
-        if (!wait_exact_code(child, expected)) {
+        /* POSIX/Linux wait4 reports signal death via WIFSIGNALED/WTERMSIG. */
+        int reaped_ok = mode == 0
+            ? wait_exact_signal(child, SIGTERM)
+            : (mode == 4 ? wait_exact_signal(child, SIGKILL) : wait_exact_code(child, 0));
+        if (!reaped_ok) {
             if (ok) stage = "reap-status";
             ok = 0;
         }

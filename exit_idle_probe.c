@@ -32,14 +32,17 @@ static void exit_idle_child_exit(int code) {
     __builtin_unreachable();
 }
 
-static int exit_idle_reap(pid_t child, int expected) {
+static int exit_idle_reap(pid_t child, int expected, int expect_signal) {
     for (int attempt = 0; attempt < 1000; ++attempt) {
         int status = -1;
         pid_t observed = waitpid(child, &status, WNOHANG);
         if (observed == child) {
-            if (WIFEXITED(status) && WEXITSTATUS(status) == expected) return 1;
-            printf("MUSL-EXIT-IDLE-FAIL stage=status pid=%ld status=%d expected=%d\n",
-                   (long)child, status, expected);
+            if (expect_signal ? (WIFSIGNALED(status) && WTERMSIG(status) == expected)
+                              : (WIFEXITED(status) && WEXITSTATUS(status) == expected)) {
+                return 1;
+            }
+            printf("MUSL-EXIT-IDLE-FAIL stage=status pid=%ld status=%d expected=%d signal=%d\n",
+                   (long)child, status, expected, expect_signal);
             return 0;
         }
         if (observed < 0 && errno != EINTR) return 0;
@@ -116,8 +119,8 @@ static int exit_idle_smoke(void) {
                                read(ready[0], &byte, 1) == 1 && byte == 'r';
                     if (kill(child, SIGKILL)) ready_ok = 0;
                 }
-                /* Zero-OS represents signal death using normal-exit 128+signal. */
-                int reaped = exit_idle_reap(child, fatal ? 128 + SIGKILL : 40 + (int)cpu);
+                /* POSIX/Linux wait4 reports SIGKILL death via WIFSIGNALED/WTERMSIG. */
+                int reaped = exit_idle_reap(child, fatal ? SIGKILL : 40 + (int)cpu, fatal);
                 result = !ready_ok || !reaped;
                 if (!result) {
                     ++cases;
@@ -130,7 +133,7 @@ static int exit_idle_smoke(void) {
     }
     if (helper > 0) {
         if (kill(helper, SIGKILL)) result = 1;
-        if (!exit_idle_reap(helper, 128 + SIGKILL)) result = 1;
+        if (!exit_idle_reap(helper, SIGKILL, 1)) result = 1;
     }
     if (syscall(SYS_sched_setaffinity, 0, sizeof(original), &original)) result = 1;
     if (result || cases < 2) {
