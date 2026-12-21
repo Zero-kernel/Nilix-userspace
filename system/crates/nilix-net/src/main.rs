@@ -275,6 +275,7 @@ fn print_usage() {
 }
 
 fn main() {
+    let _ = sys::reset_sigpipe();
     let args: Vec<String> = env::args().collect();
     let Some(cmd) = args.get(1).map(|s| s.as_str()) else {
         print_usage();

@@ -158,6 +158,7 @@ fn run_control(socket: &Path, req: ControlRequest) -> i32 {
 }
 
 fn main() {
+    let _ = sys::reset_sigpipe();
     let args: Vec<String> = env::args().collect();
     let mut socket = PathBuf::from(DEFAULT_SOCKET_PATH);
     let mut idx = 1;

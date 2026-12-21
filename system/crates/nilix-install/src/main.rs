@@ -1457,6 +1457,7 @@ fn print_usage() {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(|s| s.as_str()) == Some("list") {
+        let _ = sys::reset_sigpipe();
         let disks = discover_disks();
         if disks.is_empty() {
             println!("No eligible disks found.");
@@ -1526,6 +1527,7 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
+                let _ = sys::reset_sigpipe();
                 print_usage();
                 return;
             }

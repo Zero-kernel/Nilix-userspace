@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::Path;
+use std::sync::Mutex;
 
 // Mount flags (Linux ABI)
 pub const MS_RDONLY: u64 = 1;
@@ -86,6 +87,9 @@ const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
 const F_DUPFD_CLOEXEC: i32 = 1030;
 const FD_CLOEXEC: i32 = 1;
+
+// Socket send flags (Linux x86_64)
+const MSG_NOSIGNAL: i32 = 0x4000;
 
 // Raw syscall numbers (x86_64)
 const SYS_PIVOT_ROOT: i64 = 155;
@@ -219,6 +223,7 @@ extern "C" {
     fn pipe(fds: *mut i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn send(sockfd: i32, buf: *const core::ffi::c_void, len: usize, flags: i32) -> isize;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
     fn syscall(num: i64, ...) -> i64;
@@ -510,6 +515,117 @@ pub fn reset_signal_default(sig: i32) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Restore `SIGPIPE` to its default OS disposition (`SIG_DFL`).
+///
+/// Rust's `std` runtime sets `SIGPIPE` to `SIG_IGN` at startup so broken pipes
+/// surface as `ErrorKind::BrokenPipe`, which makes `println!`/`print!` panic
+/// (aborting with `SIGABRT` under `panic = "abort"`). CLI binaries call this at
+/// startup so early-closing pipeline readers (e.g. `| head -1`) produce
+/// standard silent `SIGPIPE` termination instead of a panic.
+pub fn reset_sigpipe() -> io::Result<()> {
+    reset_signal_default(SIGPIPE)
+}
+
+struct SigpipeIgnoreState {
+    depth: usize,
+    saved: Option<SigAction>,
+}
+
+static SIGPIPE_IGNORE_STATE: Mutex<SigpipeIgnoreState> = Mutex::new(SigpipeIgnoreState {
+    depth: 0,
+    saved: None,
+});
+
+/// Scoped, thread-safe, nesting-safe guard that sets `SIGPIPE` to `SIG_IGN` on
+/// outermost entry and restores the saved disposition when the last active
+/// guard drops (even if guards are dropped out of order). Used around library
+/// socket/TLS I/O (such as HTTP fetches) in CLI binaries that otherwise run
+/// with `SIGPIPE = SIG_DFL`.
+pub struct SigpipeIgnoreGuard {
+    active: bool,
+}
+
+impl SigpipeIgnoreGuard {
+    pub fn enter() -> Self {
+        let mut state = SIGPIPE_IGNORE_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.depth == 0 {
+            let mut prev = SigAction {
+                sa_handler: 0,
+                sa_mask: SigSet { val: [0; 16] },
+                sa_flags: 0,
+                sa_restorer: 0,
+            };
+            let ign = SigAction {
+                sa_handler: 1, // SIG_IGN
+                sa_flags: 0,
+                sa_restorer: 0,
+                sa_mask: SigSet { val: [0; 16] },
+            };
+            let rc = unsafe { sigaction(SIGPIPE, &ign, &mut prev) };
+            if rc != 0 {
+                return Self { active: false };
+            }
+            state.saved = Some(prev);
+        }
+        state.depth += 1;
+        Self { active: true }
+    }
+}
+
+impl Drop for SigpipeIgnoreGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = SIGPIPE_IGNORE_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.depth > 0 {
+            state.depth -= 1;
+            if state.depth == 0 {
+                if let Some(prev) = state.saved.take() {
+                    unsafe {
+                        let _ = sigaction(SIGPIPE, &prev, core::ptr::null_mut());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Write all of `data` to connected socket `fd` with `MSG_NOSIGNAL`, so a peer
+/// close returns `ErrorKind::BrokenPipe` rather than raising `SIGPIPE` even
+/// when the process has restored `SIGPIPE` to `SIG_DFL`.
+pub fn send_all_nosignal(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        let n = unsafe {
+            send(
+                fd,
+                data.as_ptr() as *const core::ffi::c_void,
+                data.len(),
+                MSG_NOSIGNAL,
+            )
+        };
+        if n > 0 {
+            data = &data[n as usize..];
+        } else if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer to socket",
+            ));
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
