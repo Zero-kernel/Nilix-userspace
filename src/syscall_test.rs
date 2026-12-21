@@ -34,6 +34,7 @@ const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_POPULATE: u64 = 0x8000;
 const MREMAP_MAYMOVE: i32 = 0x1;
 const MREMAP_FIXED: i32 = 0x2;
+const MREMAP_DONTUNMAP: i32 = 0x4;
 
 const EINVAL: i32 = 22;
 const ENOMEM: i32 = 12;
@@ -95,13 +96,25 @@ unsafe fn mmap_anon_populated(len: usize) -> i64 {
 /// `mremap(old, old_len, new_len, flags, 0)`. Returns the new base address, or
 /// a negative errno.
 unsafe fn mremap(old: usize, old_len: usize, new_len: usize, flags: i32) -> i64 {
+    mremap_fixed(old, old_len, new_len, flags, 0)
+}
+
+/// `mremap(old, old_len, new_len, flags, new_addr)`. Returns the new base
+/// address, or a negative errno.
+unsafe fn mremap_fixed(
+    old: usize,
+    old_len: usize,
+    new_len: usize,
+    flags: i32,
+    new_addr: usize,
+) -> i64 {
     syscall5(
         SYS_MREMAP,
         old as u64,
         old_len as u64,
         new_len as u64,
         flags as u64,
-        0,
+        new_addr as u64,
     ) as i64
 }
 
@@ -1298,10 +1311,12 @@ fn test_mremap_maymove(results: &mut TestResult) {
     }
 }
 
-/// The fail-closed boundary: every shape this kernel does not implement must
-/// return its documented errno and leave the mapping untouched.
+/// The fail-closed boundary + `MREMAP_FIXED` / `MREMAP_DONTUNMAP` contract:
+/// invalid flag/range shapes must return their Linux errno and leave mappings
+/// untouched, while valid `MREMAP_FIXED` (replace/grow/shrink) and
+/// `MREMAP_DONTUNMAP` (auto & fixed) calls must preserve data and accounting.
 fn test_mremap_fail_closed(results: &mut TestResult) {
-    print("Testing mremap fail-closed shapes... ");
+    print("Testing mremap fail-closed shapes + FIXED/DONTUNMAP... ");
 
     unsafe {
         let len = 2 * PAGE;
@@ -1313,21 +1328,40 @@ fn test_mremap_fail_closed(results: &mut TestResult) {
         let base = base as usize;
         fill_pattern(base, len);
 
-        // Address-replacement and unknown flag shapes are unimplemented.
-        let cases: [(i64, i32, &str); 6] = [
+        let cases: [(i64, i32, &str); 10] = [
             (
                 mremap(base, len, 4 * PAGE, MREMAP_FIXED),
-                EOPNOTSUPP,
-                "MREMAP_FIXED",
+                EINVAL,
+                "MREMAP_FIXED without MAYMOVE",
             ),
             (
-                mremap(base, len, 4 * PAGE, MREMAP_FIXED | MREMAP_MAYMOVE),
-                EOPNOTSUPP,
-                "MREMAP_FIXED|MAYMOVE",
+                mremap(base, len, len, MREMAP_DONTUNMAP),
+                EINVAL,
+                "MREMAP_DONTUNMAP without MAYMOVE",
+            ),
+            (
+                mremap(base, len, 4 * PAGE, MREMAP_MAYMOVE | MREMAP_DONTUNMAP),
+                EINVAL,
+                "MREMAP_DONTUNMAP with new_size != old_size",
+            ),
+            (
+                mremap_fixed(base, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, base),
+                EINVAL,
+                "MREMAP_FIXED overlapping source",
+            ),
+            (
+                mremap_fixed(base, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, base + PAGE),
+                EINVAL,
+                "MREMAP_FIXED partially overlapping source",
+            ),
+            (
+                mremap_fixed(base, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, 0),
+                EPERM,
+                "MREMAP_FIXED below mmap_min_addr",
             ),
             (
                 mremap(base, len, 4 * PAGE, 0x4000),
-                EOPNOTSUPP,
+                EINVAL,
                 "unknown flag bit",
             ),
             (
@@ -1358,7 +1392,114 @@ fn test_mremap_fail_closed(results: &mut TestResult) {
             return;
         }
 
+        // 1. MREMAP_MAYMOVE | MREMAP_FIXED replacing an existing VMA (grow 2p -> 4p).
+        let victim = mmap_anon(4 * PAGE, false);
+        if victim < 0 {
+            munmap(base, len);
+            results.fail("mremap fixed: victim mmap failed");
+            return;
+        }
+        let victim = victim as usize;
+        core::ptr::write_bytes(victim as *mut u8, 0xA5, 4 * PAGE);
+
+        let moved_grow = mremap_fixed(base, len, 4 * PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, victim);
+        if moved_grow != victim as i64 {
+            munmap(base, len);
+            munmap(victim, 4 * PAGE);
+            results.fail("mremap fixed: grow-replace did not land at target");
+            return;
+        }
+        if !pattern_holds(victim, len) {
+            munmap(victim, 4 * PAGE);
+            results.fail("mremap fixed: grow-replace lost source bytes");
+            return;
+        }
+        // Grown tail must be zero-filled (not victim's 0xA5 bytes).
+        for off in len..(4 * PAGE) {
+            if core::ptr::read_volatile((victim + off) as *const u8) != 0 {
+                munmap(victim, 4 * PAGE);
+                results.fail("mremap fixed: grow tail retained non-zero bytes");
+                return;
+            }
+        }
+
+        // 2. MREMAP_MAYMOVE | MREMAP_FIXED moving AND shrinking (4p -> 2p) back to `base`.
+        let moved_shrink = mremap_fixed(victim, 4 * PAGE, len, MREMAP_MAYMOVE | MREMAP_FIXED, base);
+        if moved_shrink != base as i64 {
+            munmap(victim, 4 * PAGE);
+            results.fail("mremap fixed: shrink-move did not land at target");
+            return;
+        }
+        if !pattern_holds(base, len) {
+            munmap(base, len);
+            results.fail("mremap fixed: shrink-move lost surviving bytes");
+            return;
+        }
+
+        // 3. MREMAP_MAYMOVE | MREMAP_DONTUNMAP (auto-placed): destination keeps
+        //    original bytes while source remains mapped and demand-faults zeros.
+        let dup = mremap(base, len, len, MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+        if dup < 0 || dup as usize == base {
+            munmap(base, len);
+            results.fail("mremap dontunmap: auto move failed");
+            return;
+        }
+        let dup = dup as usize;
+        if !pattern_holds(dup, len) {
+            munmap(base, len);
+            munmap(dup, len);
+            results.fail("mremap dontunmap: destination lost source bytes");
+            return;
+        }
+        for off in 0..len {
+            if core::ptr::read_volatile((base + off) as *const u8) != 0 {
+                munmap(base, len);
+                munmap(dup, len);
+                results.fail("mremap dontunmap: retained source was not zero-filled");
+                return;
+            }
+        }
+        // Writing to retained source must not affect destination.
+        core::ptr::write_volatile(base as *mut u8, 0xEE);
+        if core::ptr::read_volatile(dup as *const u8) != pattern_byte(0) {
+            munmap(base, len);
+            munmap(dup, len);
+            results.fail("mremap dontunmap: retained source aliased destination");
+            return;
+        }
+
+        // 4. MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP to `victim` (vacated above).
+        let dup_fixed = mremap_fixed(
+            dup,
+            len,
+            len,
+            MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP,
+            victim,
+        );
+        if dup_fixed != victim as i64 {
+            munmap(base, len);
+            munmap(dup, len);
+            results.fail("mremap fixed+dontunmap: move failed");
+            return;
+        }
+        if !pattern_holds(victim, len) {
+            munmap(base, len);
+            munmap(dup, len);
+            munmap(victim, len);
+            results.fail("mremap fixed+dontunmap: destination lost source bytes");
+            return;
+        }
+        if core::ptr::read_volatile(dup as *const u8) != 0 {
+            munmap(base, len);
+            munmap(dup, len);
+            munmap(victim, len);
+            results.fail("mremap fixed+dontunmap: retained source was not zero-filled");
+            return;
+        }
+
         munmap(base, len);
+        munmap(dup, len);
+        munmap(victim, len);
         results.pass("mremap fail-closed shape matrix");
     }
 }
