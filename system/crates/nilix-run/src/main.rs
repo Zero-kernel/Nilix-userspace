@@ -14,6 +14,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{FromRawFd, RawFd};
 use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use nilix_ipc::json::{parse_json, JsonValue};
 use nilix_ipc::sys::{
@@ -633,10 +635,16 @@ const ERRNO_EPERM: i32 = 1;
 const ERRNO_ENOENT: i32 = 2;
 const ERRNO_ESRCH: i32 = 3;
 const ERRNO_EACCES: i32 = 13;
+const ERRNO_EBUSY: i32 = 16;
 const ERRNO_ENOTDIR: i32 = 20;
 const ERRNO_EISDIR: i32 = 21;
 const ERRNO_ENAMETOOLONG: i32 = 36;
 const ERRNO_ELOOP: i32 = 40;
+
+/// Bounded exponential backoff delays (milliseconds) when retrying transient
+/// `EBUSY` on `rmdir(2)` during container teardown while kernel deferred
+/// cgroup teardown / uncharges settle (255 ms total worst-case budget).
+const CGROUP_RMDIR_RETRY_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80, 100];
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 const PID_NS_PATH: &str = "/proc/self/ns/pid";
@@ -939,10 +947,10 @@ fn collect_claimed_cgroup_dirs(
     current_boot_id: &str,
     exclude_id: Option<&str>,
 ) -> Result<HashSet<TrackedCgroupDir>, String> {
-    let mut claimed = HashSet::new();
     if current_boot_id.is_empty() {
-        return Ok(claimed);
+        return Err("cannot check cgroup owners without a valid current bootId".to_string());
     }
+    let mut claimed = HashSet::new();
     let entries = match fs::read_dir(state_root) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(claimed),
@@ -1006,33 +1014,61 @@ fn path_exists_checked(path: &Path) -> Result<bool, io::Error> {
     }
 }
 
+/// Returns `true` if `dir` contains any child subdirectory.
+/// By tree well-foundedness, a retry batch can only make progress on the next
+/// `rmdir` pass if at least one remaining entry is a true leaf with zero child
+/// subdirectories; used to skip backoff sleep when every remaining entry is a
+/// non-leaf parent blocked on an external child subtree.
+fn has_any_child_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Remove confirmed cgroup directories created by `nilix-run` in deepest-first
-/// order, verifying each directory's `(dev, ino)` identity before `rmdir` so an
-/// abandoned or stale record can never remove a directory recreated by another
-/// owner (even under a different `--root`). Any directory that returns busy
-/// (e.g. a parent shared with an overlapping container) is persisted into
-/// `<state_root>/.pending_cgroups` for retry, together with any unverified
-/// legacy path-only entries from a same-boot upgrade.
+/// order, verifying each directory's `(dev, ino)` identity before every `rmdir`
+/// attempt so an abandoned or stale record can never remove a directory
+/// recreated by another owner (even under a different `--root`). Transient
+/// `EBUSY` failures (e.g. deferred kernel cgroup charge drain immediately after
+/// `waitpid`) are retried using `retry_delays_ms` unless every remaining busy
+/// entry has an external child directory. Any directory that remains busy is
+/// persisted into `<state_root>/.pending_cgroups` for reconciliation by
+/// subsequent `nilix-run` invocations on `state_root`, together with any
+/// unverified legacy path-only entries from a same-boot upgrade.
 ///
 /// Caller must hold `StateLock` on `state_root`.
-fn remove_created_cgroups_with_retry_under(
+#[allow(clippy::too_many_arguments)]
+fn remove_created_cgroups_with_retry_under_with<R, S>(
     state_root: &Path,
     cgroup_root: &Path,
     current_boot_id: &str,
     exclude_id: Option<&str>,
     newly_done: &[TrackedCgroupDir],
     extra_legacy_unverified: &[String],
-) -> Result<(), String> {
+    retry_delays_ms: &[u64],
+    mut remove_dir_fn: R,
+    mut sleep_ms_fn: S,
+) -> Result<(), String>
+where
+    R: FnMut(&Path) -> io::Result<()>,
+    S: FnMut(u64),
+{
     let pending_path = state_root.join(".pending_cgroups");
     let mut candidates: Vec<TrackedCgroupDir> = Vec::new();
     // Preserve legacy string-only paths from an earlier journal/state format
     // within the same boot without blindly removing them or breaking runs.
     let mut legacy_unverified: Vec<String> = Vec::new();
-    let mut pending_existed = false;
+    let mut pending_raw: Option<String> = None;
+    let mut legacy_pruned = false;
 
     match fs::read_to_string(&pending_path) {
         Ok(raw) => {
-            pending_existed = true;
             let v =
                 parse_json(&raw).map_err(|e| format!("parse {}: {}", pending_path.display(), e))?;
             let recorded_boot = v
@@ -1057,8 +1093,12 @@ fn remove_created_cgroups_with_retry_under(
                         // Drop a legacy path ONLY on confirmed NotFound; keep it on Ok(true) OR Err(_).
                         let still_relevant =
                             !matches!(path_exists_checked(Path::new(legacy_path)), Ok(false));
-                        if still_relevant && !legacy_unverified.iter().any(|p| p == legacy_path) {
-                            legacy_unverified.push(legacy_path.to_string());
+                        if still_relevant {
+                            if !legacy_unverified.iter().any(|p| p == legacy_path) {
+                                legacy_unverified.push(legacy_path.to_string());
+                            }
+                        } else {
+                            legacy_pruned = true;
                         }
                     } else {
                         return Err(format!(
@@ -1068,11 +1108,19 @@ fn remove_created_cgroups_with_retry_under(
                     }
                 }
             }
+            pending_raw = Some(raw);
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(format!("read {}: {}", pending_path.display(), e));
         }
+    }
+
+    let pending_existed = pending_raw.is_some();
+    if current_boot_id.is_empty()
+        && (pending_existed || !newly_done.is_empty() || !extra_legacy_unverified.is_empty())
+    {
+        return Err("cannot clean up or persist cgroup dirs without a valid bootId".to_string());
     }
 
     let mut added_legacy = false;
@@ -1090,7 +1138,7 @@ fn remove_created_cgroups_with_retry_under(
         }
     }
 
-    if candidates.is_empty() && !added_legacy {
+    if candidates.is_empty() && !added_legacy && !legacy_pruned {
         if pending_existed && legacy_unverified.is_empty() {
             match fs::remove_file(&pending_path) {
                 Ok(()) => {}
@@ -1119,34 +1167,67 @@ fn remove_created_cgroups_with_retry_under(
         let claimed_by_others =
             collect_claimed_cgroup_dirs(state_root, current_boot_id, exclude_id)?;
 
-        for entry in candidates {
-            let path = Path::new(&entry.path);
-            if !is_safe_cgroup_subpath(cgroup_root, path) {
-                continue;
-            }
-            if claimed_by_others.contains(&entry) {
-                continue;
-            }
-            // Verify exact `(dev, ino)` identity before removing so we never delete
-            // a directory created by another owner at the same path.
-            match fs::symlink_metadata(path) {
-                Ok(meta) => {
-                    if !meta.is_dir() || meta.dev() != entry.dev || meta.ino() != entry.ino {
+        let mut remaining: Vec<TrackedCgroupDir> = candidates
+            .into_iter()
+            .filter(|entry| {
+                is_safe_cgroup_subpath(cgroup_root, Path::new(&entry.path))
+                    && !claimed_by_others.contains(entry)
+            })
+            .collect();
+        let mut non_retryable: Vec<TrackedCgroupDir> = Vec::new();
+
+        for attempt in 0..=retry_delays_ms.len() {
+            let mut next_ebusy: Vec<TrackedCgroupDir> = Vec::new();
+            for entry in remaining {
+                let path = Path::new(&entry.path);
+                // If a strict descendant is already queued for EBUSY retry in
+                // this pass, defer the parent directly without issuing a
+                // guaranteed-failing `rmdir` (which on non-cgroup filesystems
+                // returns ENOTEMPTY rather than EBUSY).
+                if next_ebusy.iter().any(|child| {
+                    let cp = Path::new(&child.path);
+                    cp != path && cp.starts_with(path)
+                }) {
+                    next_ebusy.push(entry);
+                    continue;
+                }
+                // Re-verify exact `(dev, ino)` identity before every `rmdir`
+                // attempt so we never delete a directory recreated by another
+                // owner at the same path.
+                match fs::symlink_metadata(path) {
+                    Ok(meta) => {
+                        if !meta.is_dir() || meta.dev() != entry.dev || meta.ino() != entry.ino {
+                            continue;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        non_retryable.push(entry);
                         continue;
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    still_busy.push(entry);
-                    continue;
+                match remove_dir_fn(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) if e.raw_os_error() == Some(ERRNO_EBUSY) => next_ebusy.push(entry),
+                    Err(_) => non_retryable.push(entry),
                 }
             }
-            match fs::remove_dir(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => still_busy.push(entry),
+            remaining = next_ebusy;
+            if remaining.is_empty() || attempt == retry_delays_ms.len() {
+                break;
             }
+            let any_leaf_retryable = remaining
+                .iter()
+                .any(|e| !has_any_child_dir(Path::new(&e.path)));
+            if !any_leaf_retryable {
+                break;
+            }
+            sleep_ms_fn(retry_delays_ms[attempt]);
         }
+
+        still_busy = non_retryable;
+        still_busy.extend(remaining);
     }
 
     if still_busy.is_empty() && legacy_unverified.is_empty() {
@@ -1179,8 +1260,11 @@ fn remove_created_cgroups_with_retry_under(
         JsonValue::String(current_boot_id.to_string()),
     );
     map.insert("dirs".into(), JsonValue::Array(dirs_json));
-    let tmp = state_root.join(format!(".pending_cgroups.tmp.{}", sys::pid()));
     let payload = format!("{}\n", JsonValue::Object(map).to_json_string());
+    if pending_raw.as_deref() == Some(payload.as_str()) {
+        return Ok(());
+    }
+    let tmp = state_root.join(format!(".pending_cgroups.tmp.{}", sys::pid()));
     {
         let mut f = OpenOptions::new()
             .write(true)
@@ -1204,6 +1288,27 @@ fn remove_created_cgroups_with_retry_under(
     })
 }
 
+fn remove_created_cgroups_with_retry_under(
+    state_root: &Path,
+    cgroup_root: &Path,
+    current_boot_id: &str,
+    exclude_id: Option<&str>,
+    newly_done: &[TrackedCgroupDir],
+    extra_legacy_unverified: &[String],
+) -> Result<(), String> {
+    remove_created_cgroups_with_retry_under_with(
+        state_root,
+        cgroup_root,
+        current_boot_id,
+        exclude_id,
+        newly_done,
+        extra_legacy_unverified,
+        CGROUP_RMDIR_RETRY_DELAYS_MS,
+        |p| fs::remove_dir(p),
+        |ms| thread::sleep(Duration::from_millis(ms)),
+    )
+}
+
 fn remove_created_cgroups_with_retry(
     state_root: &Path,
     current_boot_id: &str,
@@ -1219,6 +1324,64 @@ fn remove_created_cgroups_with_retry(
         newly_done,
         extra_legacy_unverified,
     )
+}
+
+/// Opportunistic single-pass reconciliation of `<state_root>/.pending_cgroups`
+/// when `StateLock` is already held by the caller.
+fn reconcile_pending_cgroups_locked_under_best_effort(
+    state_root: &Path,
+    cgroup_root: &Path,
+    current_boot_id: &str,
+) {
+    if !matches!(
+        path_exists_checked(&state_root.join(".pending_cgroups")),
+        Ok(true)
+    ) {
+        return;
+    }
+    let _ = remove_created_cgroups_with_retry_under_with(
+        state_root,
+        cgroup_root,
+        current_boot_id,
+        None,
+        &[],
+        &[],
+        &[],
+        |p| fs::remove_dir(p),
+        |_| {},
+    );
+}
+
+fn reconcile_pending_cgroups_locked_best_effort(state_root: &Path, current_boot_id: &str) {
+    reconcile_pending_cgroups_locked_under_best_effort(
+        state_root,
+        Path::new(CGROUP_FS_ROOT),
+        current_boot_id,
+    );
+}
+
+/// Opportunistic single-pass reconciliation of `<state_root>/.pending_cgroups`
+/// for commands (`list`, `state`, `kill`) that do not otherwise hold
+/// `StateLock`. Fast-paths without touching the filesystem or creating
+/// `state_root` / `.state.lock` when `.pending_cgroups` is absent.
+fn reconcile_pending_cgroups_under_best_effort(state_root: &Path, cgroup_root: &Path) {
+    if !matches!(
+        path_exists_checked(&state_root.join(".pending_cgroups")),
+        Ok(true)
+    ) {
+        return;
+    }
+    let Ok(current_boot_id) = read_boot_id() else {
+        return;
+    };
+    let Ok(_state_lock) = StateLock::acquire(state_root) else {
+        return;
+    };
+    reconcile_pending_cgroups_locked_under_best_effort(state_root, cgroup_root, &current_boot_id);
+}
+
+fn reconcile_pending_cgroups_best_effort(state_root: &Path) {
+    reconcile_pending_cgroups_under_best_effort(state_root, Path::new(CGROUP_FS_ROOT));
 }
 
 fn plan_cgroup_dirs_under(cgroup_root: &Path, rel: &str) -> Result<Vec<String>, String> {
@@ -1852,6 +2015,7 @@ fn cmd_run(
                 return 1;
             }
         };
+        reconcile_pending_cgroups_locked_best_effort(state_root, &state.boot_id);
         match publish_initial_state_dir(state_root, id, &state) {
             Ok(d) => d,
             Err(e) => {
@@ -2225,6 +2389,7 @@ fn cmd_run(
                         exit_code = 1;
                     }
                 }
+                reconcile_pending_cgroups_locked_best_effort(state_root, &state.boot_id);
             } else {
                 match remove_created_cgroups_with_retry(
                     state_root,
@@ -2273,6 +2438,7 @@ fn cmd_state(state_root: &Path, id: &str) -> i32 {
         eprintln!("nilix-run: {}", e);
         return 2;
     }
+    reconcile_pending_cgroups_best_effort(state_root);
     let path = state_root.join(id).join("state.json");
     match fs::read_to_string(&path) {
         Ok(s) => {
@@ -2287,6 +2453,7 @@ fn cmd_state(state_root: &Path, id: &str) -> i32 {
 }
 
 fn cmd_list(state_root: &Path) -> i32 {
+    reconcile_pending_cgroups_best_effort(state_root);
     println!("{:<16} {:<10} {:<8} BUNDLE", "ID", "STATUS", "PID");
     let entries = match fs::read_dir(state_root) {
         Ok(e) => e,
@@ -2328,6 +2495,7 @@ fn cmd_kill(state_root: &Path, id: &str, sig_str: Option<&str>) -> i32 {
             return 2;
         }
     };
+    reconcile_pending_cgroups_best_effort(state_root);
     let path = state_root.join(id).join("state.json");
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -2410,6 +2578,9 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
     };
     let dir = state_root.join(id);
     if !dir.exists() {
+        if let Ok(current_boot_id) = read_boot_id() {
+            reconcile_pending_cgroups_locked_best_effort(state_root, &current_boot_id);
+        }
         eprintln!("nilix-run: container '{}' does not exist", id);
         return 1;
     }
@@ -2454,7 +2625,7 @@ fn cmd_delete(state_root: &Path, id: &str) -> i32 {
             return 1;
         }
     } else if let Ok(current_boot_id) = read_boot_id() {
-        let _ = remove_created_cgroups_with_retry(state_root, &current_boot_id, Some(id), &[], &[]);
+        reconcile_pending_cgroups_locked_best_effort(state_root, &current_boot_id);
     }
     match fs::remove_dir_all(&dir) {
         Ok(()) => 0,
@@ -3333,6 +3504,314 @@ mod tests {
         assert!(
             journal.is_dir(),
             "unreadable pending journal entry must remain untouched"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_transient_ebusy_retries_and_skips_sleep_for_external_children() {
+        let base = env::temp_dir().join(format!("nilix-run-ebusy-retry-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&base);
+        let state_root = base.join("state");
+        fs::create_dir_all(&state_root).unwrap();
+
+        // 1. Leaf cgroup returns EBUSY twice (simulating transient kernel charge
+        //    drain right after waitpid) then succeeds on the 3rd attempt.
+        let (_, created_leaf) = create_cgroup_dirs_under(&base, "nrp1").unwrap();
+        let mut leaf_attempts = 0usize;
+        let mut sleeps: Vec<u64> = Vec::new();
+        remove_created_cgroups_with_retry_under_with(
+            &state_root,
+            &base,
+            "boot-A",
+            Some("nid1"),
+            &created_leaf,
+            &[],
+            &[5, 10, 20],
+            |p| {
+                leaf_attempts += 1;
+                if leaf_attempts <= 2 {
+                    Err(io::Error::from_raw_os_error(ERRNO_EBUSY))
+                } else {
+                    fs::remove_dir(p)
+                }
+            },
+            |ms| sleeps.push(ms),
+        )
+        .unwrap();
+        assert!(!base.join("nrp1").exists());
+        assert!(!state_root.join(".pending_cgroups").exists());
+        assert_eq!(leaf_attempts, 3);
+        assert_eq!(sleeps, vec![5, 10]);
+
+        // 2. Nested cgroup `nested/leaf`: `leaf` returns EBUSY once while
+        //    `nested` uses real `fs::remove_dir` (which would return ENOTEMPTY
+        //    if attempted before `leaf` disappears); `nested` is deferred while
+        //    its child is pending retry, and on attempt 1 both are removed cleanly.
+        let (_, created_nested) = create_cgroup_dirs_under(&base, "nested/leaf").unwrap();
+        let leaf_path = base.join("nested/leaf");
+        let mut leaf_ebusy_once = true;
+        let mut nested_sleeps: Vec<u64> = Vec::new();
+        remove_created_cgroups_with_retry_under_with(
+            &state_root,
+            &base,
+            "boot-A",
+            Some("nid2"),
+            &created_nested,
+            &[],
+            &[5, 10],
+            |p| {
+                if p == leaf_path && leaf_ebusy_once {
+                    leaf_ebusy_once = false;
+                    return Err(io::Error::from_raw_os_error(ERRNO_EBUSY));
+                }
+                fs::remove_dir(p)
+            },
+            |ms| nested_sleeps.push(ms),
+        )
+        .unwrap();
+        assert!(!base.join("nested/leaf").exists());
+        assert!(!base.join("nested").exists());
+        assert!(!state_root.join(".pending_cgroups").exists());
+        assert_eq!(nested_sleeps, vec![5]);
+
+        // 3. Shared parent `jobs` with an active external sibling `jobs/two`:
+        //    even when `rmdir("jobs")` reports EBUSY (as cgroupfs does), retry
+        //    logic must skip sleeping because `jobs` is not a leaf.
+        let (_, created_one) = create_cgroup_dirs_under(&base, "jobs/one").unwrap();
+        let (_, _created_two) = create_cgroup_dirs_under(&base, "jobs/two").unwrap();
+        let mut parent_sleeps: Vec<u64> = Vec::new();
+        remove_created_cgroups_with_retry_under_with(
+            &state_root,
+            &base,
+            "boot-A",
+            Some("one"),
+            &created_one,
+            &[],
+            &[5, 10, 20],
+            |p| {
+                if p == base.join("jobs") {
+                    Err(io::Error::from_raw_os_error(ERRNO_EBUSY))
+                } else {
+                    fs::remove_dir(p)
+                }
+            },
+            |ms| parent_sleeps.push(ms),
+        )
+        .unwrap();
+        assert!(!base.join("jobs/one").exists());
+        assert!(base.join("jobs").is_dir());
+        assert!(state_root.join(".pending_cgroups").is_file());
+        assert!(
+            parent_sleeps.is_empty(),
+            "must not sleep when only remaining EBUSY dir has a child subdir"
+        );
+
+        // 4. Multi-level `[multi/sub, multi]` where external `multi/sub/worker`
+        //    exists: neither `multi/sub` nor `multi` is a leaf, so retry logic
+        //    must break immediately with 0 sleeps (no wasted 255 ms stall).
+        let (_, created_multi) = create_cgroup_dirs_under(&base, "multi/sub").unwrap();
+        let (_, _created_worker) = create_cgroup_dirs_under(&base, "multi/sub/worker").unwrap();
+        let mut multi_sleeps: Vec<u64> = Vec::new();
+        remove_created_cgroups_with_retry_under_with(
+            &state_root,
+            &base,
+            "boot-A",
+            Some("multi-owner"),
+            &created_multi,
+            &[],
+            &[5, 10, 20],
+            |_| Err(io::Error::from_raw_os_error(ERRNO_EBUSY)),
+            |ms| multi_sleeps.push(ms),
+        )
+        .unwrap();
+        assert!(base.join("multi/sub/worker").is_dir());
+        assert!(
+            multi_sleeps.is_empty(),
+            "must not sleep when multi-level EBUSY batch has no leaf dir"
+        );
+
+        // 5. Empty `current_boot_id` must fail closed BEFORE deleting `newly_done`.
+        let empty_boot_state = base.join("empty_boot_state");
+        fs::create_dir_all(&empty_boot_state).unwrap();
+        let (_, created_guard) = create_cgroup_dirs_under(&base, "guard_leaf").unwrap();
+        assert!(
+            remove_created_cgroups_with_retry_under(
+                &empty_boot_state,
+                &base,
+                "",
+                None,
+                &created_guard,
+                &[],
+            )
+            .is_err(),
+            "empty boot_id must fail closed"
+        );
+        assert!(
+            base.join("guard_leaf").is_dir(),
+            "empty boot_id must not delete newly_done directories"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_reconcile_pending_cgroups_best_effort_for_list_and_other_commands() {
+        let base = env::temp_dir().join(format!("nilix-run-reconcile-test-{}", sys::pid()));
+        let _ = fs::remove_dir_all(&base);
+        let cg_root = base.join("cgroup");
+        fs::create_dir_all(&cg_root).unwrap();
+
+        // 1. Non-existent state_root must NOT be created by best-effort reconciliation.
+        let missing_root = base.join("does-not-exist");
+        reconcile_pending_cgroups_under_best_effort(&missing_root, &cg_root);
+        assert!(
+            !missing_root.exists(),
+            "reconcile fast-path must not create missing state_root"
+        );
+
+        let state_root = base.join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        let boot_id = read_boot_id().expect("read boot_id");
+        let pid_ns = read_pid_ns_id().expect("read pid_ns");
+
+        // 2. Persistent EBUSY persists `.pending_cgroups`; later best-effort
+        //    reconciliation (as run by `list`/`state`/`kill`) removes both the
+        //    empty cgroup directory and `.pending_cgroups`.
+        let (_, created_nrp1) = create_cgroup_dirs_under(&cg_root, "nrp1").unwrap();
+        remove_created_cgroups_with_retry_under_with(
+            &state_root,
+            &cg_root,
+            &boot_id,
+            Some("nid1"),
+            &created_nrp1,
+            &[],
+            &[],
+            |_| Err(io::Error::from_raw_os_error(ERRNO_EBUSY)),
+            |_| {},
+        )
+        .unwrap();
+        assert!(cg_root.join("nrp1").is_dir());
+        assert!(state_root.join(".pending_cgroups").is_file());
+
+        reconcile_pending_cgroups_under_best_effort(&state_root, &cg_root);
+        assert!(!cg_root.join("nrp1").exists());
+        assert!(!state_root.join(".pending_cgroups").exists());
+
+        // 3. Best-effort reconciliation preserves cgroups still claimed by a
+        //    `--keep` container's state.json while reclaiming unrelated stranded dirs.
+        let (_, created_kept) = create_cgroup_dirs_under(&cg_root, "kept").unwrap();
+        let (_, created_orphan) = create_cgroup_dirs_under(&cg_root, "orphan").unwrap();
+        let kept_state = ContainerState {
+            oci_version: "1.0.2".into(),
+            id: "ctr-keep".into(),
+            status: "stopped".into(),
+            boot_id: boot_id.clone(),
+            pid_ns,
+            pid: 0,
+            pid_start_time: 0,
+            launcher_pid: 0,
+            launcher_start_time: 0,
+            bundle: "/tmp".into(),
+            hostname: "ctr-keep".into(),
+            planned_cgroup_dirs: Vec::new(),
+            created_cgroup_dirs: created_kept.clone(),
+        };
+        let _kept_dir = publish_initial_state_dir(&state_root, "ctr-keep", &kept_state).unwrap();
+        let mut both = created_kept.clone();
+        both.extend(created_orphan);
+        remove_created_cgroups_with_retry_under_with(
+            &state_root,
+            &cg_root,
+            &boot_id,
+            Some("ctr-keep"),
+            &both,
+            &[],
+            &[],
+            |_| Err(io::Error::from_raw_os_error(ERRNO_EBUSY)),
+            |_| {},
+        )
+        .unwrap();
+        assert!(state_root.join(".pending_cgroups").is_file());
+
+        reconcile_pending_cgroups_under_best_effort(&state_root, &cg_root);
+        assert!(
+            cg_root.join("kept").is_dir(),
+            "claimed --keep cgroup must be preserved"
+        );
+        assert!(
+            !cg_root.join("orphan").exists(),
+            "unclaimed stranded cgroup must be reclaimed"
+        );
+        assert!(!state_root.join(".pending_cgroups").exists());
+
+        // 4. Stale `(dev, ino)` mismatch in `.pending_cgroups` preserves the
+        //    recreated directory and cleans up the stale journal.
+        let (_, created_recreated) = create_cgroup_dirs_under(&cg_root, "recreated").unwrap();
+        let stale_entry = TrackedCgroupDir {
+            path: created_recreated[0].path.clone(),
+            dev: created_recreated[0].dev,
+            ino: created_recreated[0].ino.wrapping_add(1),
+        };
+        let mut map = BTreeMap::new();
+        map.insert("bootId".into(), JsonValue::String(boot_id.clone()));
+        map.insert(
+            "dirs".into(),
+            JsonValue::Array(vec![stale_entry.to_json_value()]),
+        );
+        fs::write(
+            state_root.join(".pending_cgroups"),
+            format!("{}\n", JsonValue::Object(map).to_json_string()),
+        )
+        .unwrap();
+        reconcile_pending_cgroups_under_best_effort(&state_root, &cg_root);
+        assert!(
+            cg_root.join("recreated").is_dir(),
+            "mismatched inode directory must not be deleted"
+        );
+        assert!(
+            !state_root.join(".pending_cgroups").exists(),
+            "stale journal entry must be pruned"
+        );
+
+        // 5. Repeated best-effort reconciliation while an entry stays busy must
+        //    not rewrite/rename `.pending_cgroups` when its contents are unchanged.
+        let (_, created_busy) = create_cgroup_dirs_under(&cg_root, "still_busy_parent").unwrap();
+        fs::create_dir(cg_root.join("still_busy_parent/child")).unwrap();
+        remove_created_cgroups_with_retry_under_with(
+            &state_root,
+            &cg_root,
+            &boot_id,
+            None,
+            &created_busy,
+            &[],
+            &[],
+            |p| fs::remove_dir(p),
+            |_| {},
+        )
+        .unwrap();
+        let pending_file = state_root.join(".pending_cgroups");
+        let ino_before = fs::symlink_metadata(&pending_file).unwrap().ino();
+        reconcile_pending_cgroups_under_best_effort(&state_root, &cg_root);
+        let ino_after = fs::symlink_metadata(&pending_file).unwrap().ino();
+        assert_eq!(
+            ino_before, ino_after,
+            "unchanged .pending_cgroups must not be rewritten via temp+rename"
+        );
+        let _ = fs::remove_dir(cg_root.join("still_busy_parent/child"));
+        reconcile_pending_cgroups_under_best_effort(&state_root, &cg_root);
+        assert!(!cg_root.join("still_busy_parent").exists());
+        assert!(!pending_file.exists());
+
+        // 6. Corrupt `.pending_cgroups` must be preserved untouched by
+        //    best-effort reconciliation (never unlinked).
+        fs::write(&pending_file, "{corrupt").unwrap();
+        reconcile_pending_cgroups_under_best_effort(&state_root, &cg_root);
+        assert_eq!(
+            fs::read_to_string(&pending_file).unwrap(),
+            "{corrupt",
+            "best-effort reconciliation must not unlink corrupt .pending_cgroups"
         );
 
         let _ = fs::remove_dir_all(&base);
