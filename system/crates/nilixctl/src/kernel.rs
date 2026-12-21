@@ -2118,6 +2118,7 @@ fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
 }
 
 fn fetch_http_bytes(url: &str, timeout_secs: u64, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let _sigpipe_guard = nilix_ipc::sys::SigpipeIgnoreGuard::enter();
     let agent = build_http_agent(timeout_secs);
     let resp = agent
         .get(url)

@@ -20,8 +20,11 @@
 //!   `END\n`
 
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+
+use crate::sys;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/nilix/init.sock";
 
@@ -195,9 +198,8 @@ pub fn send_control_request(
     socket_path: &Path,
     req: &ControlRequest,
 ) -> io::Result<ControlResponse> {
-    let mut stream = UnixStream::connect(socket_path)?;
-    stream.write_all(req.to_wire().as_bytes())?;
-    stream.flush()?;
+    let stream = UnixStream::connect(socket_path)?;
+    sys::send_all_nosignal(stream.as_raw_fd(), req.to_wire().as_bytes())?;
     let mut reader = BufReader::new(stream);
     ControlResponse::read_from(&mut reader)
 }

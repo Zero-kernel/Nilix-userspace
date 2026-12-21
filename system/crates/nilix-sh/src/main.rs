@@ -520,6 +520,7 @@ impl Shell {
         let _ = io::stderr().flush();
         match unsafe { sys::fork_process() } {
             Ok(0) => {
+                let _ = sys::reset_sigpipe();
                 // POSIX asynchronous list with job control disabled: connect
                 // stdin to `/dev/null` before applying any explicit redirection
                 // so unredirected background jobs never consume foreground input.
@@ -1792,12 +1793,14 @@ fn main() {
     let args: Vec<String> = env::args().collect();
 
     if args.len() >= 3 && args[1] == "-c" {
+        let _ = sys::reset_sigpipe();
         let mut sh = Shell::new(shell_args_for_c(&args));
         let code = run_script(&mut sh, &args[2]);
         std::process::exit(code);
     }
 
     if args.len() >= 2 && args[1] != "-i" {
+        let _ = sys::reset_sigpipe();
         let script_path = &args[1];
         let content = match fs::read_to_string(script_path) {
             Ok(c) => c,
@@ -1817,6 +1820,9 @@ fn main() {
     // one line at a time (without Rust's global `io::stdin()` BufReader) so
     // forked background children never inherit buffered script lines.
     let interactive = is_interactive_session(&args, sys::is_tty(0), sys::is_tty(2));
+    if !interactive {
+        let _ = sys::reset_sigpipe();
+    }
     let mut sh = Shell::new(args);
     let mut pending = String::new();
     loop {

@@ -1908,6 +1908,11 @@ fn cmd_run(
         configured_root
     };
 
+    // Keep SIGPIPE ignored in the launcher during container execution so a
+    // premature child exit closing `sync_r` surfaces as `BrokenPipe` on
+    // `sync_w` (allowing full reap + cleanup) instead of killing the launcher.
+    let _ = sys::ignore_signal(SIGPIPE);
+
     // Create a synchronization pipe so the launcher places the child into its
     // configured cgroup BEFORE the child calls `unshare(CLONE_NEWCGROUP)`. That
     // way the child's new cgroup namespace is rooted at the container's cgroup
@@ -1999,6 +2004,7 @@ fn cmd_run(
                 eprintln!("nilix-run: {}", e);
                 sys::exit_now(125);
             }
+            let _ = sys::reset_sigpipe();
             let (code, msg) = exec_container_command(&spec.args, &spec.env);
             eprintln!("nilix-run: {}", msg);
             sys::exit_now(code);
@@ -2087,7 +2093,12 @@ fn cmd_run(
         match placement_res {
             Ok((host_cg, created_dirs)) => {
                 state.created_cgroup_dirs = created_dirs;
-                println!("[nilix-run] cgroup_host_view={} pid={}", host_cg, child_pid);
+                let _ = writeln!(
+                    io::stdout(),
+                    "[nilix-run] cgroup_host_view={} pid={}",
+                    host_cg,
+                    child_pid
+                );
             }
             Err((e, created_dirs)) => {
                 eprintln!("nilix-run: cgroup placement failed: {}", e);
@@ -2509,6 +2520,7 @@ fn print_usage() {
 }
 
 fn main() {
+    let _ = sys::reset_sigpipe();
     let args: Vec<String> = env::args().collect();
     let mut state_root = PathBuf::from(DEFAULT_STATE_ROOT);
     let mut idx = 1;
