@@ -112,6 +112,17 @@ impl QemuExecutor {
         }
     }
 
+    /// Select the QEMU CPU profile from `QEMU_CPU_PROFILE` (default `"x86-64-v3"`).
+    pub fn with_cpu_profile_from_env(self) -> Result<Self> {
+        match std::env::var("QEMU_CPU_PROFILE") {
+            Ok(profile) => self.with_cpu_profile(&profile),
+            Err(std::env::VarError::NotPresent) => self.with_cpu_profile("x86-64-v3"),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("QEMU_CPU_PROFILE must be valid UTF-8")
+            }
+        }
+    }
+
     /// Override the `-cpu` model passed to QEMU.
     pub fn with_cpu_model(mut self, cpu_model: impl Into<String>) -> Result<Self> {
         let cpu_model = cpu_model.into();

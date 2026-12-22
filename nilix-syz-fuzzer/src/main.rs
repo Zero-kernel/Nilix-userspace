@@ -89,14 +89,7 @@ fn main() -> Result<()> {
     let deadline = start_time + std::time::Duration::from_secs(args.timeout);
     // QEMU setup is invariant across iterations.  Construct it once so a
     // transient per-program failure does not tear down the whole session.
-    let executor = QemuExecutor::new(
-        &args.qemu,
-        &args.kernel,
-        args.ovmf.as_deref(),
-        args.program_timeout,
-        128,
-        Ext3Tools::default(),
-    )?;
+    let executor = build_executor(&args)?;
     let mut consecutive_errors = 0u32;
     const MAX_CONSECUTIVE_ERRORS: u32 = 64;
 
@@ -240,4 +233,70 @@ fn save_crash_program(crash_dir: &std::path::Path, program: &SyscallProgram) -> 
     }
 
     anyhow::bail!("could not allocate a unique crash filename")
+}
+
+fn build_executor(args: &Args) -> Result<QemuExecutor> {
+    QemuExecutor::new(
+        &args.qemu,
+        &args.kernel,
+        args.ovmf.as_deref(),
+        args.program_timeout,
+        128,
+        Ext3Tools::default(),
+    )?
+    .with_cpu_profile_from_env()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nilix_syz_fuzzer::executor::{BASELINE_QEMU_CPU, X86_64_V3_QEMU_CPU};
+
+    #[test]
+    fn standalone_fuzzer_honors_qemu_cpu_profile_env() {
+        let directory = tempfile::tempdir().unwrap();
+        let kernel = directory.path().join("kernel.elf");
+        let firmware = directory.path().join("OVMF.fd");
+        std::fs::write(&kernel, b"kernel").unwrap();
+        std::fs::write(&firmware, b"ovmf").unwrap();
+
+        let args = Args {
+            corpus_dir: directory.path().join("corpus"),
+            crash_dir: directory.path().join("crashes"),
+            kernel,
+            timeout: 1,
+            workers: 1,
+            qemu: PathBuf::from("qemu-system-x86_64"),
+            ovmf: Some(firmware),
+            program_timeout: 5,
+        };
+
+        let previous = std::env::var_os("QEMU_CPU_PROFILE");
+
+        std::env::remove_var("QEMU_CPU_PROFILE");
+        assert_eq!(
+            build_executor(&args).unwrap().cpu_model(),
+            X86_64_V3_QEMU_CPU
+        );
+
+        std::env::set_var("QEMU_CPU_PROFILE", "baseline");
+        assert_eq!(
+            build_executor(&args).unwrap().cpu_model(),
+            BASELINE_QEMU_CPU
+        );
+
+        std::env::set_var("QEMU_CPU_PROFILE", "x86-64-v3");
+        assert_eq!(
+            build_executor(&args).unwrap().cpu_model(),
+            X86_64_V3_QEMU_CPU
+        );
+
+        std::env::set_var("QEMU_CPU_PROFILE", "typo");
+        assert!(build_executor(&args).is_err());
+
+        match previous {
+            Some(value) => std::env::set_var("QEMU_CPU_PROFILE", value),
+            None => std::env::remove_var("QEMU_CPU_PROFILE"),
+        }
+    }
 }

@@ -108,14 +108,7 @@ fn main() -> ExitCode {
     for i in 1..=args.repeat {
         // A fresh executor per run builds a fresh ext3 disk + tempdir, so each
         // iteration is independent (the only shared state is the kernel binary).
-        let executor = match QemuExecutor::new(
-            &args.qemu,
-            &args.kernel,
-            args.ovmf.as_deref(),
-            args.timeout,
-            128,
-            Ext3Tools::default(),
-        ) {
+        let executor = match build_executor(&args) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("[{i}/{}] executor setup failed: {e:#}", args.repeat);
@@ -179,5 +172,69 @@ fn main() -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn build_executor(args: &Args) -> anyhow::Result<QemuExecutor> {
+    QemuExecutor::new(
+        &args.qemu,
+        &args.kernel,
+        args.ovmf.as_deref(),
+        args.timeout,
+        128,
+        Ext3Tools::default(),
+    )?
+    .with_cpu_profile_from_env()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nilix_syz_fuzzer::executor::{BASELINE_QEMU_CPU, X86_64_V3_QEMU_CPU};
+
+    #[test]
+    fn replay_honors_qemu_cpu_profile_env() {
+        let directory = tempfile::tempdir().unwrap();
+        let kernel = directory.path().join("kernel.elf");
+        let firmware = directory.path().join("OVMF.fd");
+        std::fs::write(&kernel, b"kernel").unwrap();
+        std::fs::write(&firmware, b"ovmf").unwrap();
+
+        let args = Args {
+            program_path: directory.path().join("program.json"),
+            kernel,
+            ovmf: Some(firmware),
+            qemu: PathBuf::from("qemu-system-x86_64"),
+            timeout: 5,
+            repeat: 1,
+        };
+
+        let previous = std::env::var_os("QEMU_CPU_PROFILE");
+
+        std::env::remove_var("QEMU_CPU_PROFILE");
+        assert_eq!(
+            build_executor(&args).unwrap().cpu_model(),
+            X86_64_V3_QEMU_CPU
+        );
+
+        std::env::set_var("QEMU_CPU_PROFILE", "baseline");
+        assert_eq!(
+            build_executor(&args).unwrap().cpu_model(),
+            BASELINE_QEMU_CPU
+        );
+
+        std::env::set_var("QEMU_CPU_PROFILE", "x86-64-v3");
+        assert_eq!(
+            build_executor(&args).unwrap().cpu_model(),
+            X86_64_V3_QEMU_CPU
+        );
+
+        std::env::set_var("QEMU_CPU_PROFILE", "typo");
+        assert!(build_executor(&args).is_err());
+
+        match previous {
+            Some(value) => std::env::set_var("QEMU_CPU_PROFILE", value),
+            None => std::env::remove_var("QEMU_CPU_PROFILE"),
+        }
     }
 }
