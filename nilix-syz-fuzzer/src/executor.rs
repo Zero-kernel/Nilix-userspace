@@ -22,6 +22,11 @@ const MAX_DIAGNOSTIC_LOG: usize = 256 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PASS_SETTLE_TIME: Duration = Duration::from_millis(75);
 const TERM_GRACE: Duration = Duration::from_secs(2);
+pub const BASELINE_QEMU_CPU: &str = "qemu64,+smep,+smap,+umip,+rdrand,+rdtscp";
+// Matches Nilix `scripts/ci/qemu-x86-64-v3.cpu`.
+// Host-built musl (e.g. Ubuntu 26.04 amd64v3) may emit x86-64-v3 instructions
+// (BMI1/AVX/AVX2/FMA) before main(); TCG requires XSAVEOPT with XSAVE (QEMU #4750).
+pub const X86_64_V3_QEMU_CPU: &str = "qemu64,+smep,+smap,+umip,+rdrand,+rdtscp,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16,+lahf-lm,+xsave,+xsaveopt,+avx,+avx2,+bmi1,+bmi2,+f16c,+fma,+abm,+movbe,enforce";
 static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -47,6 +52,7 @@ pub struct QemuExecutor {
     qemu_path: PathBuf,
     kernel_path: PathBuf,
     ovmf_path: PathBuf,
+    cpu_model: String,
     timeout: Duration,
     transport: Ext3Transport,
     artifact_dir: Option<PathBuf>,
@@ -89,11 +95,39 @@ impl QemuExecutor {
             qemu_path: qemu_path.to_path_buf(),
             kernel_path: kernel_path.to_path_buf(),
             ovmf_path,
+            cpu_model: X86_64_V3_QEMU_CPU.to_string(),
             timeout: Duration::from_secs(timeout_secs),
             transport: Ext3Transport::new(tools, disk_mib)?,
             artifact_dir: None,
             retain_successes: true,
         })
+    }
+
+    /// Select a named QEMU CPU profile (`"x86-64-v3"` or `"baseline"`).
+    pub fn with_cpu_profile(self, profile: &str) -> Result<Self> {
+        match profile {
+            "x86-64-v3" => self.with_cpu_model(X86_64_V3_QEMU_CPU),
+            "baseline" => self.with_cpu_model(BASELINE_QEMU_CPU),
+            other => bail!("QEMU_CPU_PROFILE must be baseline or x86-64-v3, got: {other}"),
+        }
+    }
+
+    /// Override the `-cpu` model passed to QEMU.
+    pub fn with_cpu_model(mut self, cpu_model: impl Into<String>) -> Result<Self> {
+        let cpu_model = cpu_model.into();
+        if cpu_model.is_empty()
+            || cpu_model
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        {
+            bail!("invalid QEMU CPU model: {cpu_model:?}");
+        }
+        self.cpu_model = cpu_model;
+        Ok(self)
+    }
+
+    pub fn cpu_model(&self) -> &str {
+        &self.cpu_model
     }
 
     /// Retain each execution's inputs, private ESP, disk and logs for a finite
@@ -178,7 +212,13 @@ impl QemuExecutor {
         ensure_qemu_safe_path(&disk_path)?;
         ensure_qemu_safe_path(&serial_path)?;
 
-        let args = qemu_args(&self.ovmf_path, &esp_dir, &disk_path, &serial_path)?;
+        let args = qemu_args(
+            &self.ovmf_path,
+            &esp_dir,
+            &disk_path,
+            &serial_path,
+            &self.cpu_model,
+        )?;
         if self.artifact_dir.is_some() {
             std::fs::write(
                 work_dir.join("qemu-command.json"),
@@ -717,7 +757,13 @@ fn terminate_qemu(child: &mut Child) -> Result<Termination> {
     }
 }
 
-fn qemu_args(ovmf: &Path, esp_dir: &Path, disk: &Path, serial: &Path) -> Result<Vec<String>> {
+fn qemu_args(
+    ovmf: &Path,
+    esp_dir: &Path,
+    disk: &Path,
+    serial: &Path,
+    cpu_model: &str,
+) -> Result<Vec<String>> {
     for path in [ovmf, esp_dir, disk, serial] {
         ensure_qemu_safe_path(path)?;
     }
@@ -743,7 +789,7 @@ fn qemu_args(ovmf: &Path, esp_dir: &Path, disk: &Path, serial: &Path) -> Result<
         "-smp".into(),
         "1".into(),
         "-cpu".into(),
-        "qemu64,+smep,+smap,+umip,+rdrand,+rdtscp".into(),
+        cpu_model.into(),
         "-nic".into(),
         "none".into(),
         "-serial".into(),
@@ -1224,12 +1270,16 @@ mod tests {
             Path::new("/tmp/esp"),
             Path::new("/tmp/run/disk.img"),
             Path::new("/tmp/run/serial.log"),
+            X86_64_V3_QEMU_CPU,
         )
         .unwrap();
         assert!(args
             .iter()
             .any(|arg| arg.contains("id=syzdisk,cache=writeback")));
         assert!(args.windows(2).any(|pair| pair == ["-nic", "none"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-cpu", X86_64_V3_QEMU_CPU]));
         assert!(args.iter().any(|arg| arg == "virtio-blk-pci,drive=syzdisk"));
         assert!(!args.iter().any(|arg| arg.contains("virtio-serial")));
         assert!(args
@@ -1239,6 +1289,54 @@ mod tests {
         assert!(!args
             .iter()
             .any(|arg| arg.contains("id=syzdisk") && arg.contains("snapshot")));
+    }
+
+    #[test]
+    fn qemu_cpu_profiles_default_to_v3_and_support_baseline() {
+        assert!(X86_64_V3_QEMU_CPU.starts_with(BASELINE_QEMU_CPU));
+        assert!(X86_64_V3_QEMU_CPU.ends_with(",enforce"));
+        for feature in [
+            "+xsave",
+            "+xsaveopt",
+            "+avx",
+            "+avx2",
+            "+bmi1",
+            "+bmi2",
+            "+fma",
+            "+movbe",
+        ] {
+            assert!(
+                X86_64_V3_QEMU_CPU.contains(feature),
+                "missing x86-64-v3 feature {feature}"
+            );
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let kernel = directory.path().join("kernel.elf");
+        let firmware = directory.path().join("OVMF.fd");
+        std::fs::write(&kernel, b"kernel").unwrap();
+        std::fs::write(&firmware, b"ovmf").unwrap();
+
+        let default_exec = QemuExecutor::new(
+            Path::new("qemu-system-x86_64"),
+            &kernel,
+            Some(&firmware),
+            1,
+            16,
+            Ext3Tools::default(),
+        )
+        .unwrap();
+        assert_eq!(default_exec.cpu_model(), X86_64_V3_QEMU_CPU);
+
+        let baseline_exec = default_exec.clone().with_cpu_profile("baseline").unwrap();
+        assert_eq!(baseline_exec.cpu_model(), BASELINE_QEMU_CPU);
+
+        let v3_exec = baseline_exec.with_cpu_profile("x86-64-v3").unwrap();
+        assert_eq!(v3_exec.cpu_model(), X86_64_V3_QEMU_CPU);
+
+        assert!(default_exec.clone().with_cpu_profile("unknown").is_err());
+        assert!(default_exec.clone().with_cpu_model("").is_err());
+        assert!(default_exec.with_cpu_model("qemu64 +avx").is_err());
     }
 
     #[test]
