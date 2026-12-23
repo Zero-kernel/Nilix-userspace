@@ -232,9 +232,10 @@ done:
     return failed;
 }
 
-/* CLONE_NEWUSER is supported on the CLONE_VM path. The child inherits local
- * UID/GID zero; the parent publishes their nonroot host mappings before it runs
- * any syscall. There is no setuid/setgid/setgroups ABI in this kernel.
+/* CLONE_NEWUSER is supported on the CLONE_VM path. After the parent publishes
+ * the child's nonroot host UID/GID mappings, the child explicitly switches into
+ * local UID/GID zero via setgid(0)/setuid(0) (matching Linux userns semantics,
+ * where inherited host credentials stay unchanged until set*id).
  * Clone child with CLONE_VM | CLONE_NEWUSER (exit_signal == 0); reap with __WALL.
  *
  * No CLONE_SETTLS means libc TLS (including errno) is shared. Only the parent
@@ -251,6 +252,10 @@ struct vctx_mapped_child {
 
 static int vctx_mapped_checks(struct vctx_mapped_child *child) {
     struct stat status;
+    child->stage = "switch to mapped local identity";
+    errno = 0;
+    if (syscall(SYS_setgid, 0) != 0 || syscall(SYS_setuid, 0) != 0)
+        return 28;
     child->stage = "mapped local identity and inherited cwd";
     errno = 0;
     if (syscall(SYS_getuid) != 0 || syscall(SYS_getgid) != 0 ||
