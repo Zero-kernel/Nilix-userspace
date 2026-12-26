@@ -123,10 +123,11 @@ impl Ext3Transport {
     pub fn extract_result(&self, disk_path: &Path, work_dir: &Path) -> Result<Vec<u8>> {
         ensure_debugfs_safe_path(disk_path)?;
         ensure_debugfs_safe_path(work_dir)?;
-        // QEMU has been stopped and reaped by the caller. Successful guest
-        // transactions checkpoint before PASS. Linux e2fsck cannot replay our
-        // private JBD2 feature; preserve the guest disk and read its committed
-        // result without attempting a repair or claiming filesystem health.
+        // QEMU has been stopped and reaped by the caller after the guest
+        // checkpoints via syncfs() before PASS and completes PID 1 teardown
+        // (CI-EXIT). Linux e2fsck cannot replay our private JBD2 feature;
+        // preserve the guest disk and read its committed result without
+        // attempting a repair or claiming filesystem health.
         let disk_before = image_sha256(disk_path)?;
 
         let output_path = work_dir.join("syz-result.host.bin");
