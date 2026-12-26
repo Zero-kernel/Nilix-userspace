@@ -21,6 +21,7 @@ const MAX_SERIAL_LOG: u64 = 4 * 1024 * 1024;
 const MAX_DIAGNOSTIC_LOG: usize = 256 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PASS_SETTLE_TIME: Duration = Duration::from_millis(75);
+const PASS_EXIT_WAIT_TIME: Duration = Duration::from_secs(5);
 const TERM_GRACE: Duration = Duration::from_secs(2);
 pub const BASELINE_QEMU_CPU: &str = "qemu64,+smep,+smap,+umip,+rdrand,+rdtscp";
 // Matches Nilix `scripts/ci/qemu-x86-64-v3.cpu`.
@@ -382,6 +383,7 @@ struct MarkerTracker<'a> {
     began: bool,
     pass: Option<PassMarker>,
     failure: Option<FailureMarker>,
+    ci_exit_code: Option<i32>,
 }
 
 impl<'a> MarkerTracker<'a> {
@@ -391,11 +393,19 @@ impl<'a> MarkerTracker<'a> {
             began: false,
             pass: None,
             failure: None,
+            ci_exit_code: None,
         }
     }
 
     fn process_line(&mut self, line: &[u8]) -> Result<()> {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(code) = parse_ci_exit_code(line) {
+            if self.ci_exit_code.is_some() {
+                bail!("duplicate CI-EXIT marker");
+            }
+            self.ci_exit_code = Some(code);
+            return Ok(());
+        }
         if !line.starts_with(b"NILIX_SYZ_V2_") {
             return Ok(());
         }
@@ -425,7 +435,11 @@ impl<'a> MarkerTracker<'a> {
     }
 
     fn process_pass(&mut self, line: &str) -> Result<()> {
-        if !self.began || self.pass.is_some() || self.failure.is_some() {
+        if !self.began
+            || self.pass.is_some()
+            || self.failure.is_some()
+            || self.ci_exit_code.is_some()
+        {
             bail!("duplicate or out-of-order PASS marker");
         }
         let fields: Vec<&str> = line.split_ascii_whitespace().collect();
@@ -552,6 +566,17 @@ impl<'a> SerialMonitor<'a> {
     }
 }
 
+fn parse_ci_exit_code(line: &[u8]) -> Option<i32> {
+    let text = std::str::from_utf8(line).ok()?;
+    let rest = text.trim_end().strip_prefix("CI-EXIT pid=1 code=")?;
+    let code_text = rest.strip_suffix(" stage=teardown-complete")?;
+    let code: i32 = code_text.parse().ok()?;
+    if code.to_string() != code_text {
+        return None;
+    }
+    Some(code)
+}
+
 fn classify_fatal(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     if text.contains("KERNEL PANIC") || text.contains("kernel panicked") {
@@ -601,6 +626,14 @@ fn observe_execution(
             code: failure.code,
         });
     }
+    if let Some(code) = final_serial.tracker.ci_exit_code {
+        if code != 0 {
+            return Ok(classify_observed_crash(
+                format!("unexpected_ci_exit_code:{code}"),
+                final_serial.tracker.began,
+            ));
+        }
+    }
     if let Observation::Pass(ref pass) = provisional {
         if final_serial.tracker.pass.as_ref() != Some(pass) {
             bail!("final serial completion differs from the observed PASS");
@@ -649,19 +682,79 @@ fn monitor_execution(
             return Ok(Observation::Crash(classification));
         }
         if let Some(pass) = serial.tracker.pass.clone() {
-            std::thread::sleep(PASS_SETTLE_TIME);
-            serial
-                .poll()
-                .context("invalid serial protocol after PASS")?;
-            if serial.tracker.failure.is_some() {
-                bail!("FAIL marker followed PASS");
+            // Wait for PID 1 teardown (`CI-EXIT`) so kernel `invoke_vfs_shutdown_sync()`
+            // finishes flushing and checkpointing before QEMU receives SIGTERM.
+            let exit_deadline = (Instant::now() + PASS_EXIT_WAIT_TIME).min(start + timeout);
+            let mut exited_cleanly = false;
+            loop {
+                if serial.tracker.failure.is_some() {
+                    bail!("FAIL marker followed PASS");
+                }
+                if let Some(classification) = serial.crash_classification() {
+                    return Ok(Observation::Crash(classification));
+                }
+                if let Some(code) = serial.tracker.ci_exit_code {
+                    if code != 0 {
+                        return Ok(Observation::Crash(format!(
+                            "unexpected_ci_exit_code:{code}"
+                        )));
+                    }
+                    break;
+                }
+                if let Some(status) = child.try_wait().context("failed to poll QEMU after PASS")? {
+                    serial
+                        .poll()
+                        .context("invalid final serial protocol after PASS")?;
+                    if serial.tracker.failure.is_some() {
+                        bail!("FAIL marker followed PASS");
+                    }
+                    if let Some(classification) = serial.crash_classification() {
+                        return Ok(Observation::Crash(classification));
+                    }
+                    if let Some(code) = serial.tracker.ci_exit_code {
+                        if code != 0 {
+                            return Ok(Observation::Crash(format!(
+                                "unexpected_ci_exit_code:{code}"
+                            )));
+                        }
+                    }
+                    if !status.success() {
+                        return Ok(Observation::Crash(classify_early_exit(status, true)));
+                    }
+                    exited_cleanly = true;
+                    break;
+                }
+                let now = Instant::now();
+                if now >= exit_deadline {
+                    break;
+                }
+                std::thread::sleep(POLL_INTERVAL.min(exit_deadline - now));
+                serial
+                    .poll()
+                    .context("invalid serial protocol after PASS")?;
             }
-            if let Some(classification) = serial.crash_classification() {
-                return Ok(Observation::Crash(classification));
-            }
-            if let Some(status) = child.try_wait().context("failed to poll QEMU after PASS")? {
-                if !status.success() {
-                    return Ok(Observation::Crash(classify_early_exit(status, true)));
+            if !exited_cleanly {
+                std::thread::sleep(PASS_SETTLE_TIME);
+                serial
+                    .poll()
+                    .context("invalid serial protocol after PASS")?;
+                if serial.tracker.failure.is_some() {
+                    bail!("FAIL marker followed PASS");
+                }
+                if let Some(classification) = serial.crash_classification() {
+                    return Ok(Observation::Crash(classification));
+                }
+                if let Some(code) = serial.tracker.ci_exit_code {
+                    if code != 0 {
+                        return Ok(Observation::Crash(format!(
+                            "unexpected_ci_exit_code:{code}"
+                        )));
+                    }
+                }
+                if let Some(status) = child.try_wait().context("failed to poll QEMU after PASS")? {
+                    if !status.success() {
+                        return Ok(Observation::Crash(classify_early_exit(status, true)));
+                    }
                 }
             }
             return Ok(Observation::Pass(pass));
@@ -1357,5 +1450,110 @@ mod tests {
         std::fs::write(&path, b"0123456789abcdef").unwrap();
         assert_eq!(read_bounded_text(&path, 5), "bcdef");
         assert_eq!(read_bounded_text(&path, 0), "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pass_waits_for_delayed_ci_exit_before_terminating_child() {
+        let binding = binding();
+        let directory = tempfile::tempdir().unwrap();
+        let serial = directory.path().join("serial.log");
+        let witness = directory.path().join("shutdown-synced");
+        std::fs::write(&serial, markers(&binding, true)).unwrap();
+
+        // Simulate PID 1 taking 300ms (4x the old 75ms PASS_SETTLE_TIME) to
+        // complete shutdown_sync() and emit CI-EXIT after PASS.
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "sleep 0.3; printf 'synced\\n' > \"$2\"; printf 'CI-EXIT pid=1 code=0 stage=teardown-complete\\n' >> \"$1\"; while :; do sleep 0.02; done",
+                "fixture",
+            ])
+            .arg(&serial)
+            .arg(&witness)
+            .spawn()
+            .unwrap();
+
+        let started = Instant::now();
+        let result =
+            observe_execution(&mut child, &serial, &binding, Duration::from_secs(3)).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(
+            matches!(result, Observation::Pass(_)),
+            "expected Pass after delayed CI-EXIT, got {result:?}"
+        );
+        assert!(
+            witness.is_file(),
+            "QEMU child was terminated before PID 1 finished shutdown_sync and emitted CI-EXIT"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "monitor waited unnecessarily long after CI-EXIT arrived ({elapsed:?})"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nonzero_ci_exit_after_pass_overrides_success() {
+        let binding = binding();
+        let log = format!(
+            "{}CI-EXIT pid=1 code=1 stage=teardown-complete\n",
+            markers(&binding, true)
+        );
+        let result = observe_fixture(&log, &binding, false).unwrap();
+        assert!(
+            matches!(result, Observation::Crash(ref reason) if reason == "unexpected_ci_exit_code:1"),
+            "nonzero CI-EXIT code must override PASS, got {result:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn panic_while_waiting_for_ci_exit_overrides_pass() {
+        let binding = binding();
+        let directory = tempfile::tempdir().unwrap();
+        let serial = directory.path().join("serial.log");
+        std::fs::write(&serial, markers(&binding, true)).unwrap();
+
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "sleep 0.2; printf 'KERNEL PANIC\\n' >> \"$1\"; while :; do sleep 0.02; done",
+                "fixture",
+            ])
+            .arg(&serial)
+            .spawn()
+            .unwrap();
+
+        let result =
+            observe_execution(&mut child, &serial, &binding, Duration::from_secs(3)).unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(
+            matches!(result, Observation::Crash(ref reason) if reason == "kernel_panic"),
+            "panic during CI-EXIT wait must override PASS, got {result:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn duplicate_ci_exit_or_pass_after_ci_exit_is_protocol_error() {
+        let binding = binding();
+        let dup = format!(
+            "{}CI-EXIT pid=1 code=0 stage=teardown-complete\nCI-EXIT pid=1 code=0 stage=teardown-complete\n",
+            markers(&binding, true)
+        );
+        assert!(observe_fixture(&dup, &binding, false).is_err());
+
+        let out_of_order = format!(
+            "{}CI-EXIT pid=1 code=0 stage=teardown-complete\nNILIX_SYZ_V2_PASS seq={} run={} program={} slots=1 tag={}\n",
+            markers(&binding, false),
+            binding.sequence_hex(),
+            binding.run_hex(),
+            binding.program_hex(),
+            "11".repeat(32)
+        );
+        assert!(observe_fixture(&out_of_order, &binding, false).is_err());
     }
 }

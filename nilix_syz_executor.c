@@ -31,6 +31,10 @@
 #define O_NOFOLLOW 0x20000
 #endif
 
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0x10000
+#endif
+
 #define NILIX_SYS_KCOV_INIT 520
 #define NILIX_SYS_KCOV_ENABLE 521
 #define NILIX_SYS_KCOV_DISABLE 522
@@ -38,6 +42,7 @@
 #define NILIX_SYS_KCOV_RESET 524
 
 #define NILIX_SYS_RENAMEAT2 316
+#define NILIX_SYS_SYNCFS 306
 #define NILIX_SYS_UNLINK 87
 #define NILIX_AT_FDCWD (-100)
 #define NILIX_RENAME_NOREPLACE 1U
@@ -62,6 +67,7 @@
     (RESULT_HEADER_SIZE + MAX_SYSCALLS * 8U + KCOV_BUFFER_SIZE + RESULT_TAG_SIZE)
 #define KCOV_BUSY_RETRIES 4U
 
+#define RESULT_DIR_PATH "/mnt/test"
 #define PROGRAM_PATH "/mnt/test/syz-program.bin"
 #define RESULT_TEMP_PATH "/mnt/test/.syz-result.bin.tmp"
 #define RESULT_PATH "/mnt/test/syz-result.bin"
@@ -1228,6 +1234,35 @@ static int write_result_file(size_t result_length, ExecutorError *error) {
     if (rename_result != 0) {
         best_effort_unlink_temp();
         return set_error(error, "result_rename", rename_result);
+    }
+
+    /*
+     * Checkpoint the Ext3 JBD2 journal onto home blocks before emitting PASS:
+     * Nilix uses delayed batch checkpointing on virtio-blk, and host debugfs
+     * reads raw home blocks without replaying Nilix's private JBD2 journal.
+     */
+    int dir_fd = open(RESULT_DIR_PATH, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir_fd < 0) {
+        return set_error(
+            error,
+            "result_dir_open",
+            errno != 0 ? -(int64_t)errno : -(int64_t)EIO
+        );
+    }
+    const uint64_t syncfs_arguments[6] = {
+        (uint64_t)(int64_t)dir_fd, 0, 0, 0, 0, 0,
+    };
+    const int64_t syncfs_result = invoke_syscall(NILIX_SYS_SYNCFS, syncfs_arguments);
+    if (syncfs_result != 0) {
+        (void)close(dir_fd);
+        return set_error(error, "result_syncfs", syncfs_result);
+    }
+    if (close(dir_fd) != 0) {
+        return set_error(
+            error,
+            "result_dir_close",
+            errno != 0 ? -(int64_t)errno : -(int64_t)EIO
+        );
     }
     return 0;
 }
