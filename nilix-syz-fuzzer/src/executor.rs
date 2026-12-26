@@ -399,7 +399,9 @@ impl<'a> MarkerTracker<'a> {
 
     fn process_line(&mut self, line: &[u8]) -> Result<()> {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if let Some(code) = parse_ci_exit_code(line) {
+        if line.windows(b"CI-EXIT".len()).any(|w| w == b"CI-EXIT") {
+            let code = parse_ci_exit_code(line)
+                .ok_or_else(|| anyhow::anyhow!("malformed CI-EXIT marker"))?;
             if self.ci_exit_code.is_some() {
                 bail!("duplicate CI-EXIT marker");
             }
@@ -577,6 +579,14 @@ fn parse_ci_exit_code(line: &[u8]) -> Option<i32> {
     Some(code)
 }
 
+fn is_unterminated_protocol_or_exit(partial: &[u8]) -> bool {
+    partial.starts_with(b"NILIX_SYZ_V2_")
+        || b"NILIX_SYZ_V2_".starts_with(partial)
+        || partial.starts_with(b"CI-EXIT")
+        || (partial.len() >= 3 && b"CI-EXIT".starts_with(partial))
+        || partial.windows(b"CI-EXIT".len()).any(|w| w == b"CI-EXIT")
+}
+
 fn classify_fatal(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     if text.contains("KERNEL PANIC") || text.contains("kernel panicked") {
@@ -605,11 +615,8 @@ fn observe_execution(
     final_serial
         .poll()
         .context("invalid serial protocol after QEMU exit")?;
-    if !final_serial.partial.is_empty()
-        && (final_serial.partial.starts_with(b"NILIX_SYZ_V2_")
-            || b"NILIX_SYZ_V2_".starts_with(&final_serial.partial))
-    {
-        bail!("unterminated protocol marker after QEMU exit");
+    if !final_serial.partial.is_empty() && is_unterminated_protocol_or_exit(&final_serial.partial) {
+        bail!("unterminated protocol or CI-EXIT marker after QEMU exit");
     }
     if let Some(reason) = final_serial.crash_classification() {
         return Ok(classify_observed_crash(reason, final_serial.tracker.began));
@@ -637,6 +644,9 @@ fn observe_execution(
     if let Observation::Pass(ref pass) = provisional {
         if final_serial.tracker.pass.as_ref() != Some(pass) {
             bail!("final serial completion differs from the observed PASS");
+        }
+        if final_serial.tracker.ci_exit_code != Some(0) {
+            return Ok(Observation::Crash("incomplete_pid1_teardown".to_string()));
         }
     }
     // Reclassify only after QEMU has been reaped and the complete serial log
@@ -684,7 +694,12 @@ fn monitor_execution(
         if let Some(pass) = serial.tracker.pass.clone() {
             // Wait for PID 1 teardown (`CI-EXIT`) so kernel `invoke_vfs_shutdown_sync()`
             // finishes flushing and checkpointing before QEMU receives SIGTERM.
-            let exit_deadline = (Instant::now() + PASS_EXIT_WAIT_TIME).min(start + timeout);
+            // Cap the remaining duration before adding to Instant::now() so huge
+            // CLI timeouts (e.g. u64::MAX seconds) can never overflow Instant.
+            let exit_wait = timeout
+                .saturating_sub(start.elapsed())
+                .min(PASS_EXIT_WAIT_TIME);
+            let exit_deadline = Instant::now() + exit_wait;
             let mut exited_cleanly = false;
             loop {
                 if serial.tracker.failure.is_some() {
@@ -1223,11 +1238,19 @@ mod tests {
         assert!(observe_fixture(&foreign, &binding, false).is_err());
     }
 
+    #[cfg(unix)]
+    fn markers_with_ci_exit(binding: &ProgramBinding) -> String {
+        format!(
+            "{}CI-EXIT pid=1 code=0 stage=teardown-complete\n",
+            markers(binding, true)
+        )
+    }
+
     #[test]
     #[cfg(unix)]
     fn panic_after_pass_overrides_success_and_live_pass_is_observed() {
         let binding = binding();
-        let pass = markers(&binding, true);
+        let pass = markers_with_ci_exit(&binding);
         assert!(matches!(
             observe_fixture(&pass, &binding, false).unwrap(),
             Observation::Pass(_)
@@ -1255,7 +1278,7 @@ mod tests {
         ] {
             let directory = tempfile::tempdir().unwrap();
             let serial = directory.path().join("serial.log");
-            std::fs::write(&serial, markers(&binding, true)).unwrap();
+            std::fs::write(&serial, markers_with_ci_exit(&binding)).unwrap();
             // Pass the trap body separately so nested quotes remain shell data.
             let mut child = Command::new("sh")
                 .args([
@@ -1320,11 +1343,13 @@ mod tests {
     #[cfg(unix)]
     fn incomplete_final_protocol_tail_cannot_satisfy_success() {
         let binding = binding();
-        let pass = markers(&binding, true);
+        let pass = markers_with_ci_exit(&binding);
         for partial in [
             "NILIX_SYZ_V2_FAIL seq=",
             "NILIX_SYZ_V2_UNKNOWN",
             "NILIX_SYZ_",
+            "CI-EXIT pid=1 code=7 stage=teardown-complete",
+            "CI-EX",
         ] {
             assert!(observe_fixture(&format!("{pass}{partial}"), &binding, false).is_err());
         }
@@ -1546,6 +1571,9 @@ mod tests {
         );
         assert!(observe_fixture(&dup, &binding, false).is_err());
 
+        let malformed = format!("{}CI-EXIT pid=1 bad\n", markers(&binding, true));
+        assert!(observe_fixture(&malformed, &binding, false).is_err());
+
         let out_of_order = format!(
             "{}CI-EXIT pid=1 code=0 stage=teardown-complete\nNILIX_SYZ_V2_PASS seq={} run={} program={} slots=1 tag={}\n",
             markers(&binding, false),
@@ -1555,5 +1583,35 @@ mod tests {
             "11".repeat(32)
         );
         assert!(observe_fixture(&out_of_order, &binding, false).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_ci_exit_after_pass_reports_incomplete_teardown() {
+        let binding = binding();
+        let pass_only = markers(&binding, true);
+        let result = observe_fixture(&pass_only, &binding, false).unwrap();
+        assert!(
+            matches!(result, Observation::Crash(ref reason) if reason == "incomplete_pid1_teardown"),
+            "hung PID 1 teardown without CI-EXIT must not pass, got {result:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn large_program_timeout_does_not_overflow_pass_exit_deadline() {
+        let binding = binding();
+        let directory = tempfile::tempdir().unwrap();
+        let serial = directory.path().join("serial.log");
+        std::fs::write(&serial, markers_with_ci_exit(&binding)).unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "exec sleep 10"])
+            .spawn()
+            .unwrap();
+        let result =
+            observe_execution(&mut child, &serial, &binding, Duration::from_secs(u64::MAX))
+                .unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(matches!(result, Observation::Pass(_)));
     }
 }
