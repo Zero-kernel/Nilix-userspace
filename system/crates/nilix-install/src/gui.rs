@@ -289,7 +289,7 @@ const TOOLCHAINS: [(&str, &str); 6] = [
     ("gcc", "GCC/C++"),
     ("rust", "Rust"),
     ("python", "Python 3"),
-    ("nodejs", "Node.js"),
+    ("node", "Node.js"),
     ("go", "Go"),
     ("java", "Java"),
 ];
@@ -340,7 +340,7 @@ pub struct InstallerGui {
     boot_timeout: u32,
     target_boot_script: Option<PathBuf>,
     toolchains: [bool; 6],
-    custom_pkgs_touched: bool,
+    initial_toolchains: [bool; 6],
     initial_pkgs: Option<Vec<String>>,
     focus: FocusField,
     offline_status: Vec<Option<String>>,
@@ -377,28 +377,7 @@ impl InstallerGui {
             toolchains = [true; 6];
         }
 
-        // Probe offline payload availability once for every edition so the UI
-        // immediately shows which profiles are ready offline vs require Netinst.
-        let mut offline_status = Vec::with_capacity(EDITIONS.len());
-        for ed in &EDITIONS {
-            if ed.profile == "live" {
-                offline_status.push(Some("Built-in Live initramfs".to_string()));
-            } else {
-                let found = payload::resolve_glibc_payload(
-                    &live_version,
-                    ed.profile,
-                    ed.profile,
-                    None,
-                    opts.payload_dir.as_deref(),
-                    None,
-                )
-                .ok()
-                .map(|r| r.describe());
-                offline_status.push(found);
-            }
-        }
-
-        Self {
+        let mut gui = Self {
             width: width as i32,
             height: height as i32,
             mouse_x: (width as i32) / 2,
@@ -409,23 +388,54 @@ impl InstallerGui {
             selected_disk,
             selected_edition,
             hostname: opts.hostname.clone(),
-            mirror: opts.mirror.clone().unwrap_or_default(),
+            mirror: opts
+                .mirror
+                .clone()
+                .or_else(payload::read_default_mirror_conf)
+                .unwrap_or_default(),
             payload_dir: opts.payload_dir.clone(),
             esp_mb: opts.esp_mb,
             boot_timeout: opts.boot_timeout,
             target_boot_script: opts.target_boot_script.clone(),
             toolchains,
-            custom_pkgs_touched: false,
+            initial_toolchains: toolchains,
             initial_pkgs: opts.pkgs.clone(),
             focus: FocusField::None,
-            offline_status,
+            offline_status: Vec::new(),
             screen: ScreenState::Setup {
                 confirming: false,
                 notice: None,
             },
             worker_rx: None,
             dirty: true,
-        }
+        };
+        gui.refresh_sources();
+        gui
+    }
+
+    // Keep card badges, the mirror prompt and install preflight on the same
+    // payload selection. Probe on package changes, never on redraw.
+    fn refresh_sources(&mut self) {
+        self.offline_status = EDITIONS
+            .iter()
+            .map(|ed| {
+                if ed.profile == "live" {
+                    return Some("Built-in Live initramfs".to_string());
+                }
+                let pkgs = self.packages_for(ed.profile);
+                let effective = payload::resolve_effective_edition(ed.profile, pkgs.as_deref());
+                payload::resolve_offline_payload(
+                    &self.live_version,
+                    ed.profile,
+                    &effective,
+                    pkgs.as_deref(),
+                    self.payload_dir.as_deref(),
+                )
+                .ok()
+                .flatten()
+                .map(|r| r.describe())
+            })
+            .collect();
     }
 
     fn panel_rect(&self) -> Rect {
@@ -536,7 +546,10 @@ impl InstallerGui {
         } else {
             self.hostname.trim().to_string()
         };
-        let mirror = if self.mirror.trim().is_empty() {
+        // The mirror input is hidden for local payloads. Keep its draft for
+        // later edits, without letting it block an offline installation.
+        let offline = self.current_has_offline();
+        let mirror = if offline || self.mirror.trim().is_empty() {
             None
         } else {
             let trimmed = self.mirror.trim().trim_end_matches('/').to_string();
@@ -545,16 +558,36 @@ impl InstallerGui {
             }
             Some(trimmed)
         };
-        if edition.profile != "live" && !self.current_has_offline() && mirror.is_none() {
+        if edition.profile != "live" && !offline && mirror.is_none() {
             return Err(format!(
                 "No offline payload for '{}' on this ISO. Click the QEMU host mirror button or enter an http:// URL.",
-                edition.profile
+                self.effective_title()
             ));
         }
 
-        let pkgs = if self.custom_pkgs_touched {
+        Ok(InstallOptions {
+            auto: true,
+            disk: Some(disk_path.clone()),
+            hostname,
+            esp_mb: self.esp_mb,
+            boot_timeout: self.boot_timeout,
+            target_boot_script: self.target_boot_script.clone(),
+            profile: edition.profile.to_string(),
+            pkgs: self.selected_pkgs(),
+            mirror,
+            payload_dir: self.payload_dir.clone(),
+        })
+    }
+
+    fn selected_pkgs(&self) -> Option<Vec<String>> {
+        self.packages_for(EDITIONS[self.selected_edition].profile)
+    }
+
+    fn packages_for(&self, profile: &str) -> Option<Vec<String>> {
+        // Untouched and restored selections must preserve None vs an explicit empty list.
+        if self.toolchains != self.initial_toolchains {
             let mut list = Vec::new();
-            match edition.profile {
+            match profile {
                 "glibc-wayland" | "glibc-workstation" => list.push("wayland".to_string()),
                 "glibc-x11" => list.push("x11".to_string()),
                 _ => {}
@@ -567,20 +600,18 @@ impl InstallerGui {
             Some(list)
         } else {
             self.initial_pkgs.clone()
-        };
+        }
+    }
 
-        Ok(InstallOptions {
-            auto: true,
-            disk: Some(disk_path.clone()),
-            hostname,
-            esp_mb: self.esp_mb,
-            boot_timeout: self.boot_timeout,
-            target_boot_script: self.target_boot_script.clone(),
-            profile: edition.profile.to_string(),
-            pkgs,
-            mirror,
-            payload_dir: self.payload_dir.clone(),
-        })
+    fn effective_title(&self) -> String {
+        let profile = EDITIONS[self.selected_edition].profile;
+        let effective =
+            payload::resolve_effective_edition(profile, self.selected_pkgs().as_deref());
+        EDITIONS
+            .iter()
+            .find(|ed| ed.profile == effective)
+            .map(|ed| ed.title.to_string())
+            .unwrap_or(effective)
     }
 
     fn start_install(&mut self) {
@@ -588,7 +619,8 @@ impl InstallerGui {
             Ok(opts) => {
                 let (tx, rx) = mpsc::channel();
                 let est_bytes = EDITIONS[self.selected_edition].est_bytes;
-                let profile = opts.profile.clone();
+                let profile =
+                    payload::resolve_effective_edition(&opts.profile, opts.pkgs.as_deref());
                 let disk = opts.disk.clone().unwrap_or_default();
                 self.screen = ScreenState::Installing {
                     step: 0,
@@ -901,12 +933,9 @@ impl InstallerGui {
                     return FrameAction::Continue;
                 }
 
-                for (i, ed) in EDITIONS.iter().enumerate() {
+                for i in 0..EDITIONS.len() {
                     if self.edition_rect(i).contains(x, y) {
                         self.selected_edition = i;
-                        if ed.profile == "glibc-workstation" && !self.custom_pkgs_touched {
-                            self.toolchains = [true; 6];
-                        }
                         self.screen = ScreenState::Setup {
                             confirming: false,
                             notice: None,
@@ -949,7 +978,11 @@ impl InstallerGui {
                 for i in 0..TOOLCHAINS.len() {
                     if self.toolchain_rect(i).contains(x, y) {
                         self.toolchains[i] = !self.toolchains[i];
-                        self.custom_pkgs_touched = true;
+                        self.refresh_sources();
+                        self.screen = ScreenState::Setup {
+                            confirming: false,
+                            notice: None,
+                        };
                         return FrameAction::Continue;
                     }
                 }
@@ -1248,7 +1281,7 @@ impl InstallerGui {
                 .get(self.selected_disk)
                 .map(|(d, _)| d.as_str())
                 .unwrap_or("/dev/vda");
-            let ed = EDITIONS[self.selected_edition].title;
+            let ed = self.effective_title();
             let nr = Rect::new(p.x + 24, p.y + p.h - 104, p.w - 48, 30);
             canvas.fill_rect(nr, 0x003B_1F14);
             canvas.stroke_rect(nr, COL_WARN);
@@ -1303,7 +1336,7 @@ impl InstallerGui {
         detail: &str,
         logs: &[String],
     ) {
-        let ed = EDITIONS[self.selected_edition].title;
+        let ed = self.effective_title();
         canvas.draw_text(
             p.x + 40,
             p.y + 84,
@@ -1533,6 +1566,80 @@ mod tests {
     }
 
     #[test]
+    fn offline_source_tracks_effective_payload() {
+        let dir = std::env::temp_dir().join(format!("nilix-gui-kde-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tar = "glibc-kde-rootfs.tar.gz";
+        std::fs::write(dir.join(tar), []).unwrap();
+        std::fs::write(
+            dir.join("SHA256SUMS.txt"),
+            format!("{}  {tar}\n", "0".repeat(64)),
+        )
+        .unwrap();
+        let mut opts = sample_opts();
+        opts.profile = "glibc-kde".to_string();
+        opts.payload_dir = Some(dir.clone());
+        opts.mirror = None;
+        let mut gui = InstallerGui::new(
+            1280,
+            800,
+            false,
+            &opts,
+            vec![("mock".to_string(), 4 << 30)],
+            "1.6.0".to_string(),
+        );
+        gui.mirror.clear();
+        let r = gui.toolchain_rect(3);
+        let toggle_node = |gui: &mut InstallerGui| {
+            gui.handle_event(InputEvent::PointerDown {
+                x: r.x + 5,
+                y: r.y + 5,
+                button: 0x110,
+            });
+        };
+        assert!(gui.current_has_offline());
+        toggle_node(&mut gui);
+        assert_eq!(gui.selected_pkgs(), Some(vec!["node".to_string()]));
+        assert_eq!(gui.effective_title(), "glibc-workstation");
+        assert!(!gui.current_has_offline());
+        assert!(gui.build_install_options().is_err());
+        gui.mirror = "http:".to_string();
+        assert!(gui.build_install_options().is_err());
+        toggle_node(&mut gui);
+        assert!(gui.current_has_offline());
+        let restored = gui.build_install_options().unwrap();
+        assert_eq!(restored.pkgs, None);
+        assert_eq!(restored.mirror, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restored_toolchains_preserve_boot_package_selection() {
+        for pkgs in [None, Some(vec![]), Some(vec!["rust".to_string()])] {
+            let mut opts = sample_opts();
+            opts.profile = "glibc-gnome".to_string();
+            opts.pkgs = pkgs.clone();
+            let mut gui = InstallerGui::new(
+                1280,
+                800,
+                false,
+                &opts,
+                vec![("mock".to_string(), 4 << 30)],
+                "1.6.0".to_string(),
+            );
+            let r = gui.toolchain_rect(1);
+            for _ in 0..2 {
+                gui.handle_event(InputEvent::PointerDown {
+                    x: r.x + 5,
+                    y: r.y + 5,
+                    button: 0x110,
+                });
+            }
+            assert_eq!(gui.build_install_options().unwrap().pkgs, pkgs);
+        }
+    }
+
+    #[test]
     fn gui_renders_and_handles_edition_selection_and_confirm() {
         let opts = sample_opts();
         let mut gui = InstallerGui::new(
@@ -1566,7 +1673,19 @@ mod tests {
             button: 0x110,
         });
         assert!(gui.toolchains[1]);
-        assert!(gui.custom_pkgs_touched);
+        assert_eq!(gui.effective_title(), "glibc-workstation");
+        gui.handle_event(InputEvent::PointerDown {
+            x: tr.x + 5,
+            y: tr.y + 5,
+            button: 0x110,
+        });
+        let chosen = gui.build_install_options().unwrap();
+        assert_eq!(chosen.pkgs, None);
+        assert_eq!(gui.effective_title(), EDITIONS[1].title);
+        assert_eq!(
+            payload::resolve_effective_edition(&chosen.profile, chosen.pkgs.as_deref()),
+            "glibc-kde"
+        );
 
         // Click Install button -> enters inline confirmation state
         let ir = gui.install_btn_rect();
