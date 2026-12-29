@@ -585,22 +585,25 @@ impl InstallerGui {
 
     fn packages_for(&self, profile: &str) -> Option<Vec<String>> {
         // Untouched and restored selections must preserve None vs an explicit empty list.
-        if self.toolchains != self.initial_toolchains {
-            let mut list = Vec::new();
-            match profile {
-                "glibc-wayland" | "glibc-workstation" => list.push("wayland".to_string()),
-                "glibc-x11" => list.push("x11".to_string()),
-                _ => {}
-            }
-            for (i, (id, _)) in TOOLCHAINS.iter().enumerate() {
-                if self.toolchains[i] {
-                    list.push((*id).to_string());
-                }
-            }
-            Some(list)
-        } else {
-            self.initial_pkgs.clone()
+        if self.toolchains == self.initial_toolchains {
+            return self.initial_pkgs.clone();
         }
+
+        // Explicit selections also specify overlay order. Only implicit lists
+        // inherit the display component from the current profile.
+        let mut list = self.initial_pkgs.clone().unwrap_or_else(|| match profile {
+            "glibc-wayland" | "glibc-workstation" => vec!["wayland".to_string()],
+            "glibc-x11" => vec!["x11".to_string()],
+            _ => Vec::new(),
+        });
+        for (i, (id, _)) in TOOLCHAINS.iter().enumerate() {
+            if !self.toolchains[i] {
+                list.retain(|pkg| pkg != id);
+            } else if !list.iter().any(|pkg| pkg == id) {
+                list.push((*id).to_string());
+            }
+        }
+        Some(list)
     }
 
     fn effective_title(&self) -> String {
@@ -1613,29 +1616,109 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn gui_with_boot_packages(profile: &str, pkgs: Option<&str>) -> InstallerGui {
+        let mut opts = sample_opts();
+        opts.profile = profile.to_string();
+        opts.pkgs = pkgs.map(|csv| payload::parse_pkgs_csv(csv).unwrap());
+        // An explicit empty path keeps the test from probing installation media.
+        opts.payload_dir = Some(PathBuf::new());
+        InstallerGui::new(
+            1280,
+            800,
+            false,
+            &opts,
+            vec![("mock".to_string(), 4 << 30)],
+            "1.6.0".to_string(),
+        )
+    }
+
+    fn toggle_toolchain(gui: &mut InstallerGui, id: &str) {
+        let index = TOOLCHAINS.iter().position(|(name, _)| *name == id).unwrap();
+        let r = gui.toolchain_rect(index);
+        gui.handle_event(InputEvent::PointerDown {
+            x: r.x + 5,
+            y: r.y + 5,
+            button: 0x110,
+        });
+    }
+
+    fn assert_package_selection(
+        gui: &InstallerGui,
+        pkgs: Option<&str>,
+        edition: &str,
+        gui_boot: bool,
+    ) {
+        let opts = gui.build_install_options().unwrap();
+        assert_eq!(
+            opts.pkgs,
+            pkgs.map(|csv| payload::parse_pkgs_csv(csv).unwrap())
+        );
+        let effective = payload::resolve_effective_edition(&opts.profile, opts.pkgs.as_deref());
+        assert_eq!(effective, edition);
+        assert_eq!(
+            crate::edition_wants_gui_boot(&effective, opts.pkgs.as_deref()),
+            gui_boot
+        );
+    }
+
+    #[test]
+    fn edited_toolchains_preserve_explicit_display_packages() {
+        let mut gui = gui_with_boot_packages("glibc-gnome", Some("wayland,rust"));
+        assert_package_selection(&gui, Some("wayland,rust"), "glibc-workstation", true);
+        toggle_toolchain(&mut gui, "go");
+        assert_package_selection(&gui, Some("wayland,rust,go"), "glibc-workstation", true);
+        toggle_toolchain(&mut gui, "go");
+        assert_package_selection(&gui, Some("wayland,rust"), "glibc-workstation", true);
+
+        toggle_toolchain(&mut gui, "rust");
+        assert_package_selection(&gui, Some("wayland"), "glibc-wayland", true);
+        toggle_toolchain(&mut gui, "go");
+        assert_package_selection(&gui, Some("wayland,go"), "glibc-workstation", true);
+        toggle_toolchain(&mut gui, "rust");
+        assert_package_selection(&gui, Some("wayland,rust,go"), "glibc-workstation", true);
+        toggle_toolchain(&mut gui, "go");
+        assert_package_selection(&gui, Some("wayland,rust"), "glibc-workstation", true);
+    }
+
     #[test]
     fn restored_toolchains_preserve_boot_package_selection() {
-        for pkgs in [None, Some(vec![]), Some(vec!["rust".to_string()])] {
-            let mut opts = sample_opts();
-            opts.profile = "glibc-gnome".to_string();
-            opts.pkgs = pkgs.clone();
-            let mut gui = InstallerGui::new(
-                1280,
-                800,
-                false,
-                &opts,
-                vec![("mock".to_string(), 4 << 30)],
-                "1.6.0".to_string(),
-            );
-            let r = gui.toolchain_rect(1);
-            for _ in 0..2 {
-                gui.handle_event(InputEvent::PointerDown {
-                    x: r.x + 5,
-                    y: r.y + 5,
-                    button: 0x110,
-                });
+        for (initial, edition, gui_boot) in [
+            (None, "glibc-gnome", true),
+            (Some("none"), "glibc-base", false),
+            (Some("rust"), "glibc-workstation", false),
+        ] {
+            let mut gui = gui_with_boot_packages("glibc-gnome", initial);
+            assert_package_selection(&gui, initial, edition, gui_boot);
+            toggle_toolchain(&mut gui, "rust");
+            if initial == Some("rust") {
+                assert_package_selection(&gui, Some("none"), "glibc-base", false);
+            } else {
+                assert_package_selection(&gui, Some("rust"), "glibc-workstation", false);
             }
-            assert_eq!(gui.build_install_options().unwrap().pkgs, pkgs);
+            toggle_toolchain(&mut gui, "rust");
+            assert_package_selection(&gui, initial, edition, gui_boot);
+        }
+    }
+
+    #[test]
+    fn only_implicit_packages_inherit_the_profile_display() {
+        for (initial, edition, gui_boot, edited) in [
+            (None, "glibc-wayland", true, "wayland,rust"),
+            (Some("none"), "glibc-base", false, "rust"),
+            (Some("x11"), "glibc-x11", true, "x11,rust"),
+            (
+                Some("node,x11,wayland"),
+                "glibc-workstation",
+                true,
+                "node,x11,wayland,rust",
+            ),
+        ] {
+            let mut gui = gui_with_boot_packages("glibc-wayland", initial);
+            assert_package_selection(&gui, initial, edition, gui_boot);
+            toggle_toolchain(&mut gui, "rust");
+            assert_package_selection(&gui, Some(edited), "glibc-workstation", gui_boot);
+            toggle_toolchain(&mut gui, "rust");
+            assert_package_selection(&gui, initial, edition, gui_boot);
         }
     }
 
