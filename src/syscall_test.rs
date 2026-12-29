@@ -7253,8 +7253,8 @@ fn test_group_exit_beside_user_spinner(results: &mut TestResult) {
 // G8: procfs thread listing. A forked host with one extra CLONE_THREAD
 // member checks that /proc lists the host but not the thread, that the thread
 // id still resolves, that /proc/<host>/task lists exactly the host and the
-// thread (leader first), and that the thread's task status names the host as
-// its Tgid with two threads. The host ends with exit_group, which also ends
+// thread (leader first), and that both status paths name the same group,
+// thread and thread count. The host ends with exit_group, which also ends
 // the spinning thread.
 // ---------------------------------------------------------------------------
 
@@ -7364,24 +7364,101 @@ fn for_each_numeric_entry(path: &SmallText, mut visit: impl FnMut(u64)) -> bool 
     ok
 }
 
-/// Read a small procfs file whole; None if it cannot be read or does not fit.
-fn read_small_file(path: &SmallText, buf: &mut [u8]) -> Option<usize> {
-    let fd = unsafe { sys_open(path.c_str(), 0, 0) };
-    if is_error(fd) {
-        return None;
+/// Match complete status lines through EOF, even after seeing all three
+/// fields. A later duplicate or conflicting value must fail the check.
+fn check_proc_status(
+    host: u64,
+    thread: u64,
+    mut read: impl FnMut(&mut [u8]) -> u64,
+) -> Result<(), u64> {
+    let tgid = SmallText::new().push(b"Tgid:\t").push_u64(host);
+    let pid = SmallText::new().push(b"Pid:\t").push_u64(thread);
+    let fields: [(&[u8], &[u8], u64); 3] = [
+        (b"Tgid:", tgid.text(), 0x98),
+        (b"Pid:", pid.text(), 0x99),
+        (b"Threads:", b"Threads:\t2", 0x9a),
+    ];
+    let mut seen = [false; 3];
+    let mut buf = [0u8; 256];
+    // Keep only a prefix of long lines. Every valid target is shorter
+    // than 32 bytes, even with a 20-digit id, so truncation cannot match.
+    let mut line = [0u8; 32];
+    let mut len = 0;
+    loop {
+        let n = read(&mut buf);
+        if is_error(n) || n > buf.len() as u64 {
+            return Err(0x97);
+        }
+        if n == 0 {
+            break;
+        }
+        for &byte in &buf[..n as usize] {
+            if byte != b'\n' {
+                if len < line.len() {
+                    line[len] = byte;
+                    len += 1;
+                }
+                continue;
+            }
+            let text = &line[..len];
+            for (i, &(key, expected, code)) in fields.iter().enumerate() {
+                if text.starts_with(key) {
+                    if seen[i] || text != expected {
+                        return Err(code);
+                    }
+                    seen[i] = true;
+                }
+            }
+            len = 0;
+        }
     }
-    let read = unsafe { sys_read(fd, buf.as_mut_ptr(), buf.len() as u64) };
-    let _ = unsafe { sys_close(fd) };
-    if is_error(read) || read as usize >= buf.len() {
-        return None;
+    if len != 0 {
+        return Err(0x97); // Unterminated final line.
     }
-    Some(read as usize)
+    for (i, &(_, _, code)) in fields.iter().enumerate() {
+        if !seen[i] {
+            return Err(code);
+        }
+    }
+    Ok(())
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+fn read_proc_status(path: &SmallText, host: u64, thread: u64) -> Result<(), u64> {
+    let fd = unsafe { sys_open(path.c_str(), 0, 0) };
+    if is_error(fd) {
+        return Err(0x97);
+    }
+    let result = check_proc_status(host, thread, |buf| unsafe {
+        sys_read(fd, buf.as_mut_ptr(), buf.len() as u64)
+    });
+    let _ = unsafe { sys_close(fd) };
+    result
+}
+
+/// Exercise the same reader in Ring 3 with deterministic short reads.
+fn proc_status_regression() -> bool {
+    fn check(parts: &[&[u8]], chunk: usize) -> Result<(), u64> {
+        let mut bytes = parts.iter().copied().flatten();
+        check_proc_status(42, 7, |buf| {
+            let mut n = 0;
+            for (out, &byte) in buf.iter_mut().take(chunk).zip(&mut bytes) {
+                *out = byte;
+                n += 1;
+            }
+            n
+        })
+    }
+
+    let valid = b"Tgid:\t42\nPid:\t7\nThreads:\t2\n";
+    // Two full reads, then a third ending in "Tg" inside the first key.
+    let long = &[b'x'; 765];
+    check(&[long, b"\n", valid], 256).is_ok()
+        && check(&[valid], 1).is_ok()
+        && check(&[b"Tgid:\t42\nPPid:\t7\nNSpid:\t7\nThreads:\t2\n"], 3) == Err(0x99)
+        && check(&[valid, long, b"\nTgid:\t43\n"], 7) == Err(0x98)
+        && check(&[b"Tgid:\t42\nPid:\t7\nThreads:\t2x\n"], 5) == Err(0x9a)
+        && check(&[&valid[..valid.len() - 1]], 4).is_err()
+        && check(&[valid, b"Pid:\t7"], 1).is_err()
 }
 
 /// Body of the procfs leg's host process; returns its exit status.
@@ -7416,13 +7493,12 @@ fn proc_task_leg() -> u64 {
         return 0x93;
     }
 
-    // 2. The hidden thread id still resolves, as on Linux.
-    let mut text = [0u8; 512];
+    // 2. The hidden thread id still resolves to the same group, as on Linux.
     let hidden = SmallText::new()
         .push(b"/proc/")
         .push_u64(thread)
         .push(b"/status");
-    if read_small_file(&hidden, &mut text).is_none() {
+    if read_proc_status(&hidden, host, thread).is_err() {
         return 0x94;
     }
 
@@ -7452,38 +7528,18 @@ fn proc_task_leg() -> u64 {
         .push(b"/task/")
         .push_u64(thread)
         .push(b"/status");
-    let Some(len) = read_small_file(&status, &mut text) else {
-        return 0x97;
-    };
-    let text = &text[..len];
-    if !contains_bytes(
-        text,
-        SmallText::new()
-            .push(b"Tgid:\t")
-            .push_u64(host)
-            .push(b"\n")
-            .text(),
-    ) {
-        return 0x98;
-    }
-    if !contains_bytes(
-        text,
-        SmallText::new()
-            .push(b"Pid:\t")
-            .push_u64(thread)
-            .push(b"\n")
-            .text(),
-    ) {
-        return 0x99;
-    }
-    if !contains_bytes(text, b"Threads:\t2\n") {
-        return 0x9a;
+    if let Err(code) = read_proc_status(&status, host, thread) {
+        return code;
     }
     PROC_TASK_LEG_OK
 }
 
 fn test_proc_thread_listing(results: &mut TestResult) {
     print("Testing procfs thread listing... ");
+    if !proc_status_regression() {
+        results.fail("procfs threads: status reader regression");
+        return;
+    }
     let host = unsafe { sys_fork() };
     if is_error(host) {
         results.fail("procfs threads: fork of the host failed");
