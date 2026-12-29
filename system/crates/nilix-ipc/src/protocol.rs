@@ -10,8 +10,11 @@
 //!   `SHUTDOWN`
 //!   `REBOOT`
 //!
-//! A service name is the entire trimmed remainder of the line after the verb.
-//! Whitespace inside the name is significant.
+//! Service verbs normally take the trimmed remainder of the line. To preserve
+//! outer whitespace, suffix the verb with a colon (e.g. `START: <service>`).
+//! After one separator character the rest is literal, including any spaces.
+//! The marker belongs to the verb so names starting with a colon stay unambiguous.
+//! Older receivers reject these suffixed verbs as unknown commands.
 //!
 //! Response format:
 //!   `OK <summary>\n`
@@ -44,6 +47,11 @@ pub enum ControlRequest {
     Reboot,
 }
 
+fn service_wire(verb: &str, name: &str) -> String {
+    let separator = if name.trim() == name { " " } else { ": " };
+    format!("{verb}{separator}{name}\n")
+}
+
 impl ControlRequest {
     /// Encode a request with a valid service name. The socket client also checks
     /// names supplied by callers before sending a frame.
@@ -51,10 +59,10 @@ impl ControlRequest {
         match self {
             ControlRequest::Ping => "PING\n".to_string(),
             ControlRequest::List => "LIST\n".to_string(),
-            ControlRequest::Status(s) => format!("STATUS {}\n", s),
-            ControlRequest::Start(s) => format!("START {}\n", s),
-            ControlRequest::Stop(s) => format!("STOP {}\n", s),
-            ControlRequest::Restart(s) => format!("RESTART {}\n", s),
+            ControlRequest::Status(s) => service_wire("STATUS", s),
+            ControlRequest::Start(s) => service_wire("START", s),
+            ControlRequest::Stop(s) => service_wire("STOP", s),
+            ControlRequest::Restart(s) => service_wire("RESTART", s),
             ControlRequest::Shutdown => "SHUTDOWN\n".to_string(),
             ControlRequest::Reboot => "REBOOT\n".to_string(),
         }
@@ -76,10 +84,14 @@ impl ControlRequest {
         if line.contains(['\r', '\n']) {
             return Err("expected a single request line".to_string());
         }
-        let line = line.trim();
+        let line = line.trim_start();
         let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let service = || {
-            let name = args.trim_start();
+            let name = if cmd.ends_with(':') {
+                args
+            } else {
+                args.trim()
+            };
             if name.is_empty() {
                 return Err(format!("{} requires service name", cmd));
             }
@@ -89,10 +101,10 @@ impl ControlRequest {
             "" => Err("empty request".to_string()),
             "PING" => Ok(ControlRequest::Ping),
             "LIST" => Ok(ControlRequest::List),
-            "STATUS" => service().map(ControlRequest::Status),
-            "START" => service().map(ControlRequest::Start),
-            "STOP" => service().map(ControlRequest::Stop),
-            "RESTART" => service().map(ControlRequest::Restart),
+            "STATUS" | "STATUS:" => service().map(ControlRequest::Status),
+            "START" | "START:" => service().map(ControlRequest::Start),
+            "STOP" | "STOP:" => service().map(ControlRequest::Stop),
+            "RESTART" | "RESTART:" => service().map(ControlRequest::Restart),
             "SHUTDOWN" => Ok(ControlRequest::Shutdown),
             "REBOOT" => Ok(ControlRequest::Reboot),
             _ => Err(format!("unknown command '{}'", cmd)),
@@ -218,28 +230,47 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn service_requests(name: &str) -> [(&'static str, ControlRequest); 4] {
+        [
+            ("STATUS", ControlRequest::Status(name.into())),
+            ("START", ControlRequest::Start(name.into())),
+            ("STOP", ControlRequest::Stop(name.into())),
+            ("RESTART", ControlRequest::Restart(name.into())),
+        ]
+    }
+
     #[test]
     fn service_requests_preserve_the_complete_unit_name() {
         for name in [
             "web server",
             "web-server",
+            ":web",
+            "STATUS: web",
             "web  server\tworker",
             "web\u{2003}server",
         ] {
             let config = format!("name = {name}\nexec = /bin/demo");
             let unit = crate::unit::ServiceUnit::parse(&config, "fallback").unwrap();
             assert_eq!(unit.name, name);
-            for (verb, request) in [
-                ("STATUS", ControlRequest::Status(unit.name.clone())),
-                ("START", ControlRequest::Start(unit.name.clone())),
-                ("STOP", ControlRequest::Stop(unit.name.clone())),
-                ("RESTART", ControlRequest::Restart(unit.name.clone())),
-            ] {
+            for (verb, request) in service_requests(&unit.name) {
                 let wire = request.checked_wire().unwrap();
                 assert_eq!(wire, format!("{verb} {name}\n"));
                 assert_eq!(ControlRequest::parse_wire(&wire).unwrap(), request);
                 let padded = format!(" {verb}\t  {name}  \r\n");
                 assert_eq!(ControlRequest::parse_wire(&padded).unwrap(), request);
+            }
+        }
+    }
+
+    #[test]
+    fn service_requests_preserve_outer_whitespace_in_literal_names() {
+        for name in ["api worker ", " api worker", "\t:web\u{2003}", "  "] {
+            for (verb, request) in service_requests(name) {
+                let wire = request.checked_wire().unwrap();
+                assert_eq!(wire, format!("{verb}: {name}\n"));
+                assert_eq!(ControlRequest::parse_wire(&wire).unwrap(), request);
+                let crlf = format!("{verb}: {name}\r\n");
+                assert_eq!(ControlRequest::parse_wire(&crlf).unwrap(), request);
             }
         }
     }
@@ -253,21 +284,20 @@ mod tests {
                     Err(format!("{verb} requires service name")),
                 );
             }
+            for suffix in [":", ": \n", ": \r\n"] {
+                assert!(ControlRequest::parse_wire(&format!("{verb}{suffix}")).is_err());
+            }
             for suffix in [" web\nserver\n", " web\rserver\n", " web\n\n"] {
                 assert!(ControlRequest::parse_wire(&format!("{verb}{suffix}")).is_err());
+                assert!(ControlRequest::parse_wire(&format!("{verb}:{suffix}")).is_err());
             }
         }
     }
 
     #[test]
     fn service_requests_reject_unrepresentable_names_before_send() {
-        for name in ["", "  ", " web", "web ", "web\r", "web\nserver"] {
-            for request in [
-                ControlRequest::Status(name.into()),
-                ControlRequest::Start(name.into()),
-                ControlRequest::Stop(name.into()),
-                ControlRequest::Restart(name.into()),
-            ] {
+        for name in ["", "web\r", "web\nserver", " web\nserver "] {
+            for (_, request) in service_requests(name) {
                 let err = request.checked_wire().unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             }
