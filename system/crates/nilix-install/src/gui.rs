@@ -652,8 +652,24 @@ impl InstallerGui {
             return "No edition selected".to_string();
         };
         let profile = EDITIONS[index].profile;
-        let effective =
-            payload::resolve_effective_edition(profile, self.selected_pkgs().as_deref());
+        let pkgs = self.selected_pkgs();
+        // A mixed X11 selection may use a Wayland edition as its fallback
+        // tarball. That edition's name does not describe the requested overlays.
+        if let Some(list) = pkgs.as_deref().filter(|_| profile != "live") {
+            if list.len() > 1 && list.iter().any(|id| id == "x11") {
+                let display = if list.iter().any(|id| id == "wayland") {
+                    "X11 + Wayland"
+                } else {
+                    "X11"
+                };
+                return match self.toolchains.iter().filter(|&&on| on).count() {
+                    0 => display.to_string(),
+                    1 => format!("{display} + 1 toolchain"),
+                    n => format!("{display} + {n} toolchains"),
+                };
+            }
+        }
+        let effective = payload::resolve_effective_edition(profile, pkgs.as_deref());
         EDITIONS
             .iter()
             .find(|ed| ed.profile == effective)
@@ -676,11 +692,11 @@ impl InstallerGui {
                     step: 0,
                     total: 6,
                     percent: 2,
-                    stage_label: format!("Preparing installation of {} onto {}...", profile, disk),
+                    stage_label: format!("Preparing to install Nilix OS on {}...", disk),
                     detail: "Running preflight verification...".to_string(),
                     logs: vec![format!(
-                        "[nilix-install] Starting install: profile={} disk={}",
-                        profile, disk
+                        "[nilix-install] Starting install: profile={} fallback={} disk={}",
+                        opts.profile, profile, disk
                     )],
                 };
                 self.worker_rx = Some(rx);
@@ -1322,10 +1338,7 @@ impl InstallerGui {
                 nr.x + 12,
                 nr.y + 7,
                 110,
-                &format!(
-                    "WARNING: All data on {} will be erased to install {}!",
-                    disk, ed
-                ),
+                &format!("WARNING! Erase all data on {}? You selected {}.", disk, ed),
                 COL_TEXT,
             );
         }
@@ -1373,7 +1386,7 @@ impl InstallerGui {
         canvas.draw_text(
             p.x + 40,
             p.y + 84,
-            &format!("Installing {}...", ed),
+            &format!("Installing Nilix OS. You selected {}.", ed),
             COL_TEXT,
         );
         canvas.draw_text_clipped(
@@ -1786,6 +1799,7 @@ mod tests {
         to: &str,
         expected_pkgs: Option<&str>,
         expected_edition: &str,
+        expected_title: &str,
     ) {
         let target = EDITIONS.iter().position(|ed| ed.profile == to).unwrap();
         let rust = TOOLCHAINS.iter().position(|(id, _)| *id == "rust").unwrap();
@@ -1824,11 +1838,7 @@ mod tests {
                 expected_pkgs.map(|csv| payload::parse_pkgs_csv(csv).unwrap())
             );
             assert_eq!(effective, expected_edition);
-            let edition = EDITIONS
-                .iter()
-                .find(|ed| ed.profile == expected_edition)
-                .unwrap();
-            assert_eq!(gui.effective_title(), edition.title);
+            assert_eq!(gui.effective_title(), expected_title);
             let display = if to == "glibc-x11" {
                 "display.x11"
             } else {
@@ -1845,6 +1855,7 @@ mod tests {
             "glibc-workstation",
             Some("wayland"),
             "glibc-wayland",
+            "Wayland Desktop (Lightweight)",
         );
     }
 
@@ -1855,17 +1866,48 @@ mod tests {
             "glibc-x11",
             Some("x11,gcc,rust,python,node,go,java"),
             "glibc-workstation",
+            "X11 + 6 toolchains",
         );
     }
 
     #[test]
     fn edited_profile_switch_with_equal_defaults_restores_implicit_packages() {
-        check_edited_profile_switch("glibc-x11", "glibc-wayland", None, "glibc-wayland");
+        check_edited_profile_switch(
+            "glibc-x11",
+            "glibc-wayland",
+            None,
+            "glibc-wayland",
+            "Wayland Desktop (Lightweight)",
+        );
+    }
+
+    #[test]
+    fn edited_profile_switch_between_wayland_and_workstation() {
+        check_edited_profile_switch(
+            "glibc-wayland",
+            "glibc-workstation",
+            Some("wayland"),
+            "glibc-wayland",
+            "Wayland Desktop (Lightweight)",
+        );
+        check_edited_profile_switch(
+            "glibc-workstation",
+            "glibc-wayland",
+            Some("wayland,gcc,rust,python,node,go,java"),
+            "glibc-workstation",
+            "Wayland Workstation",
+        );
     }
 
     #[test]
     fn edited_profile_switch_preserves_explicit_boot_packages() {
-        for csv in ["none", "node,x11,wayland,rust"] {
+        for (csv, title) in [
+            ("none", "Server & Minimal CLI (glibc 2.41)"),
+            ("x11", "X11 Desktop"),
+            ("x11,rust", "X11 + 1 toolchain"),
+            ("wayland,x11", "X11 + Wayland"),
+            ("node,x11,wayland,rust", "X11 + Wayland + 2 toolchains"),
+        ] {
             let mut opts = sample_opts();
             opts.profile = "glibc-x11".into();
             opts.pkgs = Some(payload::parse_pkgs_csv(csv).unwrap());
@@ -1885,7 +1927,55 @@ mod tests {
             let exported = gui.build_install_options().unwrap();
             assert_eq!(exported.profile, "glibc-workstation");
             assert_eq!(exported.pkgs, opts.pkgs);
+            assert_eq!(gui.effective_title(), title);
         }
+    }
+
+    #[test]
+    fn x11_confirmation_describes_selected_overlays_instead_of_fallback_edition() {
+        let dir = std::env::temp_dir().join(format!("nilix-gui-x11-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("pkgs")).unwrap();
+        let base = "glibc-base-rootfs.tar.gz";
+        let ids = ["x11", "gcc", "rust", "python", "node", "go", "java"];
+        let mut sums = String::new();
+        for file in
+            std::iter::once(base.to_string()).chain(ids.map(|id| format!("pkgs/{id}.tar.gz")))
+        {
+            std::fs::write(dir.join(&file), []).unwrap();
+            sums.push_str(&format!("{}  {file}\n", "0".repeat(64)));
+        }
+        std::fs::write(dir.join("SHA256SUMS.txt"), sums).unwrap();
+
+        let mut gui = mock_edition_gui("glibc-workstation", (960, 640, true), dir.clone());
+        gui.mirror.clear();
+        assert!(!gui.current_has_offline());
+        let rust = click(gui.toolchain_rect(1));
+        gui.handle_event(rust);
+        gui.handle_event(InputEvent::ArrowUp);
+        gui.handle_event(rust);
+        gui.handle_event(InputEvent::Enter);
+        assert!(matches!(
+            gui.screen,
+            ScreenState::Setup {
+                confirming: true,
+                ..
+            }
+        ));
+        let opts = gui.build_install_options().unwrap();
+        assert_eq!(opts.profile, "glibc-x11");
+        assert_eq!(opts.pkgs.as_ref().unwrap(), &ids);
+        assert_eq!(opts.mirror, None);
+        assert!(gui
+            .current_offline_source()
+            .unwrap()
+            .contains("glibc-base-rootfs.tar.gz + 7 overlays"));
+        assert_eq!(
+            payload::resolve_effective_edition(&opts.profile, opts.pkgs.as_deref()),
+            "glibc-workstation"
+        );
+        assert_eq!(gui.effective_title(), "X11 + 6 toolchains");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
