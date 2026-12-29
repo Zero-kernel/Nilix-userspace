@@ -252,7 +252,7 @@ struct EditionInfo {
     est_bytes: u64,
 }
 
-const EDITIONS: [EditionInfo; 5] = [
+const EDITIONS: [EditionInfo; 7] = [
     EditionInfo {
         profile: "glibc-gnome",
         title: "GNOME Workstation (Wayland)",
@@ -270,6 +270,18 @@ const EDITIONS: [EditionInfo; 5] = [
         title: "Wayland Desktop (Lightweight)",
         desc: "Weston compositor, Foot terminal, Mesa",
         est_bytes: 724_000_000,
+    },
+    EditionInfo {
+        profile: "glibc-x11",
+        title: "X11 Desktop",
+        desc: "Xorg, Openbox, Tint2 panel, GTK3",
+        est_bytes: 650_000_000,
+    },
+    EditionInfo {
+        profile: "glibc-workstation",
+        title: "Wayland Workstation",
+        desc: "Wayland Desktop plus all six toolchains",
+        est_bytes: 2_400_000_000,
     },
     EditionInfo {
         profile: "glibc-base",
@@ -293,6 +305,10 @@ const TOOLCHAINS: [(&str, &str); 6] = [
     ("go", "Go"),
     ("java", "Java"),
 ];
+
+fn default_toolchains(profile: &str) -> [bool; TOOLCHAINS.len()] {
+    [profile == "glibc-workstation"; TOOLCHAINS.len()]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusField {
@@ -332,7 +348,7 @@ pub struct InstallerGui {
     live_version: String,
     disks: Vec<(String, u64)>,
     selected_disk: usize,
-    selected_edition: usize,
+    selected_edition: Option<usize>,
     hostname: String,
     mirror: String,
     payload_dir: Option<PathBuf>,
@@ -358,24 +374,23 @@ impl InstallerGui {
         disks: Vec<(String, u64)>,
         live_version: String,
     ) -> Self {
-        let selected_edition = EDITIONS
-            .iter()
-            .position(|e| e.profile == opts.profile)
-            .unwrap_or(0);
+        let selected_edition = EDITIONS.iter().position(|e| e.profile == opts.profile);
+        let notice = selected_edition.is_none().then(|| {
+            format!(
+                "Unsupported profile '{}'. Select a system edition.",
+                opts.profile
+            )
+        });
         let selected_disk = opts
             .disk
             .as_deref()
             .and_then(|d| disks.iter().position(|(p, _)| p == d))
             .unwrap_or(0);
 
-        let mut toolchains = [false; 6];
-        if let Some(ref pkgs) = opts.pkgs {
-            for (i, (id, _)) in TOOLCHAINS.iter().enumerate() {
-                toolchains[i] = pkgs.iter().any(|p| p == id);
-            }
-        } else if opts.profile == "glibc-workstation" {
-            toolchains = [true; 6];
-        }
+        let toolchains = match &opts.pkgs {
+            Some(pkgs) => TOOLCHAINS.map(|(id, _)| pkgs.iter().any(|p| p == id)),
+            None => default_toolchains(&opts.profile),
+        };
 
         let mut gui = Self {
             width: width as i32,
@@ -404,7 +419,7 @@ impl InstallerGui {
             offline_status: Vec::new(),
             screen: ScreenState::Setup {
                 confirming: false,
-                notice: None,
+                notice,
             },
             worker_rx: None,
             dirty: true,
@@ -449,12 +464,17 @@ impl InstallerGui {
         Rect::new(p.x, p.y, p.w, 52)
     }
 
+    fn notice_rect(&self) -> Rect {
+        let p = self.panel_rect();
+        Rect::new(p.x + 24, p.y + p.h - 104, p.w - 48, 30)
+    }
+
     fn edition_rect(&self, idx: usize) -> Rect {
         let p = self.panel_rect();
-        let left_x = p.x + 24;
-        let left_w = 436;
-        let top_y = p.y + 92;
-        Rect::new(left_x, top_y + (idx as i32) * 86, left_w, 76)
+        let top = p.y + 92;
+        // Reserve the confirmation and action bars even on a 480px framebuffer.
+        let stride = (self.notice_rect().y - top) / EDITIONS.len() as i32;
+        Rect::new(p.x + 24, top + idx as i32 * stride, 436, stride - 4)
     }
 
     fn disk_rect(&self, idx: usize) -> Rect {
@@ -529,18 +549,42 @@ impl InstallerGui {
         Rect::new(p.x + p.w / 2 - 110, p.y + 380, 220, 44)
     }
 
+    fn select_edition(&mut self, index: usize) {
+        self.selected_edition = Some(index);
+        // Preserve edits, but compare them against the selected profile's defaults.
+        if self.initial_pkgs.is_none() {
+            let was_default = self.toolchains == self.initial_toolchains;
+            self.initial_toolchains = default_toolchains(EDITIONS[index].profile);
+            if was_default {
+                self.toolchains = self.initial_toolchains;
+            } else if self.toolchains == self.initial_toolchains {
+                // The edited list now resolves to implicit packages on every card.
+                self.refresh_sources();
+            }
+        }
+        self.screen = ScreenState::Setup {
+            confirming: false,
+            notice: None,
+        };
+        self.dirty = true;
+    }
+
+    fn current_offline_source(&self) -> Option<&str> {
+        self.offline_status.get(self.selected_edition?)?.as_deref()
+    }
+
     fn current_has_offline(&self) -> bool {
-        self.offline_status
-            .get(self.selected_edition)
-            .and_then(|s| s.as_ref())
-            .is_some()
+        self.current_offline_source().is_some()
     }
 
     fn build_install_options(&self) -> Result<InstallOptions, String> {
         let Some((disk_path, _)) = self.disks.get(self.selected_disk) else {
             return Err("No eligible target disk (>= 64 MiB) detected.".to_string());
         };
-        let edition = &EDITIONS[self.selected_edition];
+        let index = self
+            .selected_edition
+            .ok_or("Select a supported system edition.")?;
+        let edition = &EDITIONS[index];
         let hostname = if self.hostname.trim().is_empty() {
             "nilix".to_string()
         } else {
@@ -580,7 +624,7 @@ impl InstallerGui {
     }
 
     fn selected_pkgs(&self) -> Option<Vec<String>> {
-        self.packages_for(EDITIONS[self.selected_edition].profile)
+        self.packages_for(EDITIONS[self.selected_edition?].profile)
     }
 
     fn packages_for(&self, profile: &str) -> Option<Vec<String>> {
@@ -604,9 +648,28 @@ impl InstallerGui {
     }
 
     fn effective_title(&self) -> String {
-        let profile = EDITIONS[self.selected_edition].profile;
-        let effective =
-            payload::resolve_effective_edition(profile, self.selected_pkgs().as_deref());
+        let Some(index) = self.selected_edition else {
+            return "No edition selected".to_string();
+        };
+        let profile = EDITIONS[index].profile;
+        let pkgs = self.selected_pkgs();
+        // A mixed X11 selection may use a Wayland edition as its fallback
+        // tarball. That edition's name does not describe the requested overlays.
+        if let Some(list) = pkgs.as_deref().filter(|_| profile != "live") {
+            if list.len() > 1 && list.iter().any(|id| id == "x11") {
+                let display = if list.iter().any(|id| id == "wayland") {
+                    "X11 + Wayland"
+                } else {
+                    "X11"
+                };
+                return match self.toolchains.iter().filter(|&&on| on).count() {
+                    0 => display.to_string(),
+                    1 => format!("{display} + 1 toolchain"),
+                    n => format!("{display} + {n} toolchains"),
+                };
+            }
+        }
+        let effective = payload::resolve_effective_edition(profile, pkgs.as_deref());
         EDITIONS
             .iter()
             .find(|ed| ed.profile == effective)
@@ -618,19 +681,22 @@ impl InstallerGui {
         match self.build_install_options() {
             Ok(opts) => {
                 let (tx, rx) = mpsc::channel();
-                let est_bytes = EDITIONS[self.selected_edition].est_bytes;
                 let profile =
                     payload::resolve_effective_edition(&opts.profile, opts.pkgs.as_deref());
+                let est_bytes = EDITIONS
+                    .iter()
+                    .find(|ed| ed.profile == profile)
+                    .map_or(0, |ed| ed.est_bytes);
                 let disk = opts.disk.clone().unwrap_or_default();
                 self.screen = ScreenState::Installing {
                     step: 0,
                     total: 6,
                     percent: 2,
-                    stage_label: format!("Preparing installation of {} onto {}...", profile, disk),
+                    stage_label: format!("Preparing to install Nilix OS on {}...", disk),
                     detail: "Running preflight verification...".to_string(),
                     logs: vec![format!(
-                        "[nilix-install] Starting install: profile={} disk={}",
-                        profile, disk
+                        "[nilix-install] Starting install: profile={} fallback={} disk={}",
+                        opts.profile, profile, disk
                     )],
                 };
                 self.worker_rx = Some(rx);
@@ -821,29 +887,15 @@ impl InstallerGui {
                 }
                 FrameAction::Continue
             }
-            InputEvent::ArrowUp => {
+            InputEvent::ArrowUp | InputEvent::ArrowDown => {
                 if let ScreenState::Setup { .. } = self.screen {
-                    self.selected_edition = if self.selected_edition == 0 {
-                        EDITIONS.len() - 1
+                    let count = EDITIONS.len();
+                    let next = if ev == InputEvent::ArrowUp {
+                        (self.selected_edition.unwrap_or(0) + count - 1) % count
                     } else {
-                        self.selected_edition - 1
+                        self.selected_edition.map_or(0, |i| (i + 1) % count)
                     };
-                    self.screen = ScreenState::Setup {
-                        confirming: false,
-                        notice: None,
-                    };
-                    self.dirty = true;
-                }
-                FrameAction::Continue
-            }
-            InputEvent::ArrowDown => {
-                if let ScreenState::Setup { .. } = self.screen {
-                    self.selected_edition = (self.selected_edition + 1) % EDITIONS.len();
-                    self.screen = ScreenState::Setup {
-                        confirming: false,
-                        notice: None,
-                    };
-                    self.dirty = true;
+                    self.select_edition(next);
                 }
                 FrameAction::Continue
             }
@@ -935,11 +987,7 @@ impl InstallerGui {
 
                 for i in 0..EDITIONS.len() {
                     if self.edition_rect(i).contains(x, y) {
-                        self.selected_edition = i;
-                        self.screen = ScreenState::Setup {
-                            confirming: false,
-                            notice: None,
-                        };
+                        self.select_edition(i);
                         return FrameAction::Continue;
                     }
                 }
@@ -1089,7 +1137,7 @@ impl InstallerGui {
         );
         for (i, ed) in EDITIONS.iter().enumerate() {
             let r = self.edition_rect(i);
-            let selected = i == self.selected_edition;
+            let selected = Some(i) == self.selected_edition;
             let hovered = r.contains(self.mouse_x, self.mouse_y);
             let bg = if selected {
                 COL_CARD_ACTIVE
@@ -1105,7 +1153,7 @@ impl InstallerGui {
                 canvas.stroke_rect(r, COL_BORDER);
             }
             // Radio dot
-            let dot = Rect::new(r.x + 14, r.y + 20, 14, 14);
+            let dot = Rect::new(r.x + 14, r.y + (r.h - 14) / 2, 14, 14);
             canvas.stroke_rect(
                 dot,
                 if selected {
@@ -1117,8 +1165,9 @@ impl InstallerGui {
             if selected {
                 canvas.fill_rect(Rect::new(dot.x + 3, dot.y + 3, 8, 8), COL_BORDER_FOCUS);
             }
-            canvas.draw_text(r.x + 38, r.y + 14, ed.title, COL_TEXT);
-            canvas.draw_text(r.x + 38, r.y + 36, ed.desc, COL_MUTED);
+            let title_y = r.y + (r.h - 32) / 2;
+            canvas.draw_text(r.x + 38, title_y, ed.title, COL_TEXT);
+            canvas.draw_text(r.x + 38, title_y + 16, ed.desc, COL_MUTED);
 
             // Offline indicator tag
             let has_off = self
@@ -1128,7 +1177,7 @@ impl InstallerGui {
                 .is_some();
             let tag = if has_off { "[Offline]" } else { "[Netinst]" };
             let tcol = if has_off { COL_SUCCESS_HOVER } else { COL_WARN };
-            canvas.draw_text(r.x + r.w - 86, r.y + 14, tag, tcol);
+            canvas.draw_text(r.x + r.w - 86, title_y, tag, tcol);
         }
 
         // Right Column: Target Disk
@@ -1194,7 +1243,7 @@ impl InstallerGui {
         // Installation Source / Netinst Mirror
         canvas.draw_text(rx, p.y + 286, "4. Payload Source", COL_MUTED);
         let mr = self.mirror_rect();
-        if let Some(Some(desc)) = self.offline_status.get(self.selected_edition) {
+        if let Some(desc) = self.current_offline_source() {
             canvas.fill_rect(mr, COL_CARD);
             canvas.stroke_rect(mr, COL_SUCCESS);
             canvas.draw_text_clipped(mr.x + 12, mr.y + 10, 54, desc, COL_SUCCESS_HOVER);
@@ -1271,7 +1320,7 @@ impl InstallerGui {
 
         // Inline notice (validation / error)
         if let Some(msg) = notice {
-            let nr = Rect::new(p.x + 24, p.y + p.h - 104, p.w - 48, 30);
+            let nr = self.notice_rect();
             canvas.fill_rect(nr, 0x003B_1518);
             canvas.stroke_rect(nr, COL_DANGER);
             canvas.draw_text_clipped(nr.x + 12, nr.y + 7, 110, msg, COL_TEXT);
@@ -1282,17 +1331,14 @@ impl InstallerGui {
                 .map(|(d, _)| d.as_str())
                 .unwrap_or("/dev/vda");
             let ed = self.effective_title();
-            let nr = Rect::new(p.x + 24, p.y + p.h - 104, p.w - 48, 30);
+            let nr = self.notice_rect();
             canvas.fill_rect(nr, 0x003B_1F14);
             canvas.stroke_rect(nr, COL_WARN);
             canvas.draw_text_clipped(
                 nr.x + 12,
                 nr.y + 7,
                 110,
-                &format!(
-                    "WARNING: All data on {} will be erased to install {}!",
-                    disk, ed
-                ),
+                &format!("WARNING! Erase all data on {}? You selected {}.", disk, ed),
                 COL_TEXT,
             );
         }
@@ -1340,7 +1386,7 @@ impl InstallerGui {
         canvas.draw_text(
             p.x + 40,
             p.y + 84,
-            &format!("Installing {}...", ed),
+            &format!("Installing Nilix OS. You selected {}.", ed),
             COL_TEXT,
         );
         canvas.draw_text_clipped(
@@ -1600,7 +1646,7 @@ mod tests {
         assert!(gui.current_has_offline());
         toggle_node(&mut gui);
         assert_eq!(gui.selected_pkgs(), Some(vec!["node".to_string()]));
-        assert_eq!(gui.effective_title(), "glibc-workstation");
+        assert_eq!(gui.effective_title(), "Wayland Workstation");
         assert!(!gui.current_has_offline());
         assert!(gui.build_install_options().is_err());
         gui.mirror = "http:".to_string();
@@ -1653,7 +1699,7 @@ mod tests {
         let mut canvas = Canvas::new(1280, 800);
         gui.render(&mut canvas, true);
         // sample_opts() requests profile="glibc-wayland" (index 2 in EDITIONS)
-        assert_eq!(gui.selected_edition, 2);
+        assert_eq!(gui.selected_edition, Some(2));
 
         // Click KDE Plasma 6 edition card (index 1)
         let r = gui.edition_rect(1);
@@ -1663,7 +1709,7 @@ mod tests {
             button: 0x110,
         });
         assert_eq!(act, FrameAction::Continue);
-        assert_eq!(gui.selected_edition, 1);
+        assert_eq!(gui.selected_edition, Some(1));
 
         // Toggle Rust toolchain chip (index 1)
         let tr = gui.toolchain_rect(1);
@@ -1673,7 +1719,7 @@ mod tests {
             button: 0x110,
         });
         assert!(gui.toolchains[1]);
-        assert_eq!(gui.effective_title(), "glibc-workstation");
+        assert_eq!(gui.effective_title(), "Wayland Workstation");
         gui.handle_event(InputEvent::PointerDown {
             x: tr.x + 5,
             y: tr.y + 5,
@@ -1716,6 +1762,338 @@ mod tests {
         assert_eq!(
             gui.handle_event(InputEvent::Escape),
             FrameAction::Exit(GuiExit::ExitToShell)
+        );
+    }
+
+    fn mock_edition_gui(
+        profile: &str,
+        (width, height, windowed): (usize, usize, bool),
+        payload_dir: PathBuf,
+    ) -> InstallerGui {
+        let mut opts = sample_opts();
+        opts.disk = Some("mock".into());
+        opts.profile = profile.into();
+        opts.mirror = Some("http://test.invalid".into());
+        // An explicit directory keeps the fixture from probing host media.
+        opts.payload_dir = Some(payload_dir);
+        InstallerGui::new(
+            width,
+            height,
+            windowed,
+            &opts,
+            vec![("mock".into(), 4 << 30)],
+            "test".into(),
+        )
+    }
+
+    fn click(rect: Rect) -> InputEvent {
+        InputEvent::PointerDown {
+            x: rect.x + rect.w / 2,
+            y: rect.y + rect.h / 2,
+            button: 0x110,
+        }
+    }
+
+    fn check_edited_profile_switch(
+        from: &str,
+        to: &str,
+        expected_pkgs: Option<&str>,
+        expected_edition: &str,
+        expected_title: &str,
+    ) {
+        let target = EDITIONS.iter().position(|ed| ed.profile == to).unwrap();
+        let rust = TOOLCHAINS.iter().position(|(id, _)| *id == "rust").unwrap();
+        for mode in [(960, 640, true), (1280, 800, false)] {
+            let mut gui = mock_edition_gui(from, mode, PathBuf::new());
+            let original = gui.toolchains;
+            let toggle = click(gui.toolchain_rect(rust));
+            gui.handle_event(toggle);
+            let edited = gui.toolchains;
+            assert_ne!(edited, original);
+            gui.handle_event(click(gui.edition_rect(target)));
+            assert_eq!(gui.toolchains, edited);
+            gui.handle_event(toggle);
+            assert_eq!(gui.toolchains, original);
+
+            let opts = gui.build_install_options().unwrap();
+            assert_eq!(opts.profile, to);
+            let effective = payload::resolve_effective_edition(&opts.profile, opts.pkgs.as_deref());
+            let (_, blocks) = crate::declarative_blocks_for_install(
+                std::path::Path::new("mock"),
+                &effective,
+                opts.pkgs.as_deref(),
+            );
+            let dev: Vec<_> = blocks
+                .iter()
+                .filter_map(|b| b.strip_prefix("dev."))
+                .collect();
+            let checked: Vec<_> = TOOLCHAINS
+                .iter()
+                .zip(gui.toolchains)
+                .filter_map(|((id, _), on)| on.then_some(*id))
+                .collect();
+            assert_eq!(dev, checked, "{from} -> {to}");
+            assert_eq!(
+                opts.pkgs,
+                expected_pkgs.map(|csv| payload::parse_pkgs_csv(csv).unwrap())
+            );
+            assert_eq!(effective, expected_edition);
+            assert_eq!(gui.effective_title(), expected_title);
+            let display = if to == "glibc-x11" {
+                "display.x11"
+            } else {
+                "display.wayland"
+            };
+            assert!(blocks.contains(&display));
+        }
+    }
+
+    #[test]
+    fn edited_profile_switch_x11_to_workstation_keeps_toolchains_off() {
+        check_edited_profile_switch(
+            "glibc-x11",
+            "glibc-workstation",
+            Some("wayland"),
+            "glibc-wayland",
+            "Wayland Desktop (Lightweight)",
+        );
+    }
+
+    #[test]
+    fn edited_profile_switch_workstation_to_x11_keeps_toolchains_on() {
+        check_edited_profile_switch(
+            "glibc-workstation",
+            "glibc-x11",
+            Some("x11,gcc,rust,python,node,go,java"),
+            "glibc-workstation",
+            "X11 + 6 toolchains",
+        );
+    }
+
+    #[test]
+    fn edited_profile_switch_with_equal_defaults_restores_implicit_packages() {
+        check_edited_profile_switch(
+            "glibc-x11",
+            "glibc-wayland",
+            None,
+            "glibc-wayland",
+            "Wayland Desktop (Lightweight)",
+        );
+    }
+
+    #[test]
+    fn edited_profile_switch_between_wayland_and_workstation() {
+        check_edited_profile_switch(
+            "glibc-wayland",
+            "glibc-workstation",
+            Some("wayland"),
+            "glibc-wayland",
+            "Wayland Desktop (Lightweight)",
+        );
+        check_edited_profile_switch(
+            "glibc-workstation",
+            "glibc-wayland",
+            Some("wayland,gcc,rust,python,node,go,java"),
+            "glibc-workstation",
+            "Wayland Workstation",
+        );
+    }
+
+    #[test]
+    fn edited_profile_switch_preserves_explicit_boot_packages() {
+        for (csv, title) in [
+            ("none", "Server & Minimal CLI (glibc 2.41)"),
+            ("x11", "X11 Desktop"),
+            ("x11,rust", "X11 + 1 toolchain"),
+            ("wayland,x11", "X11 + Wayland"),
+            ("node,x11,wayland,rust", "X11 + Wayland + 2 toolchains"),
+        ] {
+            let mut opts = sample_opts();
+            opts.profile = "glibc-x11".into();
+            opts.pkgs = Some(payload::parse_pkgs_csv(csv).unwrap());
+            opts.payload_dir = Some(PathBuf::new());
+            let mut gui = InstallerGui::new(
+                960,
+                640,
+                true,
+                &opts,
+                vec![("mock".into(), 4 << 30)],
+                "test".into(),
+            );
+            let toggle = click(gui.toolchain_rect(1));
+            gui.handle_event(toggle);
+            gui.handle_event(InputEvent::ArrowDown);
+            gui.handle_event(toggle);
+            let exported = gui.build_install_options().unwrap();
+            assert_eq!(exported.profile, "glibc-workstation");
+            assert_eq!(exported.pkgs, opts.pkgs);
+            assert_eq!(gui.effective_title(), title);
+        }
+    }
+
+    #[test]
+    fn x11_confirmation_describes_selected_overlays_instead_of_fallback_edition() {
+        let dir = std::env::temp_dir().join(format!("nilix-gui-x11-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("pkgs")).unwrap();
+        let base = "glibc-base-rootfs.tar.gz";
+        let ids = ["x11", "gcc", "rust", "python", "node", "go", "java"];
+        let mut sums = String::new();
+        for file in
+            std::iter::once(base.to_string()).chain(ids.map(|id| format!("pkgs/{id}.tar.gz")))
+        {
+            std::fs::write(dir.join(&file), []).unwrap();
+            sums.push_str(&format!("{}  {file}\n", "0".repeat(64)));
+        }
+        std::fs::write(dir.join("SHA256SUMS.txt"), sums).unwrap();
+
+        let mut gui = mock_edition_gui("glibc-workstation", (960, 640, true), dir.clone());
+        gui.mirror.clear();
+        assert!(!gui.current_has_offline());
+        let rust = click(gui.toolchain_rect(1));
+        gui.handle_event(rust);
+        gui.handle_event(InputEvent::ArrowUp);
+        gui.handle_event(rust);
+        gui.handle_event(InputEvent::Enter);
+        assert!(matches!(
+            gui.screen,
+            ScreenState::Setup {
+                confirming: true,
+                ..
+            }
+        ));
+        let opts = gui.build_install_options().unwrap();
+        assert_eq!(opts.profile, "glibc-x11");
+        assert_eq!(opts.pkgs.as_ref().unwrap(), &ids);
+        assert_eq!(opts.mirror, None);
+        assert!(gui
+            .current_offline_source()
+            .unwrap()
+            .contains("glibc-base-rootfs.tar.gz + 7 overlays"));
+        assert_eq!(
+            payload::resolve_effective_edition(&opts.profile, opts.pkgs.as_deref()),
+            "glibc-workstation"
+        );
+        assert_eq!(gui.effective_title(), "X11 + 6 toolchains");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn edited_profile_switch_to_matching_defaults_refreshes_offline_source() {
+        let dir = std::env::temp_dir().join(format!("nilix-gui-switch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tar = "glibc-gnome-rootfs.tar.gz";
+        std::fs::write(dir.join(tar), []).unwrap();
+        std::fs::write(
+            dir.join("SHA256SUMS.txt"),
+            format!("{}  {tar}\n", "0".repeat(64)),
+        )
+        .unwrap();
+        let mut gui = mock_edition_gui("glibc-workstation", (960, 640, true), dir.clone());
+        gui.mirror.clear();
+        for i in 0..TOOLCHAINS.len() {
+            gui.handle_event(click(gui.toolchain_rect(i)));
+        }
+        assert!(gui.build_install_options().is_err());
+        gui.handle_event(click(gui.edition_rect(0)));
+        assert!(gui
+            .current_offline_source()
+            .is_some_and(|source| source.contains(tar)));
+        let exported = gui.build_install_options().unwrap();
+        assert_eq!(exported.profile, "glibc-gnome");
+        assert_eq!(exported.pkgs, None);
+        assert_eq!(exported.mirror, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_supported_profile_keeps_its_default_payload() {
+        assert_eq!(EDITIONS.len(), payload::VALID_PROFILES.len());
+        let dir = std::env::temp_dir().join(format!("nilix-gui-editions-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut sums = String::new();
+        for &profile in payload::VALID_PROFILES {
+            let mut gui = mock_edition_gui(profile, (1280, 800, false), dir.clone());
+            let exported = gui.build_install_options().unwrap();
+            assert_eq!(exported.profile, profile);
+            assert_eq!(exported.pkgs, None);
+            assert_eq!(
+                payload::resolve_effective_edition(&exported.profile, exported.pkgs.as_deref()),
+                profile
+            );
+            if profile == "live" {
+                assert!(gui.current_has_offline());
+                assert_eq!(exported.mirror, None);
+                continue;
+            }
+            assert_eq!(exported.mirror.as_deref(), Some("http://test.invalid"));
+            gui.mirror.clear();
+            assert!(gui
+                .build_install_options()
+                .is_err_and(|e| e.contains("No offline payload")));
+
+            let tar = format!("{profile}-rootfs.tar.gz");
+            std::fs::write(dir.join(&tar), []).unwrap();
+            sums.push_str(&format!("{}  {tar}\n", "0".repeat(64)));
+            std::fs::write(dir.join("SHA256SUMS.txt"), &sums).unwrap();
+            gui.refresh_sources();
+            assert!(gui.current_offline_source().unwrap().contains(&tar));
+            let offline = gui.build_install_options().unwrap();
+            assert_eq!(offline.profile, profile);
+            assert_eq!(offline.pkgs, None);
+            assert_eq!(offline.mirror, None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn edition_cards_render_and_select_on_both_backends() {
+        for mode in [(960, 640, true), (640, 480, false), (1280, 800, false)] {
+            let (width, height, windowed) = mode;
+            let mut gui = mock_edition_gui("glibc-wayland", mode, PathBuf::new());
+            let mut canvas = Canvas::new(width, height);
+            let mut bottom = gui.header_rect().y + gui.header_rect().h;
+            for (i, ed) in EDITIONS.iter().enumerate() {
+                let r = gui.edition_rect(i);
+                assert!(r.y >= bottom && r.h >= 36);
+                bottom = r.y + r.h;
+                assert!(bottom <= gui.notice_rect().y);
+                assert!(r.x + r.w <= gui.disk_rect(0).x);
+                gui.handle_event(InputEvent::PointerDown {
+                    x: r.x + r.w / 2,
+                    y: r.y + r.h / 2,
+                    button: 0x110,
+                });
+                gui.render(&mut canvas, !windowed);
+                assert_eq!(
+                    canvas.pixels[r.y as usize * width + r.x as usize],
+                    COL_BORDER_FOCUS
+                );
+                assert_eq!(gui.effective_title(), ed.title);
+                assert_eq!(gui.toolchains, [ed.profile == "glibc-workstation"; 6]);
+                let exported = gui.build_install_options().unwrap();
+                assert_eq!(exported.profile, ed.profile);
+                assert_eq!(exported.pkgs, None);
+                gui.handle_event(InputEvent::ArrowDown);
+                assert_eq!(gui.selected_edition, Some((i + 1) % EDITIONS.len()));
+                gui.handle_event(InputEvent::ArrowUp);
+                assert_eq!(gui.selected_edition, Some(i));
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_profile_requires_an_explicit_edition_choice() {
+        let mut gui = mock_edition_gui("unknown", (960, 640, true), PathBuf::new());
+        assert!(matches!(
+            &gui.screen,
+            ScreenState::Setup { notice: Some(msg), .. } if msg.contains("unknown")
+        ));
+        assert!(gui.build_install_options().is_err());
+        gui.handle_event(InputEvent::ArrowDown);
+        assert_eq!(
+            gui.build_install_options().unwrap().profile,
+            EDITIONS[0].profile
         );
     }
 
