@@ -31,15 +31,13 @@ use nilix_ipc::sys::{
 use nilix_ipc::unit::{load_units_from_dir, RestartPolicy, ServiceType, ServiceUnit};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
-static CHLD_RECEIVED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_shutdown_sig(_sig: i32) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-extern "C" fn handle_sigchld(_sig: i32) {
-    CHLD_RECEIVED.store(true, Ordering::SeqCst);
-}
+// Keep SIGCHLD caught with SA_RESTART. The main loop reaps children on every pass.
+extern "C" fn handle_sigchld(_sig: i32) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServiceState {
@@ -1701,7 +1699,6 @@ fn main() {
         };
 
         // 2. Reap any exited children (supervised services, session child, or orphans).
-        CHLD_RECEIVED.store(false, Ordering::SeqCst);
         while let Ok(Some((reaped_pid, outcome))) = sys::waitpid_nohang(-1) {
             if let Some((spid, is_script)) = session_child {
                 if reaped_pid == spid {
