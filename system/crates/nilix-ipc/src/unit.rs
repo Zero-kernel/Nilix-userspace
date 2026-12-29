@@ -34,6 +34,18 @@ pub struct ServiceUnit {
     pub max_restarts: u32,
 }
 
+/// A fallback file stem is a literal name, including any outer whitespace.
+/// Each service needs a nonempty name that fits on one control line.
+pub(crate) fn validate_service_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("empty service name");
+    }
+    if name.contains(['\r', '\n']) {
+        return Err("service name contains a line break");
+    }
+    Ok(())
+}
+
 impl ServiceUnit {
     pub fn parse(input: &str, fallback_name: &str) -> Result<Self, String> {
         let mut name = fallback_name.to_string();
@@ -119,6 +131,8 @@ impl ServiceUnit {
             }
         }
 
+        // Validate the effective name, including a file stem used as a fallback.
+        validate_service_name(&name)?;
         if exec.is_empty() {
             return Err(format!("service '{}': missing required 'exec'", name));
         }
@@ -336,6 +350,39 @@ mod tests {
         assert_eq!(u.restart, RestartPolicy::No);
         assert_eq!(u.env.len(), 2);
         assert!(u.enabled);
+    }
+
+    #[test]
+    fn service_unit_requires_a_representable_control_name() {
+        let config = "exec = /bin/demo";
+        for fallback in ["web  server", " web", "web ", " "] {
+            assert_eq!(ServiceUnit::parse(config, fallback).unwrap().name, fallback);
+        }
+        for fallback in ["", "web\nserver", "web\rserver"] {
+            assert!(ServiceUnit::parse(config, fallback).is_err());
+        }
+        assert!(ServiceUnit::parse("name = web\rserver\nexec = /bin/demo", "web").is_err());
+        let unit = ServiceUnit::parse("name = web\nexec = /bin/demo", " bad fallback").unwrap();
+        assert_eq!(unit.name, "web");
+    }
+
+    #[test]
+    fn load_units_preserves_distinct_file_stems_and_siblings() {
+        let dir = std::env::temp_dir().join(format!("nilix-ipc-units-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let stems = ["api worker", "api worker ", "ordinary"];
+        for stem in stems {
+            fs::write(dir.join(format!("{stem}.conf")), "exec = /bin/demo\n").unwrap();
+        }
+        let units = load_units_from_dir(&dir);
+        fs::write(dir.join("broken.conf"), "name = broken\n").unwrap();
+        let invalid = load_units_from_dir(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let units = units.unwrap();
+        let names: Vec<_> = units.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, stems);
+        assert!(invalid.unwrap_err().contains("broken.conf"));
     }
 
     #[test]
