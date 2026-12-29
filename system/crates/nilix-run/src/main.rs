@@ -26,6 +26,7 @@ use nilix_ipc::sys::{
 };
 
 pub const DEFAULT_STATE_ROOT: &str = "/run/nilix/containers";
+const SUPPORTED_NAMESPACES: &[&str] = &["uts", "ipc", "cgroup", "mount", "network"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OciSpec {
@@ -63,6 +64,21 @@ impl OciSpec {
             .ok_or_else(|| "config.json missing 'process' object".to_string())?;
         if proc_obj.as_object().is_none() {
             return Err("config.json 'process' must be an object".to_string());
+        }
+        match proc_obj.get("terminal") {
+            None | Some(JsonValue::Null | JsonValue::Bool(false)) => {}
+            Some(JsonValue::Bool(true)) => {
+                return Err(
+                    "unsupported process.terminal=true: nilix-run does not allocate a PTY"
+                        .to_string(),
+                );
+            }
+            _ => return Err("process.terminal must be a boolean".to_string()),
+        }
+        if !matches!(proc_obj.get("consoleSize"), None | Some(JsonValue::Null)) {
+            return Err(
+                "unsupported process.consoleSize: nilix-run does not allocate a PTY".to_string(),
+            );
         }
         let mut spec_uid = 0u32;
         let mut spec_gid = 0u32;
@@ -418,6 +434,13 @@ impl OciSpec {
                                     "linux.namespaces entry missing string 'type'".to_string()
                                 );
                             };
+                            if !SUPPORTED_NAMESPACES.contains(&ty) {
+                                return Err(format!(
+                                    "unsupported linux namespace type '{}': supported types are {}",
+                                    ty,
+                                    SUPPORTED_NAMESPACES.join(", ")
+                                ));
+                            }
                             if let Some(path_val) = ns.get("path") {
                                 match path_val {
                                     JsonValue::Null => {}
@@ -436,17 +459,7 @@ impl OciSpec {
                                     }
                                 }
                             }
-                            match ty {
-                                "uts" | "ipc" | "cgroup" | "mount" | "network" => {
-                                    namespaces.push(ty.to_string());
-                                }
-                                other => {
-                                    return Err(format!(
-                                        "unsupported linux namespace type '{}': nilix-run cannot enforce it",
-                                        other
-                                    ));
-                                }
-                            }
+                            namespaces.push(ty.to_string());
                         }
                     }
                 }
@@ -1384,6 +1397,15 @@ fn reconcile_pending_cgroups_best_effort(state_root: &Path) {
     reconcile_pending_cgroups_under_best_effort(state_root, Path::new(CGROUP_FS_ROOT));
 }
 
+fn cgroup_io_error(action: &str, path: &Path, err: io::Error) -> String {
+    let hint = if err.kind() == io::ErrorKind::PermissionDenied {
+        " (cgroup placement requires root or delegated cgroup v2 permissions)"
+    } else {
+        ""
+    };
+    format!("{} {}: {}{}", action, path.display(), err, hint)
+}
+
 fn plan_cgroup_dirs_under(cgroup_root: &Path, rel: &str) -> Result<Vec<String>, String> {
     let mut cur = cgroup_root.to_path_buf();
     let mut planned_shallow_to_deep: Vec<PathBuf> = Vec::new();
@@ -1402,7 +1424,7 @@ fn plan_cgroup_dirs_under(cgroup_root: &Path, rel: &str) -> Result<Vec<String>, 
                 planned_shallow_to_deep.push(cur.clone());
             }
             Err(e) => {
-                return Err(format!("stat cgroup dir {}: {}", cur.display(), e));
+                return Err(cgroup_io_error("stat cgroup dir", &cur, e));
             }
         }
     }
@@ -1434,7 +1456,7 @@ where
                         let created_deepest_first: Vec<TrackedCgroupDir> =
                             created_shallow_to_deep.into_iter().rev().collect();
                         return Err((
-                            format!("stat created cgroup dir {}: {}", cur.display(), e),
+                            cgroup_io_error("stat created cgroup dir", &cur, e),
                             created_deepest_first,
                         ));
                     }
@@ -1468,7 +1490,7 @@ where
                 let created_deepest_first: Vec<TrackedCgroupDir> =
                     created_shallow_to_deep.into_iter().rev().collect();
                 return Err((
-                    format!("create cgroup dir {}: {}", cur.display(), e),
+                    cgroup_io_error("create cgroup dir", &cur, e),
                     created_deepest_first,
                 ));
             }
@@ -1566,57 +1588,90 @@ fn read_proc_cgroup_path(pid: i32) -> Result<String, String> {
     Ok(first.strip_prefix("0::").unwrap_or(first).to_string())
 }
 
-fn setup_cgroup(
+/// Keep the state lock from planning and recording each created directory
+/// through PID migration so sibling teardown cannot remove the empty cgroup.
+struct PreparedCgroup {
+    procs: fs::File,
+    lock: StateLock,
+    procs_path: PathBuf,
+    expected: String,
+}
+
+impl PreparedCgroup {
+    fn close_in_child(self) {
+        // LOCK_UN on the inherited open file description would unlock the
+        // parent's lock. Close only this copy and let the parent unlock it.
+        sys::close_raw(self.lock.fd);
+        std::mem::forget(self.lock);
+        // The child's copy of the cgroup.procs file closes on drop.
+    }
+
+    fn place(mut self, pid: i32) -> Result<String, String> {
+        let payload = format!("{}\n", pid);
+        self.procs
+            .write_all(payload.as_bytes())
+            .map_err(|e| cgroup_io_error(&format!("write pid {} to", pid), &self.procs_path, e))?;
+        self.procs
+            .flush()
+            .map_err(|e| cgroup_io_error("flush", &self.procs_path, e))?;
+
+        let observed = read_proc_cgroup_path(pid)?;
+        if observed != self.expected {
+            return Err(format!(
+                "cgroup verification mismatch for pid {}: expected '{}', observed '{}'",
+                pid, self.expected, observed
+            ));
+        }
+        Ok(observed)
+    }
+}
+
+fn open_cgroup_procs(path: &Path) -> io::Result<fs::File> {
+    // Nilix cgroupfs rejects O_TRUNC on control files.
+    OpenOptions::new().write(true).open(path)
+}
+
+/// Do the real mkdir and open before fork, without guessing delegation
+/// from the launcher's UID or the mode bits on an ancestor directory.
+fn prepare_cgroup_under(
+    cgroup_root: &Path,
     cgroups_path: &str,
-    pid: i32,
+    state_root: &Path,
     state_dir: &Path,
     state: &mut ContainerState,
-) -> Result<(String, Vec<TrackedCgroupDir>), (String, Vec<TrackedCgroupDir>)> {
+    open_procs: impl FnOnce(&Path) -> io::Result<fs::File>,
+) -> Result<PreparedCgroup, String> {
     let rel = cgroups_path.trim_start_matches('/');
     if rel.is_empty()
         || rel
             .split('/')
             .any(|p| p.is_empty() || p == "." || p == "..")
     {
-        return Err((
-            format!("invalid cgroupsPath '{}'", cgroups_path),
-            Vec::new(),
-        ));
+        return Err(format!("invalid cgroupsPath '{}'", cgroups_path));
     }
-    let (cg_dir, created_dirs) =
-        create_cgroup_dirs_under_with_hook(Path::new(CGROUP_FS_ROOT), rel, |tracked| {
-            state.created_cgroup_dirs.insert(0, tracked.clone());
-            write_state(state_dir, state)
-        })?;
+    let lock = StateLock::acquire(state_root)?;
+    state.planned_cgroup_dirs = plan_cgroup_dirs_under(cgroup_root, rel)?;
+    if !state.planned_cgroup_dirs.is_empty() {
+        write_state(state_dir, state).map_err(|e| format!("persist planned cgroup dirs: {}", e))?;
+    }
+    let (cg_dir, _) = create_cgroup_dirs_under_with_hook(cgroup_root, rel, |tracked| {
+        // Keep even a partially-created hierarchy available to failure cleanup.
+        state.created_cgroup_dirs.insert(0, tracked.clone());
+        write_state(state_dir, state)
+    })
+    .map_err(|(e, _)| e)?;
+    if !state.planned_cgroup_dirs.is_empty() {
+        state.planned_cgroup_dirs.clear();
+        write_state(state_dir, state)?;
+    }
     let procs_path = cg_dir.join("cgroup.procs");
-    let place_res = (|| {
-        // Open write-only without O_TRUNC: Nilix cgroupfs rejects truncate(0) on control files.
-        let mut f = OpenOptions::new()
-            .write(true)
-            .open(&procs_path)
-            .map_err(|e| format!("open {}: {}", procs_path.display(), e))?;
-        let payload = format!("{}\n", pid);
-        f.write_all(payload.as_bytes())
-            .map_err(|e| format!("write pid {} to {}: {}", pid, procs_path.display(), e))?;
-        f.flush()
-            .map_err(|e| format!("flush {}: {}", procs_path.display(), e))?;
-
-        let observed = read_proc_cgroup_path(pid)?;
-        let expected = format!("/{}", rel);
-        if observed != expected {
-            return Err(format!(
-                "cgroup verification mismatch for pid {}: expected '{}', observed '{}'",
-                pid, expected, observed
-            ));
-        }
-        Ok(observed)
-    })();
-    // Return `created_dirs` on error too so the caller can kill and reap `pid`
-    // FIRST, then remove the now-empty cgroup directories cleanly.
-    match place_res {
-        Ok(observed) => Ok((observed, created_dirs)),
-        Err(e) => Err((e, created_dirs)),
-    }
+    let procs = open_procs(&procs_path).map_err(|e| cgroup_io_error("open", &procs_path, e))?;
+    Ok(PreparedCgroup {
+        procs,
+        lock,
+        procs_path,
+        expected: format!("/{}", rel),
+    })
 }
 
 /// Apply the OCI `process.user` credentials (`uid`, `gid`, `additionalGids`)
@@ -2097,12 +2152,44 @@ fn cmd_run(
         }
     };
 
+    let prepared_cgroup = if let Some(cg) = &spec.cgroups_path {
+        match prepare_cgroup_under(
+            Path::new(CGROUP_FS_ROOT),
+            cg,
+            state_root,
+            &state_dir,
+            &mut state,
+            open_cgroup_procs,
+        ) {
+            Ok(prepared) => Some(prepared),
+            Err(e) => {
+                sys::close_raw(sync_r);
+                sys::close_raw(sync_w);
+                eprintln!("nilix-run: cgroup placement failed: {}", e);
+                cleanup_container_dir(
+                    state_root,
+                    &state_dir,
+                    id,
+                    overlay_merged.as_deref(),
+                    &state.boot_id,
+                    &state.created_cgroup_dirs,
+                );
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
     // Honor the OCI spec's requested namespaces so bundles omitting `mount`
     // inherit the launcher's mount namespace without altering it.
     let ns_flags = spec.unshare_flags();
     let fork_res = unsafe { sys::fork_process() };
     let child_pid = match fork_res {
         Ok(0) => {
+            if let Some(prepared) = prepared_cgroup {
+                prepared.close_in_child();
+            }
             sys::close_raw(sync_w);
             let mut token = [0u8; 1];
             let mut sync_file = unsafe { fs::File::from_raw_fd(sync_r) };
@@ -2181,82 +2268,23 @@ fn cmd_run(
             sys::close_raw(sync_r);
             sys::close_raw(sync_w);
             eprintln!("nilix-run: fork failed: {}", e);
+            drop(prepared_cgroup);
             cleanup_container_dir(
                 state_root,
                 &state_dir,
                 id,
                 overlay_merged.as_deref(),
                 &state.boot_id,
-                &[],
+                &state.created_cgroup_dirs,
             );
             return 1;
         }
     };
 
-    // Place child into its configured cgroup in the launcher's namespace and
-    // verify membership before signaling the child to unshare and exec.
-    // Hold `StateLock` across planning, directory creation (persisting each
-    // confirmed `(path, dev, ino)` in `createdCgroupDirs` as soon as `mkdir`
-    // succeeds, separate from unconfirmed `plannedCgroupDirs`), and PID
-    // placement so (a) an exiting sibling cannot remove the empty directory
-    // before our child joins it, and (b) an interrupted launcher that died
-    // before `mkdir` never deletes another owner's directory (even across
-    // different `--root` state roots).
-    if let Some(ref cg) = spec.cgroups_path {
-        let placement_res = {
-            let _state_lock = match StateLock::acquire(state_root) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("nilix-run: {}", e);
-                    sys::close_raw(sync_w);
-                    let _ = sys::send_signal(child_pid, SIGKILL);
-                    let _ = sys::waitpid_blocking(child_pid);
-                    cleanup_container_dir(
-                        state_root,
-                        &state_dir,
-                        id,
-                        overlay_merged.as_deref(),
-                        &state.boot_id,
-                        &[],
-                    );
-                    return 1;
-                }
-            };
-            let rel = cg.trim_start_matches('/');
-            if rel.is_empty()
-                || rel
-                    .split('/')
-                    .any(|p| p.is_empty() || p == "." || p == "..")
-            {
-                Err((format!("invalid cgroupsPath '{}'", cg), Vec::new()))
-            } else {
-                match plan_cgroup_dirs_under(Path::new(CGROUP_FS_ROOT), rel) {
-                    Ok(planned_dirs) => {
-                        if !planned_dirs.is_empty() {
-                            state.planned_cgroup_dirs = planned_dirs;
-                            if let Err(e) = write_state(&state_dir, &state) {
-                                state.planned_cgroup_dirs.clear();
-                                Err((format!("persist planned cgroup dirs: {}", e), Vec::new()))
-                            } else {
-                                let res = setup_cgroup(cg, child_pid, &state_dir, &mut state);
-                                state.planned_cgroup_dirs.clear();
-                                if let Ok((_, ref created_dirs)) = res {
-                                    state.created_cgroup_dirs = created_dirs.clone();
-                                    let _ = write_state(&state_dir, &state);
-                                }
-                                res
-                            }
-                        } else {
-                            setup_cgroup(cg, child_pid, &state_dir, &mut state)
-                        }
-                    }
-                    Err(e) => Err((e, Vec::new())),
-                }
-            }
-        };
-        match placement_res {
-            Ok((host_cg, created_dirs)) => {
-                state.created_cgroup_dirs = created_dirs;
+    // The child stays blocked until the kernel accepts and verifies migration.
+    if let Some(prepared) = prepared_cgroup {
+        match prepared.place(child_pid) {
+            Ok(host_cg) => {
                 let _ = writeln!(
                     io::stdout(),
                     "[nilix-run] cgroup_host_view={} pid={}",
@@ -2264,7 +2292,7 @@ fn cmd_run(
                     child_pid
                 );
             }
-            Err((e, created_dirs)) => {
+            Err(e) => {
                 eprintln!("nilix-run: cgroup placement failed: {}", e);
                 sys::close_raw(sync_w);
                 let _ = sys::send_signal(child_pid, SIGKILL);
@@ -2275,7 +2303,7 @@ fn cmd_run(
                     id,
                     overlay_merged.as_deref(),
                     &state.boot_id,
-                    &created_dirs,
+                    &state.created_cgroup_dirs,
                 );
                 return 1;
             }
@@ -2827,6 +2855,65 @@ mod tests {
     }
 
     #[test]
+    fn test_oci_terminal_and_console_size() {
+        let parse = |fields: &str| {
+            OciSpec::parse(&format!(
+                r#"{{"process":{{"args":["/bin/sh"]{fields}}},"root":{{"path":"rootfs"}}}}"#
+            ))
+        };
+        let inherited = parse("").unwrap();
+        assert_eq!(parse(r#","terminal":false"#).unwrap(), inherited);
+        assert_eq!(
+            parse(r#","terminal":null,"consoleSize":null"#).unwrap(),
+            inherited
+        );
+        for (fields, expected) in [
+            (r#","terminal":true"#, "unsupported process.terminal=true"),
+            (
+                r#","terminal":"false""#,
+                "process.terminal must be a boolean",
+            ),
+            (r#","terminal":0"#, "process.terminal must be a boolean"),
+            (
+                r#","consoleSize":{"height":24,"width":80}"#,
+                "unsupported process.consoleSize",
+            ),
+            (
+                r#","terminal":false,"consoleSize":{}"#,
+                "unsupported process.consoleSize",
+            ),
+            (r#","consoleSize":false"#, "unsupported process.consoleSize"),
+        ] {
+            let err = parse(fields).unwrap_err();
+            assert!(err.contains(expected), "{fields}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_oci_namespace_subset() {
+        for ty in ["pid", "user", "time"] {
+            let json = format!(
+                r#"{{"process":{{"args":["/bin/sh"]}},"linux":{{"namespaces":[{{"type":"{ty}"}}]}}}}"#
+            );
+            let err = OciSpec::parse(&json).unwrap_err();
+            assert!(err.contains(&format!("unsupported linux namespace type '{ty}'")));
+            assert!(err.contains("uts, ipc, cgroup, mount, network"), "{err}");
+        }
+        let spec = OciSpec::parse(
+            r#"{
+            "process":{"args":["/bin/sh"]},
+            "linux":{"namespaces":[{"type":"uts"},{"type":"ipc"},{"type":"cgroup"},
+                                    {"type":"mount"},{"type":"network"}]}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.unshare_flags(),
+            CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWCGROUP | CLONE_NEWNS | CLONE_NEWNET
+        );
+    }
+
+    #[test]
     fn test_rejects_unenforced_isolation_settings() {
         let ro_root = r#"{
             "process": { "args": ["/bin/sh"] },
@@ -2849,15 +2936,6 @@ mod tests {
         assert!(OciSpec::parse(extra_gids)
             .unwrap_err()
             .contains("process.user"));
-
-        let unsupported_ns = r#"{
-            "process": { "args": ["/bin/sh"] },
-            "root": { "path": "rootfs", "readonly": false },
-            "linux": { "namespaces": [ { "type": "user" } ] }
-        }"#;
-        assert!(OciSpec::parse(unsupported_ns)
-            .unwrap_err()
-            .contains("namespace"));
 
         let root_user_ok = r#"{
             "process": { "args": ["/bin/sh"], "user": { "uid": 0, "gid": 0 } },
@@ -3221,6 +3299,108 @@ mod tests {
             Err(io::Error::from_raw_os_error(ERRNO_ENOENT))
         });
         assert_eq!(missing_code, 127);
+    }
+
+    #[test]
+    fn test_cgroup_preparation_before_fork() {
+        let base = env::temp_dir().join(format!("nilix-run-prepare-{}", sys::pid()));
+        fs::create_dir(&base).unwrap();
+        let root = base.join("cgroup");
+        let delegated = root.join("delegated");
+        fs::create_dir_all(&delegated).unwrap();
+        let state_root = base.join("state");
+        let initial = ContainerState {
+            oci_version: "1.0.2".into(),
+            id: "test".into(),
+            status: "creating".into(),
+            boot_id: "test-boot".into(),
+            pid_ns: "test-ns".into(),
+            pid: 0,
+            pid_start_time: 0,
+            launcher_pid: sys::pid(),
+            launcher_start_time: 1,
+            bundle: base.display().to_string(),
+            hostname: "test".into(),
+            planned_cgroup_dirs: Vec::new(),
+            created_cgroup_dirs: Vec::new(),
+        };
+        let state_dir = publish_initial_state_dir(&state_root, "test", &initial).unwrap();
+        fs::write(state_root.join(".state.lock"), []).unwrap();
+
+        // Supply the open error deterministically, even when tests run as root.
+        // Planning, mkdir, journaling and the state lock all use the real paths.
+        for errno in [ERRNO_EACCES, ERRNO_EPERM] {
+            let mut state = initial.clone();
+            let err = prepare_cgroup_under(
+                &root,
+                "/delegated/child",
+                &state_root,
+                &state_dir,
+                &mut state,
+                |path| {
+                    assert_eq!(path, delegated.join("child/cgroup.procs"));
+                    Err(io::Error::from_raw_os_error(errno))
+                },
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.contains("root or delegated cgroup v2 permissions"),
+                "{err}"
+            );
+            assert!(err.contains("child/cgroup.procs"), "{err}");
+            assert!(err.contains(&format!("os error {errno}")), "{err}");
+            assert_eq!(state.created_cgroup_dirs.len(), 1);
+            assert!(state.planned_cgroup_dirs.is_empty());
+            assert_eq!(
+                fs::read_to_string(state_dir.join("state.json"))
+                    .unwrap()
+                    .trim(),
+                state.to_json()
+            );
+            remove_created_cgroups_with_retry_under(
+                &state_root,
+                &root,
+                &state.boot_id,
+                Some("test"),
+                &state.created_cgroup_dirs,
+                &[],
+            )
+            .unwrap();
+            assert!(!delegated.join("child").exists());
+            assert!(delegated.is_dir());
+        }
+
+        let mut state = initial;
+        let err = prepare_cgroup_under(
+            &root,
+            "/delegated",
+            &state_root,
+            &state_dir,
+            &mut state,
+            open_cgroup_procs,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("delegated/cgroup.procs"), "{err}");
+        assert!(!err.contains("root or delegated"), "{err}");
+
+        let procs = delegated.join("cgroup.procs");
+        fs::write(&procs, "unchanged").unwrap();
+        let prepared = prepare_cgroup_under(
+            &root,
+            "/delegated",
+            &state_root,
+            &state_dir,
+            &mut state,
+            open_cgroup_procs,
+        )
+        .unwrap();
+        assert_eq!(prepared.expected, "/delegated");
+        assert!(state.created_cgroup_dirs.is_empty());
+        assert_eq!(fs::read_to_string(&procs).unwrap(), "unchanged");
+        drop(prepared);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
