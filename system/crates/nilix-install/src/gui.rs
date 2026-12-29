@@ -306,6 +306,10 @@ const TOOLCHAINS: [(&str, &str); 6] = [
     ("java", "Java"),
 ];
 
+fn default_toolchains(profile: &str) -> [bool; TOOLCHAINS.len()] {
+    [profile == "glibc-workstation"; TOOLCHAINS.len()]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusField {
     None,
@@ -383,14 +387,10 @@ impl InstallerGui {
             .and_then(|d| disks.iter().position(|(p, _)| p == d))
             .unwrap_or(0);
 
-        let mut toolchains = [false; 6];
-        if let Some(ref pkgs) = opts.pkgs {
-            for (i, (id, _)) in TOOLCHAINS.iter().enumerate() {
-                toolchains[i] = pkgs.iter().any(|p| p == id);
-            }
-        } else if opts.profile == "glibc-workstation" {
-            toolchains = [true; 6];
-        }
+        let toolchains = match &opts.pkgs {
+            Some(pkgs) => TOOLCHAINS.map(|(id, _)| pkgs.iter().any(|p| p == id)),
+            None => default_toolchains(&opts.profile),
+        };
 
         let mut gui = Self {
             width: width as i32,
@@ -551,10 +551,16 @@ impl InstallerGui {
 
     fn select_edition(&mut self, index: usize) {
         self.selected_edition = Some(index);
-        // Untouched checkboxes reflect the new profile's defaults.
-        if self.initial_pkgs.is_none() && self.toolchains == self.initial_toolchains {
-            self.toolchains = [EDITIONS[index].profile == "glibc-workstation"; TOOLCHAINS.len()];
-            self.initial_toolchains = self.toolchains;
+        // Preserve edits, but compare them against the selected profile's defaults.
+        if self.initial_pkgs.is_none() {
+            let was_default = self.toolchains == self.initial_toolchains;
+            self.initial_toolchains = default_toolchains(EDITIONS[index].profile);
+            if was_default {
+                self.toolchains = self.initial_toolchains;
+            } else if self.toolchains == self.initial_toolchains {
+                // The edited list now resolves to implicit packages on every card.
+                self.refresh_sources();
+            }
         }
         self.screen = ScreenState::Setup {
             confirming: false,
@@ -1765,6 +1771,149 @@ mod tests {
             vec![("mock".into(), 4 << 30)],
             "test".into(),
         )
+    }
+
+    fn click(rect: Rect) -> InputEvent {
+        InputEvent::PointerDown {
+            x: rect.x + rect.w / 2,
+            y: rect.y + rect.h / 2,
+            button: 0x110,
+        }
+    }
+
+    fn check_edited_profile_switch(
+        from: &str,
+        to: &str,
+        expected_pkgs: Option<&str>,
+        expected_edition: &str,
+    ) {
+        let target = EDITIONS.iter().position(|ed| ed.profile == to).unwrap();
+        let rust = TOOLCHAINS.iter().position(|(id, _)| *id == "rust").unwrap();
+        for mode in [(960, 640, true), (1280, 800, false)] {
+            let mut gui = mock_edition_gui(from, mode, PathBuf::new());
+            let original = gui.toolchains;
+            let toggle = click(gui.toolchain_rect(rust));
+            gui.handle_event(toggle);
+            let edited = gui.toolchains;
+            assert_ne!(edited, original);
+            gui.handle_event(click(gui.edition_rect(target)));
+            assert_eq!(gui.toolchains, edited);
+            gui.handle_event(toggle);
+            assert_eq!(gui.toolchains, original);
+
+            let opts = gui.build_install_options().unwrap();
+            assert_eq!(opts.profile, to);
+            let effective = payload::resolve_effective_edition(&opts.profile, opts.pkgs.as_deref());
+            let (_, blocks) = crate::declarative_blocks_for_install(
+                std::path::Path::new("mock"),
+                &effective,
+                opts.pkgs.as_deref(),
+            );
+            let dev: Vec<_> = blocks
+                .iter()
+                .filter_map(|b| b.strip_prefix("dev."))
+                .collect();
+            let checked: Vec<_> = TOOLCHAINS
+                .iter()
+                .zip(gui.toolchains)
+                .filter_map(|((id, _), on)| on.then_some(*id))
+                .collect();
+            assert_eq!(dev, checked, "{from} -> {to}");
+            assert_eq!(
+                opts.pkgs,
+                expected_pkgs.map(|csv| payload::parse_pkgs_csv(csv).unwrap())
+            );
+            assert_eq!(effective, expected_edition);
+            let edition = EDITIONS
+                .iter()
+                .find(|ed| ed.profile == expected_edition)
+                .unwrap();
+            assert_eq!(gui.effective_title(), edition.title);
+            let display = if to == "glibc-x11" {
+                "display.x11"
+            } else {
+                "display.wayland"
+            };
+            assert!(blocks.contains(&display));
+        }
+    }
+
+    #[test]
+    fn edited_profile_switch_x11_to_workstation_keeps_toolchains_off() {
+        check_edited_profile_switch(
+            "glibc-x11",
+            "glibc-workstation",
+            Some("wayland"),
+            "glibc-wayland",
+        );
+    }
+
+    #[test]
+    fn edited_profile_switch_workstation_to_x11_keeps_toolchains_on() {
+        check_edited_profile_switch(
+            "glibc-workstation",
+            "glibc-x11",
+            Some("x11,gcc,rust,python,node,go,java"),
+            "glibc-workstation",
+        );
+    }
+
+    #[test]
+    fn edited_profile_switch_with_equal_defaults_restores_implicit_packages() {
+        check_edited_profile_switch("glibc-x11", "glibc-wayland", None, "glibc-wayland");
+    }
+
+    #[test]
+    fn edited_profile_switch_preserves_explicit_boot_packages() {
+        for csv in ["none", "node,x11,wayland,rust"] {
+            let mut opts = sample_opts();
+            opts.profile = "glibc-x11".into();
+            opts.pkgs = Some(payload::parse_pkgs_csv(csv).unwrap());
+            opts.payload_dir = Some(PathBuf::new());
+            let mut gui = InstallerGui::new(
+                960,
+                640,
+                true,
+                &opts,
+                vec![("mock".into(), 4 << 30)],
+                "test".into(),
+            );
+            let toggle = click(gui.toolchain_rect(1));
+            gui.handle_event(toggle);
+            gui.handle_event(InputEvent::ArrowDown);
+            gui.handle_event(toggle);
+            let exported = gui.build_install_options().unwrap();
+            assert_eq!(exported.profile, "glibc-workstation");
+            assert_eq!(exported.pkgs, opts.pkgs);
+        }
+    }
+
+    #[test]
+    fn edited_profile_switch_to_matching_defaults_refreshes_offline_source() {
+        let dir = std::env::temp_dir().join(format!("nilix-gui-switch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tar = "glibc-gnome-rootfs.tar.gz";
+        std::fs::write(dir.join(tar), []).unwrap();
+        std::fs::write(
+            dir.join("SHA256SUMS.txt"),
+            format!("{}  {tar}\n", "0".repeat(64)),
+        )
+        .unwrap();
+        let mut gui = mock_edition_gui("glibc-workstation", (960, 640, true), dir.clone());
+        gui.mirror.clear();
+        for i in 0..TOOLCHAINS.len() {
+            gui.handle_event(click(gui.toolchain_rect(i)));
+        }
+        assert!(gui.build_install_options().is_err());
+        gui.handle_event(click(gui.edition_rect(0)));
+        assert!(gui
+            .current_offline_source()
+            .is_some_and(|source| source.contains(tar)));
+        let exported = gui.build_install_options().unwrap();
+        assert_eq!(exported.profile, "glibc-gnome");
+        assert_eq!(exported.pkgs, None);
+        assert_eq!(exported.mirror, None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
