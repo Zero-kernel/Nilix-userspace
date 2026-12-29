@@ -34,6 +34,20 @@ pub struct ServiceUnit {
     pub max_restarts: u32,
 }
 
+/// The control protocol trims outer whitespace and uses one line per request.
+pub(crate) fn validate_service_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("empty service name");
+    }
+    if name.contains(['\r', '\n']) {
+        return Err("service name contains a line break");
+    }
+    if name.trim() != name {
+        return Err("service name has leading or trailing whitespace");
+    }
+    Ok(())
+}
+
 impl ServiceUnit {
     pub fn parse(input: &str, fallback_name: &str) -> Result<Self, String> {
         let mut name = fallback_name.to_string();
@@ -119,6 +133,8 @@ impl ServiceUnit {
             }
         }
 
+        // Validate the effective name, including a file stem used as a fallback.
+        validate_service_name(&name)?;
         if exec.is_empty() {
             return Err(format!("service '{}': missing required 'exec'", name));
         }
@@ -336,6 +352,19 @@ mod tests {
         assert_eq!(u.restart, RestartPolicy::No);
         assert_eq!(u.env.len(), 2);
         assert!(u.enabled);
+    }
+
+    #[test]
+    fn service_unit_requires_a_representable_control_name() {
+        let config = "exec = /bin/demo";
+        let unit = ServiceUnit::parse(config, "web  server").unwrap();
+        assert_eq!(unit.name, "web  server");
+        for fallback in ["", " ", " web", "web ", "web\nserver", "web\rserver"] {
+            assert!(ServiceUnit::parse(config, fallback).is_err());
+        }
+        assert!(ServiceUnit::parse("name = web\rserver\nexec = /bin/demo", "web").is_err());
+        let unit = ServiceUnit::parse("name = web\nexec = /bin/demo", " bad fallback").unwrap();
+        assert_eq!(unit.name, "web");
     }
 
     #[test]

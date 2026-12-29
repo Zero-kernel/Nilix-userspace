@@ -10,6 +10,9 @@
 //!   `SHUTDOWN`
 //!   `REBOOT`
 //!
+//! A service name is the entire trimmed remainder of the line after the verb.
+//! Whitespace inside the name is significant.
+//!
 //! Response format:
 //!   `OK <summary>\n`
 //!   `<body line 1>\n`
@@ -25,6 +28,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use crate::sys;
+use crate::unit::validate_service_name;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/nilix/init.sock";
 
@@ -41,6 +45,8 @@ pub enum ControlRequest {
 }
 
 impl ControlRequest {
+    /// Encode a request with a valid service name. The socket client also checks
+    /// names supplied by callers before sending a frame.
     pub fn to_wire(&self) -> String {
         match self {
             ControlRequest::Ping => "PING\n".to_string(),
@@ -54,37 +60,39 @@ impl ControlRequest {
         }
     }
 
+    fn checked_wire(&self) -> io::Result<String> {
+        if let Self::Status(s) | Self::Start(s) | Self::Stop(s) | Self::Restart(s) = self {
+            validate_service_name(s)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        }
+        Ok(self.to_wire())
+    }
+
     pub fn parse_wire(line: &str) -> Result<Self, String> {
-        let trimmed = line.trim();
-        let mut parts = trimmed.split_whitespace();
-        let cmd = parts.next().ok_or_else(|| "empty request".to_string())?;
+        let line = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
+        if line.contains(['\r', '\n']) {
+            return Err("expected a single request line".to_string());
+        }
+        let line = line.trim();
+        let (cmd, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let service = || {
+            let name = args.trim_start();
+            if name.is_empty() {
+                return Err(format!("{} requires service name", cmd));
+            }
+            Ok(name.to_string())
+        };
         match cmd {
+            "" => Err("empty request".to_string()),
             "PING" => Ok(ControlRequest::Ping),
             "LIST" => Ok(ControlRequest::List),
-            "STATUS" => Ok(ControlRequest::Status(
-                parts
-                    .next()
-                    .ok_or_else(|| "STATUS requires service name".to_string())?
-                    .to_string(),
-            )),
-            "START" => Ok(ControlRequest::Start(
-                parts
-                    .next()
-                    .ok_or_else(|| "START requires service name".to_string())?
-                    .to_string(),
-            )),
-            "STOP" => Ok(ControlRequest::Stop(
-                parts
-                    .next()
-                    .ok_or_else(|| "STOP requires service name".to_string())?
-                    .to_string(),
-            )),
-            "RESTART" => Ok(ControlRequest::Restart(
-                parts
-                    .next()
-                    .ok_or_else(|| "RESTART requires service name".to_string())?
-                    .to_string(),
-            )),
+            "STATUS" => service().map(ControlRequest::Status),
+            "START" => service().map(ControlRequest::Start),
+            "STOP" => service().map(ControlRequest::Stop),
+            "RESTART" => service().map(ControlRequest::Restart),
             "SHUTDOWN" => Ok(ControlRequest::Shutdown),
             "REBOOT" => Ok(ControlRequest::Reboot),
             _ => Err(format!("unknown command '{}'", cmd)),
@@ -198,8 +206,9 @@ pub fn send_control_request(
     socket_path: &Path,
     req: &ControlRequest,
 ) -> io::Result<ControlResponse> {
+    let wire = req.checked_wire()?;
     let stream = UnixStream::connect(socket_path)?;
-    sys::send_all_nosignal(stream.as_raw_fd(), req.to_wire().as_bytes())?;
+    sys::send_all_nosignal(stream.as_raw_fd(), wire.as_bytes())?;
     let mut reader = BufReader::new(stream);
     ControlResponse::read_from(&mut reader)
 }
@@ -208,6 +217,62 @@ pub fn send_control_request(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn service_requests_preserve_the_complete_unit_name() {
+        for name in [
+            "web server",
+            "web-server",
+            "web  server\tworker",
+            "web\u{2003}server",
+        ] {
+            let config = format!("name = {name}\nexec = /bin/demo");
+            let unit = crate::unit::ServiceUnit::parse(&config, "fallback").unwrap();
+            assert_eq!(unit.name, name);
+            for (verb, request) in [
+                ("STATUS", ControlRequest::Status(unit.name.clone())),
+                ("START", ControlRequest::Start(unit.name.clone())),
+                ("STOP", ControlRequest::Stop(unit.name.clone())),
+                ("RESTART", ControlRequest::Restart(unit.name.clone())),
+            ] {
+                let wire = request.checked_wire().unwrap();
+                assert_eq!(wire, format!("{verb} {name}\n"));
+                assert_eq!(ControlRequest::parse_wire(&wire).unwrap(), request);
+                let padded = format!(" {verb}\t  {name}  \r\n");
+                assert_eq!(ControlRequest::parse_wire(&padded).unwrap(), request);
+            }
+        }
+    }
+
+    #[test]
+    fn service_requests_reject_missing_names_and_multiple_lines() {
+        for verb in ["STATUS", "START", "STOP", "RESTART"] {
+            for suffix in ["", "\n", "  \t\r\n"] {
+                assert_eq!(
+                    ControlRequest::parse_wire(&format!("{verb}{suffix}")),
+                    Err(format!("{verb} requires service name")),
+                );
+            }
+            for suffix in [" web\nserver\n", " web\rserver\n", " web\n\n"] {
+                assert!(ControlRequest::parse_wire(&format!("{verb}{suffix}")).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn service_requests_reject_unrepresentable_names_before_send() {
+        for name in ["", "  ", " web", "web ", "web\r", "web\nserver"] {
+            for request in [
+                ControlRequest::Status(name.into()),
+                ControlRequest::Start(name.into()),
+                ControlRequest::Stop(name.into()),
+                ControlRequest::Restart(name.into()),
+            ] {
+                let err = request.checked_wire().unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+    }
 
     #[test]
     fn test_protocol_roundtrip() {
