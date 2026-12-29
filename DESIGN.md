@@ -89,9 +89,11 @@ userspace/ (Zero-kernel/Nilix-userspace)
 - `nilix-sh`: real interactive & scriptable Rust shell with quoting/escaping, `$VAR` expansion, multi-stage pipelines (`|`), redirections (`<`, `>`, `>>`, `2>`, `2>&1`), logical operators (`;`, `&&`, `||`), background jobs (`&`), built-ins, and `PATH` execution of both Rust and dynamic musl binaries.
 
 ### Phase 4: `nilix-run` (OCI Container Runtime)
-- OCI Runtime Spec v1.0 subset (`run`, `create`, `start`, `state`, `list`, `kill`, `delete`).
-- Parses `config.json` (hostname, process args/env/cwd, rootfs, mounts, Linux namespaces, cgroupsPath).
-- Configures `overlayfs` layered rootfs (or direct bind rootfs), mounts container `/proc`/`/dev`/`/tmp`, unshares `UTS`/`IPC`/`MNT`/`CGROUP` (and optional `NET`), joins cgroup v2, sets hostname/cwd/env, isolates root with `chroot`/`pivot_root`, tracks state under `/run/nilix/containers/<id>/state.json`, and runs unmodified Linux binaries inside the container.
+- Implements a subset of OCI Runtime Spec v1.0. Commands are `run`, `state`, `list`, `kill`, `delete`, and `spec`.
+- The process inherits standard input, output, and error. Omit `process.terminal` or set it to `false`. Requests for a PTY or a `process.consoleSize` are rejected during parsing. An explicit `process.user` must specify UID and GID 0 with no supplementary groups.
+- Supports new `uts`, `ipc`, `cgroup`, `mount`, and `network` namespaces. Joining existing namespaces and creating `pid` or `user` namespaces are unsupported.
+- The generated spec sets `linux.cgroupsPath` to `/nilix-containers`. Omit the field to inherit the launcher's cgroup. Explicit placement needs root or delegated cgroup v2 permissions. The launcher creates missing directories and opens `cgroup.procs` before forking, then migrates the child and verifies membership before releasing it. Cgroup delegation alone does not grant permission to change credentials, unshare namespaces, or use `chroot`.
+- Uses the configured rootfs directly or with an overlayfs layer, mounts private `/proc` and `/dev` with a mount namespace, sets hostname/cwd/env, isolates the root with `chroot`, and tracks state under `/run/nilix/containers/<id>/state.json`.
 
 ### Phase 5: Reproducible FHS Rootfs Builder & End-to-End QEMU Verification Gate
 - `rootfs/build_rootfs.py` constructs a clean Ext3 FHS disk image containing:
