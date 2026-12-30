@@ -7,3 +7,6 @@ description = "Nilix PID 1 bootstrap, FHS setup, and declarative service supervi
 
 [dependencies]
 nilix-ipc = { path = "../nilix-ipc" }
+
+[dev-dependencies]
+libc = "0.2"

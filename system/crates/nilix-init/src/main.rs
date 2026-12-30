@@ -31,14 +31,22 @@ use nilix_ipc::sys::{
 use nilix_ipc::unit::{load_units_from_dir, RestartPolicy, ServiceType, ServiceUnit};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
-static CHLD_RECEIVED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_shutdown_sig(_sig: i32) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-extern "C" fn handle_sigchld(_sig: i32) {
-    CHLD_RECEIVED.store(true, Ordering::SeqCst);
+// Keep SIGCHLD caught with SA_RESTART. The main loop reaps children on every pass.
+extern "C" fn handle_sigchld(_sig: i32) {}
+
+fn install_signal_handlers() {
+    let _ = sys::install_signal_handler(SIGTERM, handle_shutdown_sig);
+    let _ = sys::install_signal_handler(SIGINT, handle_shutdown_sig);
+    let _ = sys::install_signal_handler(SIGCHLD, handle_sigchld);
+}
+
+fn exited_children() -> impl Iterator<Item = (i32, WaitOutcome)> {
+    std::iter::from_fn(|| sys::waitpid_nohang(-1).ok().flatten())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1596,9 +1604,7 @@ fn main() {
         }
     }
 
-    let _ = sys::install_signal_handler(SIGTERM, handle_shutdown_sig);
-    let _ = sys::install_signal_handler(SIGINT, handle_shutdown_sig);
-    let _ = sys::install_signal_handler(SIGCHLD, handle_sigchld);
+    install_signal_handlers();
 
     // Ensure runtime directories exist.
     if let Some(parent) = cfg.socket_path.parent() {
@@ -1701,8 +1707,7 @@ fn main() {
         };
 
         // 2. Reap any exited children (supervised services, session child, or orphans).
-        CHLD_RECEIVED.store(false, Ordering::SeqCst);
-        while let Ok(Some((reaped_pid, outcome))) = sys::waitpid_nohang(-1) {
+        for (reaped_pid, outcome) in exited_children() {
             if let Some((spid, is_script)) = session_child {
                 if reaped_pid == spid {
                     let code = outcome.exit_code();
@@ -1776,6 +1781,105 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn test_reap_without_sigchld_delivery() {
+        // Isolate process-wide signal dispositions and waitpid(-1) from parallel tests.
+        const PROBE: &str = "NILIX_INIT_REAP_PROBE";
+        const PASSED: i32 = 42;
+        if env::var(PROBE) != Ok(sys::ppid().to_string()) {
+            let mut probe = Command::new(env::current_exe().unwrap());
+            probe
+                .args([
+                    "--exact",
+                    "tests::test_reap_without_sigchld_delivery",
+                    "--nocapture",
+                ])
+                .env(PROBE, sys::pid().to_string());
+            // SAFETY: Only async-signal-safe operations run between fork and exec.
+            // Block before exec so every thread in the probe inherits the mask.
+            unsafe {
+                probe.pre_exec(|| {
+                    let mut mask = std::mem::zeroed();
+                    if libc::sigemptyset(&mut mask) != 0
+                        || libc::sigaddset(&mut mask, libc::SIGCHLD) != 0
+                        || libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            // A stale test filter must not silently pass by running zero tests.
+            assert_eq!(probe.status().unwrap().code(), Some(PASSED));
+            return;
+        }
+
+        // Bound the probe even if the nonblocking poll regresses to a blocking wait.
+        thread::spawn(|| {
+            thread::sleep(Duration::from_secs(10));
+            std::process::exit(1);
+        });
+        // SAFETY: Both queries write to local storage without changing signal state.
+        unsafe {
+            let mut mask = std::mem::zeroed();
+            assert_eq!(
+                libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask),
+                0
+            );
+            assert_eq!(libc::sigismember(&mask, libc::SIGCHLD), 1);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            install_signal_handlers();
+            // SAFETY: A zeroed sigaction is valid on Linux. The null input only
+            // queries the handler installed by init, leaving it in place.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) },
+                0
+            );
+            assert_eq!(action.sa_sigaction, handle_sigchld as *const () as usize);
+            assert_ne!(action.sa_flags & libc::SA_RESTART, 0);
+        }
+
+        // Keep the child alive until after the first poll, then release it with EOF.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        assert_eq!(exited_children().next(), None);
+        drop(child.stdin.take());
+        let (reaped, outcome) = loop {
+            if let Some(exit) = exited_children().next() {
+                break exit;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!((reaped, outcome), (pid, WaitOutcome::Exited(0)));
+        assert_eq!(
+            sys::waitpid_nohang(pid).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+
+        let unit = ServiceUnit::parse(
+            "name = clean\ntype = simple\nrestart = on-failure\nexec = /bin/cat",
+            "clean",
+        )
+        .unwrap();
+        let mut svc = ManagedService::new(unit, &env::temp_dir());
+        svc.pid = Some(pid);
+        svc.state = ServiceState::Running;
+        let mut services = BTreeMap::from([("clean".into(), svc)]);
+        on_child_reaped(reaped, outcome, &mut services, &mut Vec::new());
+        let svc = &services["clean"];
+        assert_eq!(svc.state, ServiceState::Exited);
+        assert_eq!(svc.pid, None);
+        assert_eq!(svc.last_exit, Some(0));
+        assert_eq!(svc.next_restart_at, None);
+        std::process::exit(PASSED);
+    }
 
     #[test]
     fn test_failed_oneshot_returns_err() {
