@@ -389,7 +389,7 @@ fn find_offline_in_dir(
     }))
 }
 
-fn read_default_mirror_conf() -> Option<String> {
+pub(crate) fn read_default_mirror_conf() -> Option<String> {
     let text = fs::read_to_string("/etc/nilix/mirror.conf").ok()?;
     for line in text.lines() {
         let line = line.trim();
@@ -408,15 +408,14 @@ fn read_default_mirror_conf() -> Option<String> {
     None
 }
 
-/// Resolve the GNU/glibc payload using hybrid Offline ISO -> Online Netinst discovery.
-pub fn resolve_glibc_payload(
+/// Probe local media only. GUI selection changes must not trigger HTTP preflights.
+pub(crate) fn resolve_offline_payload(
     version: &str,
     requested_profile: &str,
     effective_edition: &str,
     pkgs: Option<&[String]>,
     explicit_payload_dir: Option<&Path>,
-    explicit_mirror: Option<&str>,
-) -> Result<ResolvedPayload, String> {
+) -> Result<Option<ResolvedPayload>, String> {
     // 1. Explicit `--payload-dir`
     if let Some(dir) = explicit_payload_dir {
         if let Some(p) = find_offline_in_dir(
@@ -428,7 +427,7 @@ pub fn resolve_glibc_payload(
             pkgs,
             None,
         )? {
-            return Ok(p);
+            return Ok(Some(p));
         }
         return Err(format!(
             "no matching '{}' rootfs tarball found in --payload-dir {}",
@@ -451,7 +450,7 @@ pub fn resolve_glibc_payload(
                 pkgs,
                 None,
             )? {
-                return Ok(p);
+                return Ok(Some(p));
             }
         }
     }
@@ -469,9 +468,31 @@ pub fn resolve_glibc_payload(
                 pkgs,
                 Some(guard),
             )? {
-                return Ok(p);
+                return Ok(Some(p));
             }
         }
+    }
+
+    Ok(None)
+}
+
+/// Resolve the GNU/glibc payload using hybrid Offline ISO -> Online Netinst discovery.
+pub fn resolve_glibc_payload(
+    version: &str,
+    requested_profile: &str,
+    effective_edition: &str,
+    pkgs: Option<&[String]>,
+    explicit_payload_dir: Option<&Path>,
+    explicit_mirror: Option<&str>,
+) -> Result<ResolvedPayload, String> {
+    if let Some(payload) = resolve_offline_payload(
+        version,
+        requested_profile,
+        effective_edition,
+        pkgs,
+        explicit_payload_dir,
+    )? {
+        return Ok(payload);
     }
 
     // 3. Online HTTP Netinst mirror (`--mirror` / `nilix.mirror=` / `/etc/nilix/mirror.conf`)
