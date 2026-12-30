@@ -19223,7 +19223,9 @@ fn test_n4_4_memfd_membarrier_rseq_and_clone3(results: &mut TestResult) {
         let cs_after = unsafe { core::ptr::read_volatile(&rseq.rseq_cs) };
         let sig_hits = N44_RSEQ_SIG_HITS.load(Ordering::SeqCst);
 
-        // Wrong-sig unregister -> EINVAL; matching unregister -> 0; double unregister -> EINVAL.
+        // A mismatched area takes precedence over the signature. Both failures
+        // leave the registration intact for the matching unregister below.
+        let r_unreg_len = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 24, 1, 0x9999) };
         let r_unreg_bad = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 32, 1, 0x9999) };
         let r_unreg_ok = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 32, 1, N44_RSEQ_SIG as u64) };
         let r_unreg_again = unsafe { syscall4(N44_SYS_RSEQ, rseq_ptr, 32, 1, N44_RSEQ_SIG as u64) };
@@ -19238,7 +19240,8 @@ fn test_n4_4_memfd_membarrier_rseq_and_clone3(results: &mut TestResult) {
             && aborted == 1
             && cs_after == 0
             && sig_hits == 1
-            && errno(r_unreg_bad) == EINVAL
+            && errno(r_unreg_len) == EINVAL
+            && errno(r_unreg_bad) == EPERM
             && r_unreg_ok == 0
             && errno(r_unreg_again) == EINVAL;
         let _ = unsafe { syscall1(60, if ok { 0 } else { 7 }) };
