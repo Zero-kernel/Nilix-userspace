@@ -633,6 +633,13 @@ fn read_bounded_request_line(
 }
 
 fn start_service_nonblocking(svc: &mut ManagedService) -> Result<StartOutcome, String> {
+    start_service_with(svc, spawn_service_process)
+}
+
+fn start_service_with(
+    svc: &mut ManagedService,
+    spawn: impl FnOnce(&ManagedService) -> Result<i32, String>,
+) -> Result<StartOutcome, String> {
     if svc.state == ServiceState::Running {
         if let Some(pid) = svc.pid {
             if svc.unit.service_type == ServiceType::Oneshot {
@@ -648,8 +655,10 @@ fn start_service_nonblocking(svc: &mut ManagedService) -> Result<StartOutcome, S
         }
     }
     svc.manually_stopped = false;
+    // Only a successful START supersedes a pending retry. The scheduler
+    // already consumes its own deadline before attempting a due restart.
+    let pid = spawn(svc)?;
     svc.next_restart_at = None;
-    let pid = spawn_service_process(svc)?;
     svc.pid = Some(pid);
     svc.state = ServiceState::Running;
     println!(
@@ -1776,6 +1785,72 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    fn retry_test_service() -> ManagedService {
+        let mut unit = ServiceUnit::parse(
+            "type = oneshot\nrestart = on-failure\nmax_restarts = 2\nexec = unused",
+            "retry",
+        )
+        .unwrap();
+        // Fail in spawn_service_process before opening logs or creating a child.
+        unit.exec.clear();
+        ManagedService::new(unit, Path::new("."))
+    }
+
+    #[test]
+    fn test_manual_start_failure_preserves_retry_and_oneshot_boot_order() {
+        let mut svc = retry_test_service();
+        assert!(schedule_restart_if_eligible(&mut svc, "failed", 1));
+        let order = [svc.unit.name.clone()];
+        let mut services = BTreeMap::from([(svc.unit.name.clone(), svc)]);
+        let mut boot = BootSequencer::new(&order, &services);
+        assert!(!boot.advance(&mut services));
+
+        // The final retry is already budgeted even when restarts == max_restarts.
+        for attempt in 1..=2 {
+            let svc = services.get_mut("retry").unwrap();
+            let due = svc.next_restart_at.unwrap();
+            assert!(start_service_nonblocking(svc).is_err());
+            assert_eq!(svc.next_restart_at, Some(due));
+            assert_eq!(svc.restarts, attempt);
+            assert_eq!(svc.state, ServiceState::Failed);
+            assert_eq!(svc.pid, None);
+            assert!(!boot.advance(&mut services));
+
+            process_scheduled_restarts(&order, &mut services, due);
+        }
+        assert_eq!(services["retry"].restarts, 2);
+        assert_eq!(services["retry"].next_restart_at, None);
+        assert!(boot.advance(&mut services));
+    }
+
+    #[test]
+    fn test_manual_start_success_cancels_pending_retry() {
+        let mut svc = retry_test_service();
+        assert!(schedule_restart_if_eligible(&mut svc, "failed", 1));
+        let outcome = start_service_with(&mut svc, |_| Ok(42)).unwrap();
+        assert!(matches!(
+            outcome,
+            StartOutcome::PendingOneshot { pid: 42, .. }
+        ));
+        assert_eq!(svc.next_restart_at, None);
+        assert_eq!(svc.restarts, 1);
+        assert_eq!(svc.state, ServiceState::Running);
+        assert_eq!(svc.pid, Some(42));
+    }
+
+    #[test]
+    fn test_manual_start_failure_does_not_create_or_replenish_retries() {
+        let mut svc = retry_test_service();
+        svc.unit.service_type = ServiceType::Simple;
+        svc.state = ServiceState::Failed;
+        for attempts in [0, svc.unit.max_restarts] {
+            svc.restarts = attempts;
+            assert!(start_service_nonblocking(&mut svc).is_err());
+            assert_eq!(svc.next_restart_at, None);
+            assert_eq!(svc.restarts, attempts);
+        }
+    }
 
     #[test]
     fn test_failed_oneshot_returns_err() {
