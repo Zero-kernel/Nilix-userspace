@@ -1,17 +1,18 @@
 // Coverage-guided fuzzer main loop
 // Phase 4: Corpus management + mutation + coverage feedback
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
 extern crate alloc;
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
-mod corpus;
-mod executor;
-mod mutator;
-mod seeds;
+pub(crate) mod corpus;
+pub(crate) mod executor;
+pub(crate) mod mutator;
+pub(crate) mod seeds;
 
 use corpus::{has_new_coverage, Corpus, CorpusEntry};
 use executor::Executor;
@@ -27,23 +28,26 @@ const CORPUS_MAX_SIZE: usize = 1000;
 const ENERGY_UPDATE_INTERVAL: usize = 100;
 const STATS_INTERVAL: usize = 1000;
 
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    let code = run_guest_fuzzer();
+    exit(code)
+}
+
+pub(crate) fn run_guest_fuzzer() -> i32 {
     write_str("=== Phase 4: Coverage-Guided Fuzzer ===\n\n");
 
-    // Initialize
     let mut corpus = Corpus::new(CORPUS_MAX_SIZE);
     let mut mutator = Mutator::new(12345);
     let mut executor = Executor::new();
 
-    // Initialize KCOV
     if !executor.init() {
         write_str("ERROR: KCOV initialization failed\n");
-        exit(1);
+        return 1;
     }
     write_str("[OK] KCOV initialized\n\n");
 
-    // Load seed corpus
     write_str("Loading seed corpus...\n");
     let seeds = seeds::get_seeds();
 
@@ -72,23 +76,16 @@ pub extern "C" fn _start() -> ! {
     write_str("Starting fuzzing loop...\n");
     write_str("Target: >=25 occupied KCOV slots\n\n");
 
-    // Fuzzing loop
     let mut new_coverage_count = 0;
     let mut last_new_iteration = 0;
 
     for iteration in 0..MAX_ITERATIONS {
-        // Update energy periodically
         if iteration % ENERGY_UPDATE_INTERVAL == 0 && iteration > 0 {
             corpus.update_energy();
         }
 
-        // Select input from corpus
         let mut seed_val = (iteration as u64) * 7919;
         if let Some(entry_index) = corpus.select(&mut seed_val) {
-            // Retain only the stable corpus index while reading
-            // global occupied-slot state. A live mutable entry borrow would
-            // conflict with that immutable read and cannot be held across the
-            // later corpus insertion.
             let parent_sequence = {
                 let Some(entry) = corpus.get_mut(entry_index) else {
                     continue;
@@ -98,51 +95,44 @@ pub extern "C" fn _start() -> ! {
             };
 
             let mutant = mutator.mutate(&parent_sequence);
-
-            // Execute mutant
             let result = executor.execute(&mutant);
 
             if !result.success {
                 continue;
             }
 
-            // Check for new coverage
             let (has_new, new_slots) =
                 has_new_coverage(&result.occupied_slots, corpus.get_occupied_slots());
 
             if has_new {
-                // Update parent's productivity
                 let Some(entry) = corpus.get_mut(entry_index) else {
                     continue;
                 };
                 entry.productive_descendants += 1;
 
-                // Add to corpus
                 let new_entry =
                     CorpusEntry::new(mutant, result.occupied_slots.clone(), result.exec_time_us);
-                corpus.add(new_entry);
+                if corpus.add(new_entry) {
+                    new_coverage_count += 1;
+                    last_new_iteration = iteration;
 
-                new_coverage_count += 1;
-                last_new_iteration = iteration;
-
-                write_str("[+] Iter ");
-                write_num(iteration);
-                write_str(": ");
-                write_num(new_slots.len());
-                write_str(" new occupied slots (total: ");
-                write_num(corpus.total_occupied_slots());
-                write_str(", corpus: ");
-                write_num(corpus.len());
-                write_str(")\n");
+                    write_str("[+] Iter ");
+                    write_num(iteration);
+                    write_str(": ");
+                    write_num(new_slots.len());
+                    write_str(" new occupied slots (total: ");
+                    write_num(corpus.total_occupied_slots());
+                    write_str(", corpus: ");
+                    write_num(corpus.len());
+                    write_str(")\n");
+                }
             }
         }
 
-        // Print stats periodically
         if iteration % STATS_INTERVAL == 0 && iteration > 0 {
             print_stats(iteration, &corpus, new_coverage_count, last_new_iteration);
         }
 
-        // Check saturation (no new coverage in 2000 iterations)
         if iteration > last_new_iteration + 2000 {
             write_str("\n[!] Coverage saturated (no new slots in 2000 iterations)\n");
             write_str("    Stopping early at iteration ");
@@ -152,7 +142,6 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // Final report
     write_str("\n=== Final Report ===\n\n");
     write_str("Total iterations: ");
     write_num(MAX_ITERATIONS.min(last_new_iteration + 2001));
@@ -166,20 +155,16 @@ pub extern "C" fn _start() -> ! {
     write_num(corpus.len());
     write_str("\n");
 
-    // Bitmap positions are lossy modulo slots, not source-edge
-    // identities. Report the observable occupied-slot count without deriving
-    // a source coverage percentage from the old hard-coded edge total.
     write_str("Total occupied KCOV slots: ");
     write_num(corpus.total_occupied_slots());
     write_str("\n\n");
 
-    // Success criteria check
     if corpus.total_occupied_slots() >= 25 {
         write_str("✓ SUCCESS: Occupied-slot target achieved (>=25 slots)\n");
-        exit(0);
+        0
     } else {
         write_str("✗ Target not reached (target: >=25 occupied slots)\n");
-        exit(1);
+        1
     }
 }
 
@@ -205,12 +190,10 @@ fn print_stats(iteration: usize, corpus: &Corpus, new_coverage_count: usize, las
     write_str("\n\n");
 }
 
-// Helper: Write string to stdout (fd=1)
 fn write_str(s: &str) {
     syscall3(SYS_WRITE, 1, s.as_ptr() as usize, s.len());
 }
 
-// Helper: Write number as decimal
 fn write_num(mut n: usize) {
     if n == 0 {
         write_str("0");
@@ -226,7 +209,6 @@ fn write_num(mut n: usize) {
         i += 1;
     }
 
-    // Reverse
     for j in 0..i / 2 {
         buf.swap(j, i - 1 - j);
     }
@@ -252,21 +234,22 @@ fn syscall3(n: usize, arg1: usize, arg2: usize, arg3: usize) -> usize {
     ret
 }
 
-fn exit(code: i32) -> ! {
-    let ret: usize;
+/// Diverging guest exit trap without illegal `lateout` on `options(noreturn)`.
+pub(crate) fn exit(code: i32) -> ! {
     unsafe {
         core::arch::asm!(
             "syscall",
+            "ud2",
             in("rax") SYS_EXIT,
-            in("rdi") code,
-            lateout("rax") ret,
+            in("rdi") code as usize,
             options(noreturn)
         );
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     write_str("\nPANIC\n");
-    exit(1);
+    exit(1)
 }

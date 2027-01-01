@@ -10,7 +10,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::disk::{ensure_qemu_safe_path, Ext3Tools, Ext3Transport};
+use crate::disk::{ensure_qemu_safe_path, ExecutionDeadlineExceeded, Ext3Tools, Ext3Transport};
 use crate::program::SyscallProgram;
 use crate::protocol::{
     constant_time_eq, decode_result, encode_program, EncodedProgram, ExecutionIdentity,
@@ -46,6 +46,109 @@ pub struct CrashInfo {
     pub classification: String,
     pub serial_log: String,
     pub qemu_stderr: String,
+}
+
+/// Explicit categories separating transport, result-decoding, serial mismatch,
+/// and guest `NILIX_SYZ_V2_FAIL` setup/protocol rejections from post-`BEGIN`
+/// guest kernel crashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InfrastructureFailureKind {
+    /// Failed to extract `/test/syz-result.bin` from the guest Ext3 image after PASS.
+    ResultExtraction { detail: String },
+    /// Extracted binary result failed V2 framing, identity, popcount, or HMAC checks.
+    ResultDecode { detail: String },
+    /// Serial `NILIX_SYZ_V2_PASS` slots or HMAC tag disagreed with the binary result.
+    SerialResultMismatch,
+    /// Guest executor emitted `NILIX_SYZ_V2_FAIL` (setup or protocol rejection).
+    GuestProtocolFail {
+        began: bool,
+        stage: String,
+        code: i64,
+    },
+}
+
+impl InfrastructureFailureKind {
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::ResultExtraction { .. } => "result_extraction_failure",
+            Self::ResultDecode { .. } => "result_decode_error",
+            Self::SerialResultMismatch => "serial_result_mismatch",
+            Self::GuestProtocolFail { began: false, .. } => "guest_setup_fail",
+            Self::GuestProtocolFail { began: true, .. } => "guest_protocol_fail",
+        }
+    }
+
+    pub fn classification(&self) -> String {
+        match self {
+            Self::ResultExtraction { detail } => format!("missing_or_invalid_result: {detail}"),
+            Self::ResultDecode { detail } => format!("result_protocol_violation: {detail}"),
+            Self::SerialResultMismatch => "serial_result_mismatch".to_string(),
+            Self::GuestProtocolFail { stage, code, .. } => {
+                format!("executor_failure:{stage}:{code}")
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct InfrastructureFailure {
+    pub kind: InfrastructureFailureKind,
+    pub serial_log: String,
+    pub qemu_stderr: String,
+}
+
+impl InfrastructureFailure {
+    pub fn classification(&self) -> String {
+        self.kind.classification()
+    }
+}
+
+/// Structured execution result distinguishing confirmed post-`BEGIN` guest
+/// crashes from infrastructure, transport, decoding, and guest setup failures.
+#[derive(Debug)]
+pub enum DetailedExecutionResult {
+    Success(Vec<u8>),
+    GuestCrash(CrashInfo),
+    BootFailure(CrashInfo),
+    InfrastructureFailure(InfrastructureFailure),
+    Timeout,
+    Hang,
+}
+
+impl DetailedExecutionResult {
+    fn into_legacy_result(self) -> ExecutionResult {
+        match self {
+            Self::Success(cov) => ExecutionResult::Success(cov),
+            Self::GuestCrash(info) => ExecutionResult::Crash(info),
+            Self::BootFailure(info) => ExecutionResult::BootFailure(info),
+            // Never attribute transport/extraction/protocol rejections to fuzzed syscalls as crashes.
+            Self::InfrastructureFailure(failure) => ExecutionResult::BootFailure(CrashInfo {
+                classification: failure.classification(),
+                serial_log: failure.serial_log,
+                qemu_stderr: failure.qemu_stderr,
+            }),
+            Self::Timeout => ExecutionResult::Timeout,
+            Self::Hang => ExecutionResult::Hang,
+        }
+    }
+}
+
+/// Compute a single monotonic execution deadline from `now + program_timeout`,
+/// safely clamped on overflow and capped by any remaining campaign deadline.
+pub fn compute_execution_deadline(
+    now: Instant,
+    program_timeout: Duration,
+    campaign_deadline: Option<Instant>,
+) -> Instant {
+    const MAX_CLAMP_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
+    let program_deadline = now
+        .checked_add(program_timeout)
+        .or_else(|| now.checked_add(MAX_CLAMP_DURATION))
+        .unwrap_or(now);
+    match campaign_deadline {
+        Some(cap) => program_deadline.min(cap),
+        None => program_deadline,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +262,22 @@ impl QemuExecutor {
     }
 
     pub fn execute(&self, program: &SyscallProgram) -> Result<ExecutionResult> {
+        self.execute_with_deadline(program, None)
+            .map(DetailedExecutionResult::into_legacy_result)
+    }
+
+    pub fn execute_detailed(&self, program: &SyscallProgram) -> Result<DetailedExecutionResult> {
+        self.execute_with_deadline(program, None)
+    }
+
+    pub fn execute_with_deadline(
+        &self,
+        program: &SyscallProgram,
+        campaign_deadline: Option<Instant>,
+    ) -> Result<DetailedExecutionResult> {
+        let now = Instant::now();
+        let deadline = compute_execution_deadline(now, self.timeout, campaign_deadline);
+
         let sequence = NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         if sequence == u64::MAX {
             bail!("execution sequence space exhausted");
@@ -176,9 +295,9 @@ impl QemuExecutor {
         }
         .context("failed to create per-execution temporary directory")?;
         let work_dir = temp_dir.path().to_path_buf();
-        let result = self.execute_in(&encoded, &work_dir);
+        let result = self.execute_in(&encoded, &work_dir, deadline, campaign_deadline);
         if self.artifact_dir.is_some()
-            && (self.retain_successes || !matches!(result, Ok(ExecutionResult::Success(_))))
+            && (self.retain_successes || !matches!(result, Ok(DetailedExecutionResult::Success(_))))
         {
             // Keep the raw evidence even if writing the diagnostic receipt fails.
             let _ = temp_dir.keep();
@@ -195,15 +314,34 @@ impl QemuExecutor {
         result
     }
 
-    fn execute_in(&self, encoded: &EncodedProgram, work_dir: &Path) -> Result<ExecutionResult> {
+    fn execute_in(
+        &self,
+        encoded: &EncodedProgram,
+        work_dir: &Path,
+        deadline: Instant,
+        campaign_deadline: Option<Instant>,
+    ) -> Result<DetailedExecutionResult> {
         let serial_path = work_dir.join("serial.log");
         let stderr_path = work_dir.join("qemu.stderr");
         File::create(&serial_path).context("failed to create serial log")?;
         let stderr_file = File::create(&stderr_path).context("failed to create QEMU stderr log")?;
-        let disk_path = self
+
+        if Instant::now() >= deadline {
+            return Ok(DetailedExecutionResult::Timeout);
+        }
+
+        let disk_path = match self
             .transport
-            .prepare(work_dir, &encoded.bytes)
-            .context("failed to prepare fresh syz Ext3 transport")?;
+            .prepare_until(work_dir, &encoded.bytes, deadline)
+        {
+            Ok(path) => path,
+            Err(err) if err.downcast_ref::<ExecutionDeadlineExceeded>().is_some() => {
+                return Ok(DetailedExecutionResult::Timeout);
+            }
+            Err(err) => {
+                return Err(err).context("failed to prepare fresh syz Ext3 transport");
+            }
+        };
 
         let source_esp = self
             .kernel_path
@@ -223,6 +361,10 @@ impl QemuExecutor {
         ensure_qemu_safe_path(&esp_dir)?;
         ensure_qemu_safe_path(&disk_path)?;
         ensure_qemu_safe_path(&serial_path)?;
+
+        if Instant::now() >= deadline {
+            return Ok(DetailedExecutionResult::Timeout);
+        }
 
         let args = qemu_args(
             &self.ovmf_path,
@@ -252,42 +394,60 @@ impl QemuExecutor {
             );
         }
 
-        let observation =
-            observe_execution(&mut child, &serial_path, &encoded.binding, self.timeout)?;
+        let observation = observe_execution_until(
+            &mut child,
+            &serial_path,
+            &encoded.binding,
+            deadline,
+            campaign_deadline,
+        )?;
 
         let serial_log = read_bounded_text(&serial_path, MAX_SERIAL_LOG as usize);
         let qemu_stderr = read_bounded_text(&stderr_path, MAX_DIAGNOSTIC_LOG);
 
         match observation {
             Observation::Pass(marker) => {
-                let result_bytes = match self.transport.extract_result(&disk_path, work_dir) {
+                let result_bytes = match self
+                    .transport
+                    .extract_result_until(&disk_path, work_dir, deadline)
+                {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        return Ok(ExecutionResult::Crash(CrashInfo {
-                            classification: format!("missing_or_invalid_result: {error:#}"),
-                            serial_log,
-                            qemu_stderr,
-                        }));
+                        return Ok(DetailedExecutionResult::InfrastructureFailure(
+                            InfrastructureFailure {
+                                kind: InfrastructureFailureKind::ResultExtraction {
+                                    detail: format!("{error:#}"),
+                                },
+                                serial_log,
+                                qemu_stderr,
+                            },
+                        ));
                     }
                 };
                 let decoded = match decode_result(&result_bytes, &encoded.binding) {
                     Ok(result) => result,
                     Err(error) => {
-                        return Ok(ExecutionResult::Crash(CrashInfo {
-                            classification: format!("result_protocol_violation: {error:#}"),
-                            serial_log,
-                            qemu_stderr,
-                        }));
+                        return Ok(DetailedExecutionResult::InfrastructureFailure(
+                            InfrastructureFailure {
+                                kind: InfrastructureFailureKind::ResultDecode {
+                                    detail: format!("{error:#}"),
+                                },
+                                serial_log,
+                                qemu_stderr,
+                            },
+                        ));
                     }
                 };
                 if marker.occupied_slot_count != decoded.occupied_slot_count
                     || !constant_time_eq(&marker.tag, &decoded.tag)
                 {
-                    return Ok(ExecutionResult::Crash(CrashInfo {
-                        classification: "serial_result_mismatch".to_string(),
-                        serial_log,
-                        qemu_stderr,
-                    }));
+                    return Ok(DetailedExecutionResult::InfrastructureFailure(
+                        InfrastructureFailure {
+                            kind: InfrastructureFailureKind::SerialResultMismatch,
+                            serial_log,
+                            qemu_stderr,
+                        },
+                    ));
                 }
                 // Emit semantic evidence only AFTER binary authentication and
                 // serial/binary identity matching. Coverage alone is not behavior.
@@ -300,42 +460,51 @@ impl QemuExecutor {
                         "returns": decoded.returns,
                     }))?,
                 )?;
-                Ok(ExecutionResult::Success(decoded.coverage))
+                Ok(DetailedExecutionResult::Success(decoded.coverage))
             }
-            Observation::GuestFailure { stage, code } => Ok(ExecutionResult::Crash(CrashInfo {
-                classification: format!("executor_failure:{stage}:{code}"),
-                serial_log,
-                qemu_stderr,
-            })),
-            Observation::Crash(classification) => Ok(ExecutionResult::Crash(CrashInfo {
-                classification,
-                serial_log,
-                qemu_stderr,
-            })),
-            Observation::BootFailure(classification) => {
-                Ok(ExecutionResult::BootFailure(CrashInfo {
+            Observation::GuestFailure { began, stage, code } => Ok(
+                DetailedExecutionResult::InfrastructureFailure(InfrastructureFailure {
+                    kind: InfrastructureFailureKind::GuestProtocolFail { began, stage, code },
+                    serial_log,
+                    qemu_stderr,
+                }),
+            ),
+            Observation::Crash(classification) => {
+                Ok(DetailedExecutionResult::GuestCrash(CrashInfo {
                     classification,
                     serial_log,
                     qemu_stderr,
                 }))
             }
-            Observation::Timeout { began: false } => Ok(ExecutionResult::Timeout),
-            Observation::Timeout { began: true } => Ok(ExecutionResult::Hang),
+            Observation::BootFailure(classification) => {
+                Ok(DetailedExecutionResult::BootFailure(CrashInfo {
+                    classification,
+                    serial_log,
+                    qemu_stderr,
+                }))
+            }
+            Observation::Timeout { began: false } => Ok(DetailedExecutionResult::Timeout),
+            Observation::Timeout { began: true } => Ok(DetailedExecutionResult::Hang),
         }
     }
 }
 
 fn execution_receipt(
-    result: &Result<ExecutionResult>,
+    result: &Result<DetailedExecutionResult>,
     binding: &ProgramBinding,
     work_dir: &Path,
 ) -> serde_json::Value {
     let (outcome, classification) = match result {
-        Ok(ExecutionResult::Success(_)) => ("success", String::new()),
-        Ok(ExecutionResult::Crash(info)) => ("crash", info.classification.clone()),
-        Ok(ExecutionResult::BootFailure(info)) => ("boot_failure", info.classification.clone()),
-        Ok(ExecutionResult::Timeout) => ("boot_timeout", String::new()),
-        Ok(ExecutionResult::Hang) => ("guest_hang", String::new()),
+        Ok(DetailedExecutionResult::Success(_)) => ("success", String::new()),
+        Ok(DetailedExecutionResult::GuestCrash(info)) => ("crash", info.classification.clone()),
+        Ok(DetailedExecutionResult::BootFailure(info)) => {
+            ("boot_failure", info.classification.clone())
+        }
+        Ok(DetailedExecutionResult::InfrastructureFailure(failure)) => {
+            ("infrastructure_failure", failure.classification())
+        }
+        Ok(DetailedExecutionResult::Timeout) => ("boot_timeout", String::new()),
+        Ok(DetailedExecutionResult::Hang) => ("guest_hang", String::new()),
         // An execution error is not, by itself, proof of a kernel defect.
         Err(error) => ("execution_error", format!("{error:#}")),
     };
@@ -359,10 +528,16 @@ fn execution_receipt(
 #[derive(Debug)]
 enum Observation {
     Pass(PassMarker),
-    GuestFailure { stage: String, code: i64 },
+    GuestFailure {
+        began: bool,
+        stage: String,
+        code: i64,
+    },
     Crash(String),
     BootFailure(String),
-    Timeout { began: bool },
+    Timeout {
+        began: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,6 +548,7 @@ struct PassMarker {
 
 #[derive(Debug)]
 struct FailureMarker {
+    began: bool,
     stage: String,
     code: i64,
 }
@@ -493,6 +669,7 @@ impl<'a> MarkerTracker<'a> {
             bail!("FAIL code is non-canonical");
         }
         self.failure = Some(FailureMarker {
+            began: self.began,
             stage: stage.to_string(),
             code,
         });
@@ -602,14 +779,27 @@ fn classify_fatal(bytes: &[u8]) -> Option<String> {
 
 /// Reap first, then validate the complete immutable serial log and exit status.
 /// A provisional PASS never overrides a failure during emulator shutdown.
+#[cfg(test)]
 fn observe_execution(
     child: &mut Child,
     serial_path: &Path,
     binding: &ProgramBinding,
     timeout: Duration,
 ) -> Result<Observation> {
-    let provisional = monitor_execution(child, serial_path, binding, timeout);
-    let termination = terminate_qemu(child).context("failed to stop QEMU cleanly")?;
+    let deadline = compute_execution_deadline(Instant::now(), timeout, None);
+    observe_execution_until(child, serial_path, binding, deadline, None)
+}
+
+fn observe_execution_until(
+    child: &mut Child,
+    serial_path: &Path,
+    binding: &ProgramBinding,
+    deadline: Instant,
+    campaign_deadline: Option<Instant>,
+) -> Result<Observation> {
+    let provisional = monitor_execution_until(child, serial_path, binding, deadline);
+    let termination =
+        terminate_qemu(child, campaign_deadline).context("failed to stop QEMU cleanly")?;
     let provisional = provisional?;
     let mut final_serial = SerialMonitor::open(serial_path, binding)?;
     final_serial
@@ -629,6 +819,7 @@ fn observe_execution(
     }
     if let Some(failure) = final_serial.tracker.failure {
         return Ok(Observation::GuestFailure {
+            began: failure.began,
             stage: failure.stage,
             code: failure.code,
         });
@@ -671,19 +862,19 @@ fn classify_observed_crash(reason: String, began: bool) -> Observation {
     }
 }
 
-fn monitor_execution(
+fn monitor_execution_until(
     child: &mut Child,
     serial_path: &Path,
     binding: &ProgramBinding,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Observation> {
-    let start = Instant::now();
     let mut serial = SerialMonitor::open(serial_path, binding)?;
     loop {
         serial.poll().context("invalid serial protocol")?;
 
         if let Some(failure) = serial.tracker.failure.take() {
             return Ok(Observation::GuestFailure {
+                began: failure.began,
                 stage: failure.stage,
                 code: failure.code,
             });
@@ -693,13 +884,13 @@ fn monitor_execution(
         }
         if let Some(pass) = serial.tracker.pass.clone() {
             // Wait for PID 1 teardown (`CI-EXIT`) so kernel `invoke_vfs_shutdown_sync()`
-            // finishes flushing and checkpointing before QEMU receives SIGTERM.
-            // Cap the remaining duration before adding to Instant::now() so huge
-            // CLI timeouts (e.g. u64::MAX seconds) can never overflow Instant.
-            let exit_wait = timeout
-                .saturating_sub(start.elapsed())
+            // finishes flushing and checkpointing before QEMU receives SIGTERM,
+            // capped strictly by the shared execution/campaign deadline.
+            let now = Instant::now();
+            let exit_wait = deadline
+                .saturating_duration_since(now)
                 .min(PASS_EXIT_WAIT_TIME);
-            let exit_deadline = Instant::now() + exit_wait;
+            let exit_deadline = now + exit_wait;
             let mut exited_cleanly = false;
             loop {
                 if serial.tracker.failure.is_some() {
@@ -749,7 +940,12 @@ fn monitor_execution(
                     .context("invalid serial protocol after PASS")?;
             }
             if !exited_cleanly {
-                std::thread::sleep(PASS_SETTLE_TIME);
+                let settle = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(PASS_SETTLE_TIME);
+                if !settle.is_zero() {
+                    std::thread::sleep(settle);
+                }
                 serial
                     .poll()
                     .context("invalid serial protocol after PASS")?;
@@ -787,6 +983,7 @@ fn monitor_execution(
             }
             if let Some(failure) = serial.tracker.failure.take() {
                 return Ok(Observation::GuestFailure {
+                    began: failure.began,
                     stage: failure.stage,
                     code: failure.code,
                 });
@@ -799,12 +996,13 @@ fn monitor_execution(
                 serial.tracker.began,
             )));
         }
-        if start.elapsed() >= timeout {
+        let now = Instant::now();
+        if now >= deadline {
             return Ok(Observation::Timeout {
                 began: serial.tracker.began,
             });
         }
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(POLL_INTERVAL.min(deadline - now));
     }
 }
 
@@ -832,7 +1030,7 @@ impl Termination {
     }
 }
 
-fn terminate_qemu(child: &mut Child) -> Result<Termination> {
+fn terminate_qemu(child: &mut Child, campaign_deadline: Option<Instant>) -> Result<Termination> {
     if let Some(status) = child.try_wait()? {
         return Ok(Termination {
             status,
@@ -842,6 +1040,7 @@ fn terminate_qemu(child: &mut Child) -> Result<Termination> {
     }
     #[cfg(not(unix))]
     {
+        let _ = campaign_deadline;
         child.kill().context("failed to terminate QEMU")?;
         let status = child.wait().context("failed to reap QEMU")?;
         Ok(Termination {
@@ -855,8 +1054,12 @@ fn terminate_qemu(child: &mut Child) -> Result<Termination> {
     {
         let pid = Pid::from_raw(i32::try_from(child.id()).context("QEMU PID exceeds i32")?);
         let term_sent = kill(pid, Signal::SIGTERM).is_ok();
-        let deadline = Instant::now() + TERM_GRACE;
-        while Instant::now() < deadline {
+        let default_grace = Instant::now() + TERM_GRACE;
+        let grace_deadline = match campaign_deadline {
+            Some(cap) => default_grace.min(cap),
+            None => default_grace,
+        };
+        while Instant::now() < grace_deadline {
             if let Some(status) = child.try_wait()? {
                 return Ok(Termination {
                     status,
@@ -864,7 +1067,18 @@ fn terminate_qemu(child: &mut Child) -> Result<Termination> {
                     kill_sent: false,
                 });
             }
-            std::thread::sleep(POLL_INTERVAL);
+            let now = Instant::now();
+            if now >= grace_deadline {
+                break;
+            }
+            std::thread::sleep(POLL_INTERVAL.min(grace_deadline - now));
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(Termination {
+                status,
+                term_sent,
+                kill_sent: false,
+            });
         }
         let kill_sent = kill(pid, Signal::SIGKILL).is_ok();
         let status = child.wait().context("failed to reap QEMU after SIGKILL")?;
@@ -1293,7 +1507,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(2);
             while !std::fs::read_to_string(&serial).unwrap().contains("READY") {
                 if Instant::now() >= deadline {
-                    let _ = terminate_qemu(&mut child);
+                    let _ = terminate_qemu(&mut child, None);
                     panic!("fixture failed to install TERM trap");
                 }
                 std::thread::sleep(POLL_INTERVAL);
@@ -1328,7 +1542,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !std::fs::read_to_string(&serial).unwrap().contains("READY") {
             if Instant::now() >= deadline {
-                let _ = terminate_qemu(&mut child);
+                let _ = terminate_qemu(&mut child, None);
                 panic!("fixture failed to install TERM trap");
             }
             std::thread::sleep(POLL_INTERVAL);
@@ -1613,5 +1827,249 @@ mod tests {
                 .unwrap();
         assert!(child.try_wait().unwrap().is_some());
         assert!(matches!(result, Observation::Pass(_)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detailed_execution_separates_infra_failures_from_post_begin_crashes_and_caps_deadline() {
+        use crate::protocol::{decode_program, encode_result_for_test, KCOV_BITMAP_SIZE};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tools_ok = ["mke2fs", "debugfs", "e2fsck"].into_iter().all(|tool| {
+            Command::new(tool)
+                .arg("-V")
+                .output()
+                .map(|o| o.status.success() || !o.stderr.is_empty())
+                .unwrap_or(false)
+        });
+        if !tools_ok {
+            return;
+        }
+
+        let temp = tempfile::Builder::new()
+            .prefix("nilix-syz-exec-cat-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let esp = temp.path().join("esp-syz");
+        std::fs::create_dir_all(esp.join("EFI/BOOT")).unwrap();
+        let kernel = esp.join("kernel.elf");
+        std::fs::write(&kernel, b"kernel").unwrap();
+        std::fs::write(esp.join("EFI/BOOT/BOOTX64.EFI"), b"bootloader").unwrap();
+        let ovmf = temp.path().join("OVMF.fd");
+        std::fs::write(&ovmf, b"ovmf").unwrap();
+
+        let program = SyscallProgram {
+            syscalls: vec![Syscall {
+                number: SYS_GETPID,
+                args: vec![],
+            }],
+        };
+
+        // Helper that writes a mock QEMU script dumping `/test/syz-program.bin` via debugfs
+        // so it can emit authenticated BEGIN/PASS/FAIL markers for the exact run identity!
+        let make_executor = |name: &str, script_body: &str, timeout_secs: u64| -> QemuExecutor {
+            let script = temp.path().join(name);
+            std::fs::write(&script, script_body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            QemuExecutor::new(
+                &script,
+                &kernel,
+                Some(&ovmf),
+                timeout_secs,
+                16,
+                Ext3Tools::default(),
+            )
+            .unwrap()
+        };
+
+        // Common shell preamble to extract disk path and serial path from QEMU argv
+        // and read the host-staged `syz-program.host.bin` next to `syz-disk.img`.
+        let preamble = r#"#!/bin/sh
+set -eu
+disk=""
+serial=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        if=none,file=*,format=raw,id=syzdisk*)
+            disk="${1#if=none,file=}"
+            disk="${disk%%,*}"
+            ;;
+        file:*)
+            serial="${1#file:}"
+            ;;
+    esac
+    shift
+done
+work_dir="$(dirname "$disk")"
+prog="$work_dir/syz-program.host.bin"
+seq_hex="$(od -An -tx1 -j32 -N8 "$prog" | tr -d ' \n' | awk '{for(i=15;i>=1;i-=2) printf "%s", substr($0,i,2)}')"
+run_hex="$(od -An -tx1 -j40 -N16 "$prog" | tr -d ' \n')"
+prog_hex="$(od -An -tx1 -j88 -N32 "$prog" | tr -d ' \n')"
+"#;
+
+        // 1. Missing result file after valid BEGIN + PASS + CI-EXIT -> ResultExtraction (NOT GuestCrash).
+        let missing_result_exec = make_executor(
+            "qemu-missing-result.sh",
+            &format!(
+                "{preamble}\n\
+                 printf 'NILIX_SYZ_V2_BEGIN seq=%s run=%s program=%s\\n' \"$seq_hex\" \"$run_hex\" \"$prog_hex\" >> \"$serial\"\n\
+                 printf 'NILIX_SYZ_V2_PASS seq=%s run=%s program=%s slots=0 tag=%s\\n' \"$seq_hex\" \"$run_hex\" \"$prog_hex\" \"{}\" >> \"$serial\"\n\
+                 printf 'CI-EXIT pid=1 code=0 stage=teardown-complete\\n' >> \"$serial\"\n",
+                "11".repeat(32)
+            ),
+            5,
+        );
+        let res1 = missing_result_exec.execute_detailed(&program).unwrap();
+        assert!(
+            matches!(
+                res1,
+                DetailedExecutionResult::InfrastructureFailure(InfrastructureFailure {
+                    kind: InfrastructureFailureKind::ResultExtraction { .. },
+                    ..
+                })
+            ),
+            "missing result must be ResultExtraction, got {res1:?}"
+        );
+
+        // 2. Corrupt result file after valid BEGIN + PASS + CI-EXIT -> ResultDecode (NOT GuestCrash).
+        let corrupt_result_exec = make_executor(
+            "qemu-corrupt-result.sh",
+            &format!(
+                "{preamble}\n\
+                 printf 'corrupt-bytes' > \"$work_dir/bad.bin\"\n\
+                 debugfs -w -R \"write $work_dir/bad.bin /test/syz-result.bin\" \"$disk\" >/dev/null 2>&1\n\
+                 printf 'NILIX_SYZ_V2_BEGIN seq=%s run=%s program=%s\\n' \"$seq_hex\" \"$run_hex\" \"$prog_hex\" >> \"$serial\"\n\
+                 printf 'NILIX_SYZ_V2_PASS seq=%s run=%s program=%s slots=0 tag=%s\\n' \"$seq_hex\" \"$run_hex\" \"$prog_hex\" \"{}\" >> \"$serial\"\n\
+                 printf 'CI-EXIT pid=1 code=0 stage=teardown-complete\\n' >> \"$serial\"\n",
+                "22".repeat(32)
+            ),
+            5,
+        );
+        let res2 = corrupt_result_exec.execute_detailed(&program).unwrap();
+        assert!(
+            matches!(
+                res2,
+                DetailedExecutionResult::InfrastructureFailure(InfrastructureFailure {
+                    kind: InfrastructureFailureKind::ResultDecode { .. },
+                    ..
+                })
+            ),
+            "corrupt result must be ResultDecode, got {res2:?}"
+        );
+
+        // 3. Guest FAIL protocol rejection -> GuestProtocolFail (NOT GuestCrash).
+        let guest_fail_exec = make_executor(
+            "qemu-guest-fail.sh",
+            &format!(
+                "{preamble}\n\
+                 printf 'NILIX_SYZ_V2_BEGIN seq=%s run=%s program=%s\\n' \"$seq_hex\" \"$run_hex\" \"$prog_hex\" >> \"$serial\"\n\
+                 printf 'NILIX_SYZ_V2_FAIL seq=%s run=%s program=%s stage=kcov_init code=-16\\n' \"$seq_hex\" \"$run_hex\" \"$prog_hex\" >> \"$serial\"\n"
+            ),
+            5,
+        );
+        let res3 = guest_fail_exec.execute_detailed(&program).unwrap();
+        assert!(
+            matches!(
+                res3,
+                DetailedExecutionResult::InfrastructureFailure(InfrastructureFailure {
+                    kind: InfrastructureFailureKind::GuestProtocolFail {
+                        began: true,
+                        ref stage,
+                        code: -16,
+                    },
+                    ..
+                }) if stage == "kcov_init"
+            ),
+            "NILIX_SYZ_V2_FAIL must be GuestProtocolFail, got {res3:?}"
+        );
+
+        // 4. Serial/result mismatch: write a genuinely valid HMAC-authenticated result file,
+        // but emit a different tag in NILIX_SYZ_V2_PASS -> SerialResultMismatch (NOT GuestCrash).
+        if Command::new("python3").arg("--version").output().is_ok() {
+            let mismatch_exec = make_executor(
+                "qemu-serial-mismatch.sh",
+                &format!(
+                    "{preamble}\n\
+                     python3 - \"$prog\" \"$work_dir/valid-res.bin\" <<'PY'\n\
+import hashlib, hmac, struct, sys\n\
+prog = open(sys.argv[1], 'rb').read()\n\
+seq = struct.unpack_from('<Q', prog, 32)[0]\n\
+run_id = prog[40:56]\n\
+auth_key = prog[56:88]\n\
+digest = prog[88:120]\n\
+total = 128 + 8 + 4096 + 32\n\
+buf = bytearray(total)\n\
+buf[:8] = b'NLSYZRS\\x00'\n\
+struct.pack_into('<HH11IQ', buf, 8, 2, 128, total, 0, 0, 1, 1, 4096, 0, 128, 136, 4232, 0, seq)\n\
+buf[64:80] = run_id\n\
+buf[80:112] = digest\n\
+struct.pack_into('<q', buf, 128, 1)\n\
+tag = hmac.new(auth_key, b'NILIX-SYZ-RESULT-V2' + bytes(buf[:4232]), hashlib.sha256).digest()\n\
+buf[4232:] = tag\n\
+open(sys.argv[2], 'wb').write(buf)\n\
+PY\n\
+                     debugfs -w -R \"write $work_dir/valid-res.bin /test/syz-result.bin\" \"$disk\" >/dev/null 2>&1\n\
+                     printf 'NILIX_SYZ_V2_BEGIN seq=%s run=%s program=%s\\n' \"$seq_hex\" \"$run_hex\" \"$prog_hex\" >> \"$serial\"\n\
+                     printf 'NILIX_SYZ_V2_PASS seq=%s run=%s program=%s slots=0 tag=%s\\n' \"$seq_hex\" \"$run_hex\" \"$prog_hex\" \"{}\" >> \"$serial\"\n\
+                     printf 'CI-EXIT pid=1 code=0 stage=teardown-complete\\n' >> \"$serial\"\n",
+                    "ff".repeat(32)
+                ),
+                5,
+            );
+            let res4 = mismatch_exec.execute_detailed(&program).unwrap();
+            assert!(
+                matches!(
+                    res4,
+                    DetailedExecutionResult::InfrastructureFailure(InfrastructureFailure {
+                        kind: InfrastructureFailureKind::SerialResultMismatch,
+                        ..
+                    })
+                ),
+                "mismatched PASS tag against valid binary result must be SerialResultMismatch, got {res4:?}"
+            );
+        }
+        {
+            let encoded = encode_program(&program, &ExecutionIdentity::random(99)).unwrap();
+            let decoded_prog = decode_program(&encoded.bytes).unwrap();
+            let valid_result =
+                encode_result_for_test(&decoded_prog.binding, &[42], &vec![0u8; KCOV_BITMAP_SIZE])
+                    .unwrap();
+            let decoded_res = decode_result(&valid_result, &encoded.binding).unwrap();
+            assert_eq!(decoded_res.returns, vec![42]);
+        }
+
+        // 5. Confirmed post-BEGIN KERNEL PANIC -> GuestCrash!
+        let crash_exec = make_executor(
+            "qemu-post-begin-crash.sh",
+            &format!(
+                "{preamble}\n\
+                 printf 'NILIX_SYZ_V2_BEGIN seq=%s run=%s program=%s\\nKERNEL PANIC\\n' \"$seq_hex\" \"$run_hex\" \"$prog_hex\" >> \"$serial\"\n"
+            ),
+            5,
+        );
+        let res5 = crash_exec.execute_detailed(&program).unwrap();
+        assert!(
+            matches!(
+                res5,
+                DetailedExecutionResult::GuestCrash(ref info) if info.classification == "kernel_panic"
+            ),
+            "post-BEGIN panic must remain GuestCrash, got {res5:?}"
+        );
+
+        // 6. Campaign deadline caps execution across disk prep + QEMU boot/shutdown.
+        let slow_exec = make_executor("qemu-slow.sh", "#!/bin/sh\nexec sleep 30\n", 30);
+        let start = Instant::now();
+        let capped = slow_exec
+            .execute_with_deadline(&program, Some(start + Duration::from_millis(120)))
+            .unwrap();
+        assert!(
+            matches!(capped, DetailedExecutionResult::Timeout),
+            "expected capped Timeout, got {capped:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "campaign deadline did not cap per-program timeout ({:?})",
+            start.elapsed()
+        );
     }
 }

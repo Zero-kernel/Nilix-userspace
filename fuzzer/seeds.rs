@@ -1,11 +1,9 @@
 // Seed corpus for coverage-guided fuzzing
 // Phase 4: Hand-crafted test cases to bootstrap fuzzer
 
-#![no_std]
-
 extern crate alloc;
-use alloc::vec::Vec;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use super::corpus::Syscall;
 

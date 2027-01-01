@@ -566,7 +566,7 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) -> Result<()> {
 }
 
 #[cfg(test)]
-fn encode_result_for_test(
+pub(crate) fn encode_result_for_test(
     binding: &ProgramBinding,
     returns: &[i64],
     coverage: &[u8],

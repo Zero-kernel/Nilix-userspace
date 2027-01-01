@@ -1,8 +1,6 @@
 // Mutator engine for coverage-guided fuzzing
 // Phase 4: Implements multiple mutation strategies
 
-#![no_std]
-
 extern crate alloc;
 use alloc::vec::Vec;
 
@@ -13,18 +11,18 @@ const INTERESTING_VALUES: &[u64] = &[
     0,
     1,
     u64::MAX,
-    0x7fffffff,          // i32::MAX
-    0x80000000,          // i32::MIN as u32
-    0xffffffff,          // u32::MAX
-    0x100000000,         // u32::MAX + 1
-    4096,                // Page size
+    0x7fffffff,  // i32::MAX
+    0x80000000,  // i32::MIN as u32
+    0xffffffff,  // u32::MAX
+    0x100000000, // u32::MAX + 1
+    4096,        // Page size
     8192,
     16384,
     65536,
-    0x7fff,              // i16::MAX
-    0x8000,              // i16::MIN as u16
-    0xff,                // u8::MAX
-    0x100,               // u8::MAX + 1
+    0x7fff, // i16::MAX
+    0x8000, // i16::MIN as u16
+    0xff,   // u8::MAX
+    0x100,  // u8::MAX + 1
 ];
 
 /// Mutation strategy
@@ -115,7 +113,7 @@ impl Mutator {
 
         let syscall_idx = (self.rand() as usize) % sequence.len();
         let arg_idx = (self.rand() as usize) % 6;
-        let delta = ((self.rand() % 35) as i64) - 17;  // [-17, +17]
+        let delta = ((self.rand() % 35) as i64) - 17; // [-17, +17]
 
         sequence[syscall_idx].args[arg_idx] =
             sequence[syscall_idx].args[arg_idx].wrapping_add(delta as u64);
@@ -217,7 +215,7 @@ impl Mutator {
             2 => {
                 // open(path, flags, mode)
                 let path = 0x2000 + (self.rand() % 0x1000);
-                let flags = self.rand() % 4;  // O_RDONLY, O_WRONLY, O_RDWR
+                let flags = self.rand() % 4; // O_RDONLY, O_WRONLY, O_RDWR
                 [path, flags, 0, 0, 0, 0]
             }
             12 => {
@@ -226,9 +224,9 @@ impl Mutator {
             }
             9 => {
                 // mmap(addr, len, prot, flags, fd, offset)
-                let len = 4096 << ((self.rand() % 4) as usize);  // 4K, 8K, 16K, 32K
-                let prot = 1;  // PROT_READ only (safe)
-                let flags = 0x22;  // MAP_PRIVATE | MAP_ANONYMOUS
+                let len = 4096 << ((self.rand() % 4) as usize); // 4K, 8K, 16K, 32K
+                let prot = 1; // PROT_READ only (safe)
+                let flags = 0x22; // MAP_PRIVATE | MAP_ANONYMOUS
                 [0, len, prot, flags, u64::MAX, 0]
             }
             _ => {

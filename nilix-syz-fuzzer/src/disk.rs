@@ -1,10 +1,15 @@
 use anyhow::{bail, Context, Result};
+#[cfg(unix)]
+use nix::sys::signal::{kill, Signal};
+#[cfg(unix)]
+use nix::unistd::Pid;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::program::MAX_SYSCALLS;
 use crate::protocol::{KCOV_BITMAP_SIZE, MAX_PROGRAM_SIZE, RESULT_HEADER_SIZE, RESULT_TAG_SIZE};
@@ -12,15 +17,24 @@ use crate::protocol::{KCOV_BITMAP_SIZE, MAX_PROGRAM_SIZE, RESULT_HEADER_SIZE, RE
 const PROGRAM_GUEST_PATH: &str = "/test/syz-program.bin";
 const RESULT_GUEST_PATH: &str = "/test/syz-result.bin";
 /// Empty probe file the kernel's optional R180-6 JBD2 write self-test opens at
-/// `/mnt/test/alloc.bin` (see kernel/src/integration_test.rs). The production
-/// `ensure-ext3-image` Makefile fixture creates it; inject an empty copy here so
-/// the fuzz disk satisfies the probe and the self-test exercises the real JBD2
-/// allocation/commit path instead of skipping it.
+/// `/mnt/test/alloc.bin` (see kernel/src/integration_test.rs).
 const ALLOC_PROBE_GUEST_PATH: &str = "/test/alloc.bin";
 const MIN_DISK_MIB: u64 = 16;
 const MAX_DISK_MIB: u64 = 1024;
 const MAX_RESULT_SIZE: usize =
     RESULT_HEADER_SIZE + MAX_SYSCALLS * 8 + KCOV_BITMAP_SIZE + RESULT_TAG_SIZE;
+const DEFAULT_DISK_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+const TOOL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_STDERR_TAIL: usize = 4096;
+
+/// Typed deadline error returned when a host Ext3 subprocess exceeds the shared
+/// per-execution or campaign monotonic deadline.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("execution deadline exceeded while running {} to {action}", tool.display())]
+pub struct ExecutionDeadlineExceeded {
+    pub tool: PathBuf,
+    pub action: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct Ext3Tools {
@@ -45,6 +59,11 @@ pub struct Ext3Transport {
     disk_mib: u64,
 }
 
+struct ToolOutput {
+    status: ExitStatus,
+    stderr_tail: String,
+}
+
 impl Ext3Transport {
     pub fn new(tools: Ext3Tools, disk_mib: u64) -> Result<Self> {
         if !(MIN_DISK_MIB..=MAX_DISK_MIB).contains(&disk_mib) {
@@ -54,6 +73,19 @@ impl Ext3Transport {
     }
 
     pub fn prepare(&self, work_dir: &Path, program: &[u8]) -> Result<PathBuf> {
+        self.prepare_until(
+            work_dir,
+            program,
+            Instant::now() + DEFAULT_DISK_TOOL_TIMEOUT,
+        )
+    }
+
+    pub fn prepare_until(
+        &self,
+        work_dir: &Path,
+        program: &[u8],
+        deadline: Instant,
+    ) -> Result<PathBuf> {
         if program.is_empty() || program.len() > MAX_PROGRAM_SIZE {
             bail!("program file size is outside the strict transport bound");
         }
@@ -78,38 +110,42 @@ impl Ext3Transport {
         disk.sync_all().context("failed to sync fresh image file")?;
 
         write_new_file(&program_path, program)?;
-        // Empty probe file for the kernel's R180-6 JBD2 write self-test.
         write_new_file(&alloc_path, &[])?;
 
-        run_checked(
+        run_checked_until(
             &self.tools.mke2fs,
             &mke2fs_args(&disk_path),
             "create fresh Ext3 image",
+            deadline,
         )?;
-        run_checked(
+        run_checked_until(
             &self.tools.debugfs,
             &debugfs_args(&disk_path, true, "mkdir /test"),
             "create /test in Ext3 image",
+            deadline,
         )?;
         let inject = format!("write {} {PROGRAM_GUEST_PATH}", utf8_path(&program_path)?);
-        run_checked(
+        run_checked_until(
             &self.tools.debugfs,
             &debugfs_args(&disk_path, true, &inject),
             "inject syz program into Ext3 image",
+            deadline,
         )?;
         let inject_alloc = format!("write {} {ALLOC_PROBE_GUEST_PATH}", utf8_path(&alloc_path)?);
-        run_checked(
+        run_checked_until(
             &self.tools.debugfs,
             &debugfs_args(&disk_path, true, &inject_alloc),
             "inject R180-6 alloc probe into Ext3 image",
+            deadline,
         )?;
-        self.repair_image(&disk_path)?;
+        self.repair_image_until(&disk_path, deadline)?;
 
         let dump = format!("dump -p {PROGRAM_GUEST_PATH} {}", utf8_path(&verify_path)?);
-        run_checked(
+        run_checked_until(
             &self.tools.debugfs,
             &debugfs_args(&disk_path, false, &dump),
             "verify injected syz program",
+            deadline,
         )?;
         let verified =
             std::fs::read(&verify_path).context("failed to read program verification dump")?;
@@ -121,13 +157,21 @@ impl Ext3Transport {
     }
 
     pub fn extract_result(&self, disk_path: &Path, work_dir: &Path) -> Result<Vec<u8>> {
+        self.extract_result_until(
+            disk_path,
+            work_dir,
+            Instant::now() + DEFAULT_DISK_TOOL_TIMEOUT,
+        )
+    }
+
+    pub fn extract_result_until(
+        &self,
+        disk_path: &Path,
+        work_dir: &Path,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
         ensure_debugfs_safe_path(disk_path)?;
         ensure_debugfs_safe_path(work_dir)?;
-        // QEMU has been stopped and reaped by the caller after the guest
-        // checkpoints via syncfs() before PASS and completes PID 1 teardown
-        // (CI-EXIT). Linux e2fsck cannot replay our private JBD2 feature;
-        // preserve the guest disk and read its committed result without
-        // attempting a repair or claiming filesystem health.
         let disk_before = image_sha256(disk_path)?;
 
         let output_path = work_dir.join("syz-result.host.bin");
@@ -136,10 +180,11 @@ impl Ext3Transport {
             bail!("result extraction output already exists");
         }
         let dump = format!("dump -p {RESULT_GUEST_PATH} {}", utf8_path(&output_path)?);
-        let extraction = run_checked(
+        let extraction = run_checked_until(
             &self.tools.debugfs,
             &debugfs_args(disk_path, false, &dump),
             "extract authenticated syz result",
+            deadline,
         );
         let disk_after = image_sha256(disk_path)?;
         write_new_file(
@@ -167,18 +212,16 @@ impl Ext3Transport {
         std::fs::read(&output_path).context("failed to read extracted syz result")
     }
 
-    fn repair_image(&self, disk_path: &Path) -> Result<()> {
-        let output = run(
+    fn repair_image_until(&self, disk_path: &Path, deadline: Instant) -> Result<()> {
+        let output = run_until(
             &self.tools.e2fsck,
             &e2fsck_args(disk_path),
             "check Ext3 image",
+            deadline,
         )?;
         match output.status.code() {
             Some(0 | 1) => Ok(()),
-            code => bail!(
-                "e2fsck failed with status {code:?}: {}",
-                bounded_stderr(&output)
-            ),
+            code => bail!("e2fsck failed with status {code:?}: {}", output.stderr_tail),
         }
     }
 }
@@ -259,34 +302,112 @@ fn e2fsck_args(image: &Path) -> Vec<OsString> {
     vec![OsString::from("-pf"), image.as_os_str().to_owned()]
 }
 
-fn run_checked(command: &Path, args: &[OsString], action: &str) -> Result<Output> {
-    let output = run(command, args, action)?;
+fn run_checked_until(
+    command: &Path,
+    args: &[OsString],
+    action: &str,
+    deadline: Instant,
+) -> Result<ToolOutput> {
+    let output = run_until(command, args, action, deadline)?;
     if !output.status.success() {
         bail!(
             "failed to {action}; {} exited with {:?}: {}",
             command.display(),
             output.status.code(),
-            bounded_stderr(&output)
+            output.stderr_tail
         );
     }
     Ok(output)
 }
 
-fn run(command: &Path, args: &[OsString], action: &str) -> Result<Output> {
-    Command::new(command)
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to execute {} to {action}", command.display()))
+fn run_until(
+    command: &Path,
+    args: &[OsString],
+    action: &str,
+    deadline: Instant,
+) -> Result<ToolOutput> {
+    if Instant::now() >= deadline {
+        return Err(ExecutionDeadlineExceeded {
+            tool: command.to_path_buf(),
+            action: action.to_string(),
+        }
+        .into());
+    }
+
+    let mut stderr_file =
+        tempfile::tempfile().context("failed to create temporary stderr capture file")?;
+    let stderr_writer = stderr_file
+        .try_clone()
+        .context("failed to clone stderr capture handle")?;
+
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_writer));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to execute {} to {action}", command.display()))?;
+
+    loop {
+        if let Some(status) = child.try_wait().with_context(|| {
+            format!("failed while waiting for {} to {action}", command.display())
+        })? {
+            let stderr_tail = read_stderr_tail(&mut stderr_file);
+            return Ok(ToolOutput {
+                status,
+                stderr_tail,
+            });
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            kill_and_reap_tool(&mut child);
+            return Err(ExecutionDeadlineExceeded {
+                tool: command.to_path_buf(),
+                action: action.to_string(),
+            }
+            .into());
+        }
+
+        std::thread::sleep(TOOL_POLL_INTERVAL.min(deadline - now));
+    }
 }
 
-fn bounded_stderr(output: &Output) -> String {
-    const MAX: usize = 4096;
-    let slice = if output.stderr.len() > MAX {
-        &output.stderr[output.stderr.len() - MAX..]
-    } else {
-        &output.stderr
+fn kill_and_reap_tool(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(raw_pid) = i32::try_from(child.id()) {
+            let _ = kill(Pid::from_raw(-raw_pid), Signal::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn read_stderr_tail(file: &mut std::fs::File) -> String {
+    let Ok(length) = file.metadata().map(|m| m.len()) else {
+        return String::new();
     };
-    String::from_utf8_lossy(slice).trim().to_string()
+    let start = length.saturating_sub(MAX_STDERR_TAIL as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity(length.saturating_sub(start) as usize);
+    if file
+        .take(MAX_STDERR_TAIL as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).trim().to_string()
 }
 
 #[cfg(test)]
@@ -340,6 +461,72 @@ mod tests {
         assert!(Ext3Transport::new(tools, MAX_DISK_MIB + 1).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn prepare_and_extract_kill_hung_disk_tools_at_shared_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::Builder::new()
+            .prefix("nilix-syz-deadline-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sleeper = temp.path().join("hung-tool.sh");
+        std::fs::write(&sleeper, b"#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let transport = Ext3Transport::new(
+            Ext3Tools {
+                mke2fs: sleeper.clone(),
+                debugfs: sleeper.clone(),
+                e2fsck: sleeper,
+            },
+            MIN_DISK_MIB,
+        )
+        .unwrap();
+
+        let prep_dir = temp.path().join("prep");
+        std::fs::create_dir_all(&prep_dir).unwrap();
+        let start = Instant::now();
+        let err = transport
+            .prepare_until(
+                &prep_dir,
+                b"program-bytes",
+                start + Duration::from_millis(80),
+            )
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<ExecutionDeadlineExceeded>().is_some(),
+            "expected ExecutionDeadlineExceeded, got {err:#}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "hung mke2fs was not killed promptly"
+        );
+
+        let extract_dir = temp.path().join("extract");
+        std::fs::create_dir_all(&extract_dir).unwrap();
+        let fake_disk = extract_dir.join("disk.img");
+        std::fs::write(&fake_disk, b"fake-disk-bytes").unwrap();
+        let extract_start = Instant::now();
+        let extract_err = transport
+            .extract_result_until(
+                &fake_disk,
+                &extract_dir,
+                extract_start + Duration::from_millis(80),
+            )
+            .unwrap_err();
+        assert!(
+            extract_err
+                .downcast_ref::<ExecutionDeadlineExceeded>()
+                .is_some(),
+            "expected ExecutionDeadlineExceeded on extract, got {extract_err:#}"
+        );
+        assert!(
+            extract_start.elapsed() < Duration::from_secs(3),
+            "hung debugfs was not killed promptly"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn real_ext3_round_trip_when_e2fsprogs_is_available() {
@@ -357,7 +544,7 @@ mod tests {
         let result = b"guest-result-to-be-authenticated-by-executor";
         let guest_output = temp.path().join("guest-output.bin");
         write_new_file(&guest_output, result).unwrap();
-        run_checked(
+        run_checked_until(
             &transport.tools.debugfs,
             &debugfs_args(
                 &image,
@@ -368,6 +555,7 @@ mod tests {
                 ),
             ),
             "simulate guest result",
+            Instant::now() + DEFAULT_DISK_TOOL_TIMEOUT,
         )
         .unwrap();
         let before = image_sha256(&image).unwrap();
@@ -386,7 +574,6 @@ mod tests {
             result
         );
         assert_eq!(image_sha256(&image).unwrap(), before);
-        // A repeated extraction must not accept a stale host result file.
         assert!(read_only_transport
             .extract_result(&image, temp.path())
             .is_err());
