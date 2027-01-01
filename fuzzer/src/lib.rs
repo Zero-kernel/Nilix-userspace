@@ -1,11 +1,17 @@
 //! Shared, host-testable pieces of the Nilix fuzzing pipeline.
 //!
-//! The guest Phase-3 executor remains a standalone binary, but the crash
-//! triage implementation is intentionally exported here so its byte-oriented
-//! API is compiled in every normal Cargo build.  This prevents the old
-//! Phase-7 scaffold from drifting against the live corpus/executor types.
+//! Exposes the byte-oriented crash triage module alongside the sequence
+//! minimizer and stateful coverage collector so every active host-testable
+//! module and unit test in `fuzzer/` is compiled and exercised by normal Cargo
+//! test and clippy builds.
 
 extern crate alloc;
 
 #[path = "../crash_triage.rs"]
 pub mod crash_triage;
+
+#[path = "../minimizer.rs"]
+pub mod minimizer;
+
+#[path = "../stateful_coverage.rs"]
+pub mod stateful_coverage;

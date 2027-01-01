@@ -2,10 +2,12 @@ use std::time::{Duration, Instant};
 
 pub struct FuzzStats {
     pub iterations: u64,
+    pub completed_executions: u64,
     pub successes: u64,
     pub crashes: u64,
     pub timeouts: u64,
     pub hangs: u64,
+    pub infrastructure_failures: u64,
     pub errors: u64,
     pub new_coverage: u64,
     start_time: Instant,
@@ -17,10 +19,12 @@ impl FuzzStats {
         let now = Instant::now();
         Self {
             iterations: 0,
+            completed_executions: 0,
             successes: 0,
             crashes: 0,
             timeouts: 0,
             hangs: 0,
+            infrastructure_failures: 0,
             errors: 0,
             new_coverage: 0,
             start_time: now,
@@ -30,14 +34,20 @@ impl FuzzStats {
 
     pub fn print_progress(&mut self) {
         let elapsed = self.start_time.elapsed();
-        let exec_per_sec = self.iterations as f64 / elapsed.as_secs_f64();
+        let exec_per_sec = if elapsed.as_secs_f64() > 0.0 {
+            self.iterations as f64 / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
 
         println!(
-            "[{:>6}s] iters={:<8} exec/s={:<6.1} crashes={:<4} errors={:<4} new_cov={:<6} success={:<6} timeout={:<4}",
+            "[{:>6}s] iters={:<8} completed={:<6} exec/s={:<6.1} crashes={:<4} infra_err={:<4} errors={:<4} new_cov={:<6} success={:<6} timeout={:<4}",
             elapsed.as_secs(),
             self.iterations,
+            self.completed_executions,
             exec_per_sec,
             self.crashes,
+            self.infrastructure_failures,
             self.errors,
             self.new_coverage,
             self.successes,
@@ -49,18 +59,22 @@ impl FuzzStats {
 
     pub fn print_final(&self) {
         let elapsed = self.start_time.elapsed();
-        println!("Total iterations: {}", self.iterations);
-        println!("Successes:        {}", self.successes);
-        println!("Crashes:          {}", self.crashes);
-        println!("Timeouts:         {}", self.timeouts);
-        println!("Hangs:            {}", self.hangs);
-        println!("Errors:           {}", self.errors);
-        println!("New coverage:     {}", self.new_coverage);
-        println!("Elapsed time:     {}s", elapsed.as_secs());
-        println!(
-            "Exec/sec:         {:.1}",
+        let exec_per_sec = if elapsed.as_secs_f64() > 0.0 {
             self.iterations as f64 / elapsed.as_secs_f64()
-        );
+        } else {
+            0.0
+        };
+        println!("Total iterations:     {}", self.iterations);
+        println!("Completed executions: {}", self.completed_executions);
+        println!("Successes:            {}", self.successes);
+        println!("Crashes:              {}", self.crashes);
+        println!("Timeouts:             {}", self.timeouts);
+        println!("Hangs:                {}", self.hangs);
+        println!("Infra/protocol fails: {}", self.infrastructure_failures);
+        println!("Errors:               {}", self.errors);
+        println!("New coverage:         {}", self.new_coverage);
+        println!("Elapsed time:         {}s", elapsed.as_secs());
+        println!("Exec/sec:             {:.1}", exec_per_sec);
     }
 
     pub fn should_report(&self) -> bool {

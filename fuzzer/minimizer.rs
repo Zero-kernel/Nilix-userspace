@@ -4,27 +4,33 @@
 #![allow(dead_code)]
 
 extern crate alloc;
+use alloc::vec;
 use alloc::vec::Vec;
 
-use super::generator::Syscall;
+/// Syscall representation with up to six register arguments for sequence minimization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Syscall {
+    pub number: usize,
+    pub args: [usize; 6],
+}
 
 /// Condition that defines a "failure"
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailCondition {
     Crash,
-    Hang(usize),  // timeout in ms
+    Hang(usize), // timeout in ms
     AssertionFailure,
     ResourceLeak,
-    Custom(u32),  // user-defined error code
+    Custom(u32), // user-defined error code
 }
 
 /// Reduction strategy
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReductionStrategy {
-    RemoveSyscalls,      // Remove individual syscalls
-    RemoveBlocks,        // Remove contiguous blocks
-    SimplifyArgs,        // Simplify arguments to 0/1/MAX
-    DeltaDebug,          // Hierarchical binary search
+    RemoveSyscalls, // Remove individual syscalls
+    RemoveBlocks,   // Remove contiguous blocks
+    SimplifyArgs,   // Simplify arguments to 0/1/MAX
+    DeltaDebug,     // Hierarchical binary search
 }
 
 /// Test function type: returns true if input still fails
@@ -190,7 +196,8 @@ impl Minimizer {
 
     /// Strategy 4: Delta debugging (hierarchical)
     fn minimize_delta_debug(&mut self, test_fn: TestFn) -> Vec<Syscall> {
-        self.current_best = self.ddmin(&self.current_best, test_fn);
+        let initial = self.current_best.clone();
+        self.current_best = self.ddmin(&initial, test_fn);
         self.current_best.clone()
     }
 
@@ -204,14 +211,14 @@ impl Minimizer {
 
         // Try removing first half
         self.iterations += 1;
-        let first_half = &input[0..n/2];
+        let first_half = &input[0..n / 2];
         if !first_half.is_empty() && test_fn(first_half) {
             return self.ddmin(first_half, test_fn);
         }
 
         // Try removing second half
         self.iterations += 1;
-        let second_half = &input[n/2..];
+        let second_half = &input[n / 2..];
         if !second_half.is_empty() && test_fn(second_half) {
             return self.ddmin(second_half, test_fn);
         }
@@ -282,11 +289,12 @@ impl MultiStrategyMinimizer {
             ReductionStrategy::SimplifyArgs,
         ];
 
-        let minimizers = strategies.into_iter()
+        let minimizers = strategies
+            .into_iter()
             .map(|strategy| {
                 Minimizer::new(input.clone(), condition.clone())
                     .with_strategy(strategy)
-                    .with_max_iterations(250)  // 250 per strategy = 1000 total
+                    .with_max_iterations(250) // 250 per strategy = 1000 total
             })
             .collect();
 
@@ -311,7 +319,8 @@ impl MultiStrategyMinimizer {
 
     /// Get statistics from all strategies
     pub fn all_stats(&self) -> Vec<(ReductionStrategy, MinimizationStats)> {
-        self.minimizers.iter()
+        self.minimizers
+            .iter()
             .map(|m| (m.strategy, m.stats()))
             .collect()
     }
@@ -323,22 +332,34 @@ mod tests {
 
     fn create_test_input() -> Vec<Syscall> {
         vec![
-            Syscall { number: 2, args: [0, 0, 0, 0, 0, 0] },  // open
-            Syscall { number: 1, args: [3, 0, 0, 0, 0, 0] },  // write
-            Syscall { number: 1, args: [3, 0, 0, 0, 0, 0] },  // write (redundant)
-            Syscall { number: 3, args: [3, 0, 0, 0, 0, 0] },  // close
-            Syscall { number: 39, args: [0, 0, 0, 0, 0, 0] }, // getpid (irrelevant)
+            Syscall {
+                number: 2,
+                args: [0, 0, 0, 0, 0, 0],
+            }, // open
+            Syscall {
+                number: 1,
+                args: [3, 0, 0, 0, 0, 0],
+            }, // write
+            Syscall {
+                number: 1,
+                args: [3, 0, 0, 0, 0, 0],
+            }, // write (redundant)
+            Syscall {
+                number: 3,
+                args: [3, 0, 0, 0, 0, 0],
+            }, // close
+            Syscall {
+                number: 39,
+                args: [0, 0, 0, 0, 0, 0],
+            }, // getpid (irrelevant)
         ]
     }
 
     fn test_fn_needs_open_write(input: &[Syscall]) -> bool {
         // Fails if has open (2) followed by write (1)
-        for i in 0..input.len().saturating_sub(1) {
-            if input[i].number == 2 && input[i+1].number == 1 {
-                return true;
-            }
-        }
-        false
+        input
+            .windows(2)
+            .any(|pair| pair[0].number == 2 && pair[1].number == 1)
     }
 
     #[test]
@@ -351,8 +372,8 @@ mod tests {
 
         // Should reduce to just: open, write
         assert!(result.len() <= 2);
-        assert!(result[0].number == 2);  // open
-        assert!(result[1].number == 1);  // write
+        assert!(result[0].number == 2); // open
+        assert!(result[1].number == 1); // write
     }
 
     #[test]

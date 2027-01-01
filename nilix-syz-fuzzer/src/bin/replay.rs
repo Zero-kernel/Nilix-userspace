@@ -1,34 +1,39 @@
 //! Single-program replay harness for the syzkaller-style fuzzer.
 //!
-//! Loads a serialized `SyscallProgram` (the `crash-*.bin` / `prog-*.bin` JSON
-//! files written by nilix-syz-fuzzer), re-executes it against the KCOV kernel
-//! through the *real* `QemuExecutor`, and prints the classification plus the
-//! full serial log and QEMU stderr. Pass `--repeat N` to expose
-//! non-determinism (the same program may sometimes PASS and sometimes CRASH).
-//!
-//! This is a triage tool, not a fuzzer: it never mutates the program.
+//! Loads a serialized `SyscallProgram` (`crash-*.bin` / `prog-*.bin` JSON
+//! files written by `nilix-syz-fuzzer`), re-executes it against the V2
+//! syz-executor KCOV kernel through `QemuExecutor`, and prints structured
+//! classifications separating confirmed post-`BEGIN` guest crashes from
+//! infrastructure, extraction, decoding, and guest setup/FAIL rejections.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use nilix_syz_fuzzer::disk::Ext3Tools;
-use nilix_syz_fuzzer::executor::{ExecutionResult, QemuExecutor};
+use nilix_syz_fuzzer::executor::{DetailedExecutionResult, QemuExecutor};
 use nilix_syz_fuzzer::program::SyscallProgram;
 
+pub const DEFAULT_REPLAY_KERNEL_PATH: &str = "esp-syz/kernel.elf";
+
 fn parse_args() -> Result<Args, String> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(mut args: I) -> Result<Args, String>
+where
+    I: Iterator<Item = String>,
+{
     let program_path = match args.next() {
         Some(p) => PathBuf::from(p),
         None => {
-            return Err(format!(
-                "usage: replay <program.bin> [--kernel PATH] [--ovmf PATH] \
+            return Err("usage: replay <program.bin> [--kernel PATH] [--ovmf PATH] \
                  [--qemu PATH] [--timeout SECS] [--repeat N]"
-            ));
+                .to_string());
         }
     };
     let mut a = Args {
         program_path,
-        kernel: PathBuf::from("esp-kcov/kernel.elf"),
+        kernel: PathBuf::from(DEFAULT_REPLAY_KERNEL_PATH),
         ovmf: None,
         qemu: PathBuf::from("qemu-system-x86_64"),
         timeout: 30,
@@ -56,9 +61,21 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown flag: {other}")),
         }
     }
+    validate_args(&a)?;
     Ok(a)
 }
 
+fn validate_args(args: &Args) -> Result<(), String> {
+    if args.repeat == 0 {
+        return Err("--repeat must be a positive integer (>= 1)".to_string());
+    }
+    if args.timeout == 0 {
+        return Err("--timeout must be a positive integer (>= 1)".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
 struct Args {
     program_path: PathBuf,
     kernel: PathBuf,
@@ -66,6 +83,38 @@ struct Args {
     qemu: PathBuf,
     timeout: u64,
     repeat: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReplaySummary {
+    completed_executions: usize,
+    successes: usize,
+    crashes: usize,
+    boot_failures: usize,
+    infrastructure_failures: usize,
+    timeouts: usize,
+    hangs: usize,
+    errors: usize,
+}
+
+impl ReplaySummary {
+    fn exit_code(&self) -> ExitCode {
+        if self.completed_executions == 0 {
+            return ExitCode::from(1);
+        }
+        if self.crashes
+            + self.boot_failures
+            + self.infrastructure_failures
+            + self.timeouts
+            + self.hangs
+            + self.errors
+            > 0
+        {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -88,6 +137,12 @@ fn main() -> ExitCode {
         }
     };
 
+    // Validate executor setup upfront before executing runs.
+    if let Err(e) = build_executor(&args) {
+        eprintln!("executor setup failed: {e:#}");
+        return ExitCode::from(1);
+    }
+
     println!(
         "Program: {}",
         program.to_json().unwrap_or_else(|_| "<unprintable>".into())
@@ -98,35 +153,52 @@ fn main() -> ExitCode {
         args.repeat, args.timeout
     );
 
-    let mut crashes = 0usize;
-    let mut boot_failures = 0usize;
-    let mut timeouts = 0usize;
-    let mut hangs = 0usize;
-    let mut successes = 0usize;
-    let mut errors = 0usize;
+    let summary = run_replay_loop(&args, &program, || {
+        let executor = build_executor(&args)?;
+        executor.execute_detailed(&program)
+    });
+
+    println!(
+        "\nSummary over {} runs (completed={}): success={} crash={} boot_failure={} infra_failure={} timeout={} hang={} error={}",
+        args.repeat,
+        summary.completed_executions,
+        summary.successes,
+        summary.crashes,
+        summary.boot_failures,
+        summary.infrastructure_failures,
+        summary.timeouts,
+        summary.hangs,
+        summary.errors
+    );
+    if summary.completed_executions == 0 {
+        eprintln!(
+            "replay inconclusive: 0 executions completed across {} requested run(s)",
+            args.repeat
+        );
+    }
+    summary.exit_code()
+}
+
+fn run_replay_loop<F>(args: &Args, _program: &SyscallProgram, mut run_once: F) -> ReplaySummary
+where
+    F: FnMut() -> anyhow::Result<DetailedExecutionResult>,
+{
+    let mut summary = ReplaySummary::default();
 
     for i in 1..=args.repeat {
-        // A fresh executor per run builds a fresh ext3 disk + tempdir, so each
-        // iteration is independent (the only shared state is the kernel binary).
-        let executor = match build_executor(&args) {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("[{i}/{}] executor setup failed: {e:#}", args.repeat);
-                errors += 1;
-                continue;
-            }
-        };
-        match executor.execute(&program) {
-            Ok(ExecutionResult::Success(cov)) => {
-                successes += 1;
+        match run_once() {
+            Ok(DetailedExecutionResult::Success(cov)) => {
+                summary.completed_executions += 1;
+                summary.successes += 1;
                 println!(
                     "[{i}/{}] SUCCESS (coverage {} bytes)",
                     args.repeat,
                     cov.len()
                 );
             }
-            Ok(ExecutionResult::Crash(info)) => {
-                crashes += 1;
+            Ok(DetailedExecutionResult::GuestCrash(info)) => {
+                summary.completed_executions += 1;
+                summary.crashes += 1;
                 println!(
                     "[{i}/{}] CRASH classification={}",
                     args.repeat, info.classification
@@ -137,8 +209,19 @@ fn main() -> ExitCode {
                 println!("{}", info.qemu_stderr);
                 println!("----------------------");
             }
-            Ok(ExecutionResult::BootFailure(info)) => {
-                boot_failures += 1;
+            Ok(DetailedExecutionResult::InfrastructureFailure(failure)) => {
+                summary.infrastructure_failures += 1;
+                println!(
+                    "[{i}/{}] INFRASTRUCTURE FAILURE category={} classification={}",
+                    args.repeat,
+                    failure.kind.category(),
+                    failure.classification()
+                );
+                println!("----- serial log -----\n{}", failure.serial_log);
+                println!("----- qemu stderr -----\n{}", failure.qemu_stderr);
+            }
+            Ok(DetailedExecutionResult::BootFailure(info)) => {
+                summary.boot_failures += 1;
                 println!(
                     "[{i}/{}] BOOT FAILURE classification={}",
                     args.repeat, info.classification
@@ -146,33 +229,25 @@ fn main() -> ExitCode {
                 println!("----- serial log -----\n{}", info.serial_log);
                 println!("----- qemu stderr -----\n{}", info.qemu_stderr);
             }
-            Ok(ExecutionResult::Timeout) => {
-                timeouts += 1;
+            Ok(DetailedExecutionResult::Timeout) => {
+                summary.timeouts += 1;
                 println!("[{i}/{}] TIMEOUT (no BEGIN marker observed)", args.repeat);
             }
-            Ok(ExecutionResult::Hang) => {
-                hangs += 1;
+            Ok(DetailedExecutionResult::Hang) => {
+                summary.hangs += 1;
                 println!(
                     "[{i}/{}] HANG (began but never reached PASS/FAIL)",
                     args.repeat
                 );
             }
             Err(e) => {
-                errors += 1;
+                summary.errors += 1;
                 println!("[{i}/{}] EXECUTOR ERROR: {e:#}", args.repeat);
             }
         }
     }
 
-    println!(
-        "\nSummary over {} runs: success={} crash={} boot_failure={} timeout={} hang={} error={}",
-        args.repeat, successes, crashes, boot_failures, timeouts, hangs, errors
-    );
-    if crashes + boot_failures + timeouts + hangs + errors > 0 {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    }
+    summary
 }
 
 fn build_executor(args: &Args) -> anyhow::Result<QemuExecutor> {
@@ -190,7 +265,78 @@ fn build_executor(args: &Args) -> anyhow::Result<QemuExecutor> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nilix_syz_fuzzer::executor::{BASELINE_QEMU_CPU, X86_64_V3_QEMU_CPU};
+    use nilix_syz_fuzzer::executor::{
+        InfrastructureFailure, InfrastructureFailureKind, BASELINE_QEMU_CPU, X86_64_V3_QEMU_CPU,
+    };
+    use nilix_syz_fuzzer::program::{Syscall, SYS_GETPID};
+
+    fn sample_program() -> SyscallProgram {
+        SyscallProgram {
+            syscalls: vec![Syscall {
+                number: SYS_GETPID,
+                args: vec![],
+            }],
+        }
+    }
+
+    #[test]
+    fn replay_defaults_to_esp_syz_and_rejects_nonpositive_repeat_or_timeout() {
+        let parsed = parse_args_from(["prog.bin".to_string()].into_iter()).unwrap();
+        assert_eq!(parsed.kernel, PathBuf::from("esp-syz/kernel.elf"));
+        assert_eq!(parsed.repeat, 1);
+        assert_eq!(parsed.timeout, 30);
+
+        let zero_repeat = parse_args_from(
+            ["prog.bin", "--repeat", "0"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        assert!(zero_repeat.is_err());
+
+        let zero_timeout = parse_args_from(
+            ["prog.bin", "--timeout", "0"]
+                .into_iter()
+                .map(str::to_string),
+        );
+        assert!(zero_timeout.is_err());
+    }
+
+    #[test]
+    fn replay_summary_marks_zero_completed_or_infra_failures_as_nonzero() {
+        let args = Args {
+            program_path: PathBuf::from("prog.bin"),
+            kernel: PathBuf::from("esp-syz/kernel.elf"),
+            ovmf: None,
+            qemu: PathBuf::from("qemu-system-x86_64"),
+            timeout: 5,
+            repeat: 2,
+        };
+        let prog = sample_program();
+
+        let timeout_summary =
+            run_replay_loop(&args, &prog, || Ok(DetailedExecutionResult::Timeout));
+        assert_eq!(timeout_summary.completed_executions, 0);
+        assert_eq!(timeout_summary.timeouts, 2);
+        assert_eq!(timeout_summary.exit_code(), ExitCode::from(1));
+
+        let infra_summary = run_replay_loop(&args, &prog, || {
+            Ok(DetailedExecutionResult::InfrastructureFailure(
+                InfrastructureFailure {
+                    kind: InfrastructureFailureKind::GuestProtocolFail {
+                        began: false,
+                        stage: "read_input".to_string(),
+                        code: -5,
+                    },
+                    serial_log: String::new(),
+                    qemu_stderr: String::new(),
+                },
+            ))
+        });
+        assert_eq!(infra_summary.completed_executions, 0);
+        assert_eq!(infra_summary.crashes, 0);
+        assert_eq!(infra_summary.infrastructure_failures, 2);
+        assert_eq!(infra_summary.exit_code(), ExitCode::from(1));
+    }
 
     #[test]
     fn replay_honors_qemu_cpu_profile_env() {

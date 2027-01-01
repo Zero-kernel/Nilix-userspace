@@ -70,6 +70,9 @@ pub enum Argument {
     Null,
 }
 
+pub(crate) const OWNED_PROGRAM_STAGE_PREFIX: &str = ".nilix-prog-stage-";
+pub(crate) const OWNED_PROGRAM_STAGE_SUFFIX: &str = ".tmp";
+
 impl SyscallProgram {
     pub fn new() -> Self {
         Self {
@@ -117,7 +120,10 @@ impl SyscallProgram {
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         let data = self.canonical_json()?;
         let parent = path.parent().context("program path has no parent")?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)
+        let mut temp = tempfile::Builder::new()
+            .prefix(OWNED_PROGRAM_STAGE_PREFIX)
+            .suffix(OWNED_PROGRAM_STAGE_SUFFIX)
+            .tempfile_in(parent)
             .context("failed to create temporary program file")?;
         temp.write_all(&data)
             .context("failed to write temporary program file")?;
@@ -359,7 +365,7 @@ fn expect_path(arg: &Argument) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)
         .with_context(|| format!("failed to open directory {}", path.display()))?
         .sync_all()
@@ -367,7 +373,7 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn sync_directory(_path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(_path: &Path) -> Result<()> {
     // Windows does not expose a portable directory-handle fsync operation;
     // the file itself was already flushed before publication.  Keep the
     // durable-directory barrier on Unix while allowing the host regression

@@ -1,8 +1,8 @@
 # Override userspace default target
-# Host fuzzer uses standard library, not custom core
+# Host fuzzer uses standard library on Linux, not freestanding bare-metal core.
 [build]
 target = "x86_64-unknown-linux-gnu"
 
-# NOTE: Parent userspace/.cargo/config.toml has [unstable] build-std = ["core"]
-# which CANNOT be overridden in nested configs. The build-isolated.sh script
-# must handle this by temporarily renaming the parent .cargo directory.
+# Build via `--manifest-path`, explicit `--target x86_64-unknown-linux-gnu`, and
+# an isolated `--target-dir` (or `./build-isolated.sh`) so parent
+# `userspace/.cargo` is never mutated or renamed.

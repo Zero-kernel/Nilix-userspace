@@ -4,11 +4,12 @@
 #![allow(dead_code)]
 
 extern crate alloc;
-use alloc::collections::BTreeSet;
 use alloc::collections::BTreeMap;
-use alloc::string::String;
+use alloc::collections::BTreeSet;
+use alloc::vec::Vec;
 
-use super::state_machine::StateId;
+/// State identifier within a tracked protocol state machine.
+pub type StateId = u32;
 
 /// State transition representation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -16,7 +17,7 @@ pub struct StateTransition {
     pub machine_id: u32,
     pub from_state: StateId,
     pub to_state: StateId,
-    pub trigger: usize,  // syscall number
+    pub trigger: usize, // syscall number
 }
 
 impl StateTransition {
@@ -111,11 +112,7 @@ impl StatefulCoverage {
     /// Mark transaction as complete
     pub fn complete_transaction(&mut self, transaction_id: u32, success: bool) {
         if let Some(cov) = self.transaction_coverage.get_mut(&transaction_id) {
-            if success {
-                cov.success_rate = 1.0;
-            } else {
-                cov.success_rate = 0.0;
-            }
+            cov.success_rate = if success { 1.0 } else { 0.0 };
         }
     }
 
@@ -146,7 +143,9 @@ impl StatefulCoverage {
             return 0.0;
         }
 
-        let sum: f32 = self.transaction_coverage.values()
+        let sum: f32 = self
+            .transaction_coverage
+            .values()
             .map(|c| c.completion_percentage())
             .sum();
 
@@ -253,15 +252,22 @@ impl CoverageComparator {
         let mut score = 0.0;
 
         // New edges are valuable
-        let new_edges = candidate.edge_coverage.difference(&baseline.edge_coverage).count();
+        let new_edges = candidate
+            .edge_coverage
+            .difference(&baseline.edge_coverage)
+            .count();
         score += new_edges as f32 * 10.0;
 
         // New state transitions are very valuable
-        let new_states = candidate.state_coverage.difference(&baseline.state_coverage).count();
+        let new_states = candidate
+            .state_coverage
+            .difference(&baseline.state_coverage)
+            .count();
         score += new_states as f32 * 20.0;
 
         // Transaction completion is valuable
-        let completion_delta = candidate.avg_transaction_completion() - baseline.avg_transaction_completion();
+        let completion_delta =
+            candidate.avg_transaction_completion() - baseline.avg_transaction_completion();
         score += completion_delta * 5.0;
 
         score
@@ -301,6 +307,18 @@ impl CoveragePrioritizer {
     }
 }
 
+impl Default for StatefulCoverage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Default for CoveragePrioritizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,7 +330,7 @@ mod tests {
 
         cov.record_edge(1);
         cov.record_edge(2);
-        cov.record_edge(1);  // Duplicate
+        cov.record_edge(1); // Duplicate
 
         assert_eq!(cov.edge_count(), 2);
     }
@@ -321,12 +339,12 @@ mod tests {
     fn test_state_coverage() {
         let mut cov = StatefulCoverage::new();
 
-        let t1 = StateTransition::new(0, 0, 1, 2);  // open
-        let t2 = StateTransition::new(0, 1, 0, 3);  // close
+        let t1 = StateTransition::new(0, 0, 1, 2); // open
+        let t2 = StateTransition::new(0, 1, 0, 3); // close
 
         cov.record_transition(t1);
         cov.record_transition(t2);
-        cov.record_transition(t1);  // Duplicate
+        cov.record_transition(t1); // Duplicate
 
         assert_eq!(cov.state_count(), 2);
     }
