@@ -12,10 +12,10 @@
 
 use userspace::libc::{print, print_hex, print_int, println};
 use userspace::syscall::{
-    errno, is_error, sys_close, sys_fork, sys_getpid, sys_getppid, sys_getrandom, sys_gettid,
-    sys_open, sys_read, sys_set_robust_list, sys_set_tid_address, sys_wait, syscall0, syscall1,
-    syscall2, syscall3, syscall4, syscall5, syscall6, SYS_BRK, SYS_FSTAT, SYS_MMAP, SYS_MREMAP,
-    SYS_MUNMAP, SYS_READ, SYS_WRITE,
+    errno, is_error, raw_exit, sys_close, sys_exit, sys_fork, sys_getpid, sys_getppid,
+    sys_getrandom, sys_gettid, sys_open, sys_read, sys_set_robust_list, sys_set_tid_address,
+    sys_wait, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, SYS_BRK,
+    SYS_EXIT, SYS_EXIT_GROUP, SYS_FSTAT, SYS_MMAP, SYS_MREMAP, SYS_MUNMAP, SYS_READ, SYS_WRITE,
 };
 
 /// One 4 KiB page — the granularity of every mapping operation below.
@@ -216,9 +216,9 @@ fn decimal(mut value: usize, buf: &mut [u8; 20]) -> &str {
     core::str::from_utf8(&buf[start..]).unwrap_or("?")
 }
 
-/// Program entry point
+/// Called by the shared process-entry trampoline.
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn nilix_main() -> ! {
     println("");
     println("================================");
     println("  Zero-OS Syscall Test Suite");
@@ -249,11 +249,8 @@ pub extern "C" fn _start() -> ! {
     // Test 1: gettid
     test_gettid(&mut results);
 
-    // Test 2: set_tid_address
-    test_set_tid_address(&mut results);
-
-    // Test 3: set_robust_list
-    test_set_robust_list(&mut results);
+    // Tests 2 and 3: the kernel retains both registrations until child exit.
+    test_exit_registrations(&mut results);
 
     // Test 4: getrandom
     test_getrandom(&mut results);
@@ -1048,76 +1045,55 @@ fn test_gettid(results: &mut TestResult) {
     }
 }
 
-/// Test set_tid_address syscall
-fn test_set_tid_address(results: &mut TestResult) {
-    print("Testing set_tid_address... ");
-
-    unsafe {
-        // Test with a valid pointer
-        let mut tid_storage: i32 = 0;
-        let ret = sys_set_tid_address(&mut tid_storage as *mut i32);
-
-        if is_error(ret) {
-            results.fail("set_tid_address returned error");
-            return;
-        }
-
-        // Should return current TID
-        let expected_tid = sys_gettid();
-        if ret == expected_tid {
-            print("returned TID=");
-            print_int(ret as i64);
-            print(" ");
-            results.pass("set_tid_address");
-        } else {
-            print("got ");
-            print_int(ret as i64);
-            print(" expected ");
-            print_int(expected_tid as i64);
-            print(" ");
-            results.fail("set_tid_address: wrong TID");
+/// Wait for this probe's child, distinguishing an exit code from a signal.
+fn probe_child_status(pid: u64) -> Option<i32> {
+    const EINTR: i32 = 4;
+    if is_error(pid) {
+        return None;
+    }
+    let mut info = SigInfo::poisoned();
+    loop {
+        let ret = waitid(P_PID, pid, &mut info, WEXITED);
+        if errno(ret) != EINTR {
+            return (ret == 0 && info.pid() as u64 == pid && info.code() == CLD_EXITED)
+                .then(|| info.status());
         }
     }
 }
 
-/// Test set_robust_list syscall
-fn test_set_robust_list(results: &mut TestResult) {
-    print("Testing set_robust_list... ");
+fn test_exit_registrations(results: &mut TestResult) {
+    const TID_OK: i32 = 1;
+    const ROBUST_OK: i32 = 2;
 
-    // Simulate robust_list_head structure (24 bytes)
-    #[repr(C)]
-    struct RobustListHead {
-        list: u64,
-        futex_offset: i64,
-        list_op_pending: u64,
+    let child = unsafe { sys_fork() };
+    if child == 0 {
+        // Only the child registers pointers. Its frame remains live through
+        // exit even if the second call fails or accepts an invalid length.
+        let mut tid_word = 0i32;
+        let mut head = [0u64; 3]; // list.next, futex_offset, list_op_pending
+        head[0] = head.as_ptr() as u64; // an empty circular list
+        let mut passed = 0;
+        unsafe {
+            let tid = sys_set_tid_address(&mut tid_word);
+            if !is_error(tid) && tid == sys_gettid() {
+                passed |= TID_OK;
+            }
+            let ptr = head.as_ptr().cast();
+            if sys_set_robust_list(ptr, core::mem::size_of_val(&head)) == 0
+                && errno(sys_set_robust_list(ptr, 16)) == EINVAL
+            {
+                passed |= ROBUST_OK;
+            }
+            sys_exit(passed as u64);
+        }
     }
 
-    unsafe {
-        let head = RobustListHead {
-            list: 0,
-            futex_offset: 0,
-            list_op_pending: 0,
-        };
-
-        // Test with correct size (24)
-        let ret = sys_set_robust_list(&head as *const _ as *const u8, 24);
-
-        if is_error(ret) {
-            let errno = -(ret as i64);
-            print("errno=");
-            print_int(errno);
-            print(" ");
-            results.fail("set_robust_list returned error");
-            return;
-        }
-
-        // Test with wrong size (should fail with EINVAL)
-        let ret_wrong = sys_set_robust_list(&head as *const _ as *const u8, 16);
-        if is_error(ret_wrong) {
-            // Expected to fail
-            results.pass("set_robust_list");
+    let passed = probe_child_status(child).unwrap_or(0);
+    for (bit, name) in [(TID_OK, "set_tid_address"), (ROBUST_OK, "set_robust_list")] {
+        if passed & bit != 0 {
+            results.pass(name);
         } else {
-            results.fail("set_robust_list: accepted wrong size");
+            results.fail(name);
         }
     }
 }
@@ -2315,7 +2291,8 @@ impl SigInfo {
 }
 
 fn waitid(idtype: u64, id: u64, info: *mut SigInfo, options: u64) -> u64 {
-    unsafe { syscall4(SYS_WAITID, idtype, id, info as u64, options) }
+    // The raw waitid ABI has a fifth (optional rusage) pointer in r8.
+    unsafe { syscall5(SYS_WAITID, idtype, id, info as u64, options, 0) }
 }
 
 /// Fork a child that exits immediately with `code`. Returns the child's pid as
@@ -2558,15 +2535,37 @@ fn test_ext2_mut_syscalls(results: &mut TestResult) {
 /// stress profile.
 fn test_durability_syscalls(results: &mut TestResult) {
     const NAME: &str = "durability syscalls decide by descriptor kind and validate ranges";
+    print("Testing fsync family (syscalls 74/75/162/277)... ");
+
+    // A private fd table keeps PID 1's console intact even if restoring fd 1
+    // fails. Exit closes every acquired descriptor on every child path.
+    let child = unsafe { sys_fork() };
+    if child == 0 {
+        let ok = durability_checks();
+        unsafe { sys_exit(if ok { 0 } else { 1 }) };
+    }
+    let status = probe_child_status(child);
+    let removed =
+        !is_error(child) && unsafe { syscall1(SYS_UNLINK, DURABILITY_PATH.as_ptr() as u64) } == 0;
+    if status == Some(0) && removed {
+        println("done");
+        results.pass(NAME);
+    } else {
+        println("");
+        results.fail(NAME);
+    }
+}
+
+const DURABILITY_PATH: &[u8] = b"/st-k4-durability\0";
+
+fn durability_checks() -> bool {
     const O_RDONLY: i32 = 0;
     const O_RDWR: i32 = 2;
     const O_CREAT: i32 = 0o100;
     const O_PATH: i32 = 0o10000000;
     const SYS_DUP2: u64 = 33;
 
-    print("Testing fsync family (syscalls 74/75/162/277)... ");
-
-    fn expect(what: &str, got: u64, want_errno: i32, results: &mut TestResult) -> bool {
+    fn expect(what: &str, got: u64, want_errno: i32) -> bool {
         let actual = if is_error(got) { errno(got) } else { 0 };
         if actual == want_errno {
             return true;
@@ -2579,7 +2578,6 @@ fn test_durability_syscalls(results: &mut TestResult) {
         print(", got ");
         print_int(actual as i64);
         println("");
-        results.fail(NAME);
         false
     }
     let fsync = |fd: u64| unsafe { syscall1(SYS_FSYNC, fd) };
@@ -2589,25 +2587,25 @@ fn test_durability_syscalls(results: &mut TestResult) {
     };
     let open = |path: &[u8], flags: i32| unsafe { sys_open(path.as_ptr(), flags, 0o600) };
 
-    let file = open(b"/st-k4-durability\0", O_RDWR | O_CREAT);
-    let read_only = open(b"/st-k4-durability\0", O_RDONLY);
-    let path_only = open(b"/st-k4-durability\0", O_PATH);
+    let saved_stdout = unsafe { syscall1(SYS_DUP, 1) };
+    if is_error(saved_stdout) || saved_stdout == 1 {
+        return false;
+    }
+    let file = open(DURABILITY_PATH, O_RDWR | O_CREAT);
+    let read_only = open(DURABILITY_PATH, O_RDONLY);
+    let path_only = open(DURABILITY_PATH, O_PATH);
     let directory = open(b"/\0", O_RDONLY);
     let console = open(b"/dev/console\0", O_RDONLY);
     for fd in [file, read_only, path_only, directory, console] {
         if is_error(fd) {
-            println("");
-            results.fail(NAME);
-            return;
+            return false;
         }
     }
     let mut pipe_fds = [0i32; 2];
     if unsafe { syscall2(SYS_PIPE2, pipe_fds.as_mut_ptr() as u64, 0) } != 0 {
-        results.fail(NAME);
-        return;
+        return false;
     }
     let pipe_read = pipe_fds[0] as u64;
-    let saved_stdout = unsafe { syscall1(SYS_DUP, 1) };
 
     let checks: [(&str, u64, i32); 28] = [
         ("fsync bad fd", fsync(u64::MAX), EBADF),
@@ -2656,8 +2654,8 @@ fn test_durability_syscalls(results: &mut TestResult) {
         ("range overflow", range(file, i64::MAX, 1, 0), EINVAL),
     ];
     for (what, got, want) in checks {
-        if !expect(what, got, want, results) {
-            return;
+        if !expect(what, got, want) {
+            return false;
         }
     }
 
@@ -2665,24 +2663,16 @@ fn test_durability_syscalls(results: &mut TestResult) {
     // standard descriptors ordinary, so no numeric special case may apply. The
     // reverse also holds: the console on fd 1 refuses. Restore before printing.
     let console_stdout = fsync(1);
-    unsafe { syscall2(SYS_DUP2, file, 1) };
+    if unsafe { syscall2(SYS_DUP2, file, 1) } != 1 {
+        return false;
+    }
     let file_stdout = fsync(1);
-    unsafe { syscall2(SYS_DUP2, saved_stdout, 1) };
-    if !expect("fsync console on fd 1", console_stdout, EINVAL, results)
-        || !expect("fsync regular file on fd 1", file_stdout, 0, results)
-    {
-        return;
+    if unsafe { syscall2(SYS_DUP2, saved_stdout, 1) } != 1 {
+        return false;
     }
-
-    for fd in [file, read_only, path_only, directory, console, saved_stdout] {
-        unsafe { sys_close(fd) };
-    }
-    unsafe {
-        sys_close(pipe_fds[0] as u64);
-        sys_close(pipe_fds[1] as u64);
-    }
-    println("done");
-    results.pass(NAME);
+    expect("fsync console on fd 1", console_stdout, EINVAL)
+        && expect("fsync regular file on fd 1", file_stdout, 0)
+        && expect("fsync restored console on fd 1", fsync(1), EINVAL)
 }
 
 fn test_waitid(results: &mut TestResult) {
@@ -3411,7 +3401,6 @@ const CLONE_VM: u64 = 0x0000_0100;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 const SYS_CLONE: u64 = 56;
-const SYS_EXIT: u64 = 60;
 const CLEAR_TID_EXIT: u64 = 0x5a;
 const CLEAR_TID_STACK_BYTES: usize = 16 * 1024;
 
@@ -3429,14 +3418,7 @@ static mut CLEAR_TID_STACK: CloneStack = CloneStack([0; CLEAR_TID_STACK_BYTES]);
 extern "C" fn clear_tid_child() -> ! {
     use core::sync::atomic::Ordering;
     CLEAR_TID_SEEN.store(CLEAR_TID_WORD.load(Ordering::SeqCst), Ordering::SeqCst);
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            in("rax") SYS_EXIT,
-            in("rdi") CLEAR_TID_EXIT,
-            options(noreturn)
-        );
-    }
+    unsafe { sys_exit(CLEAR_TID_EXIT) }
 }
 
 /// Raw clone(flags, stack, ptid = 0, ctid, tls = 0). The child resumes on
@@ -3476,9 +3458,10 @@ unsafe fn raw_clone(
         in("r10") ctid,
         in("r8") 0u64,
         in("r12") entry,
+        // Only the parent returns. The child can use the stack and call
+        // arbitrary C ABI code on its new, aligned stack.
         lateout("rcx") _,
         lateout("r11") _,
-        options(nostack)
     );
     ret
 }
@@ -3814,7 +3797,6 @@ fn test_kill_beside_user_spinner(results: &mut TestResult) {
 const CLONE_SIGHAND: u64 = 0x0000_0800;
 const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
-const SYS_EXIT_GROUP: u64 = 231;
 const THREAD_FLAGS: u64 = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
 const THREAD_POLL_YIELDS: u32 = 200_000;
 /// Status a leg's host process exits with when every check passed.
@@ -3831,10 +3813,6 @@ static mut GROUP_STACK: CloneStack = CloneStack([0; CLEAR_TID_STACK_BYTES]);
 
 fn group_stack_top() -> usize {
     core::ptr::addr_of_mut!(GROUP_STACK) as usize + CLEAR_TID_STACK_BYTES
-}
-
-unsafe fn raw_exit(syscall: u64, code: u64) -> ! {
-    core::arch::asm!("syscall", in("rax") syscall, in("rdi") code, options(noreturn));
 }
 
 // ---------------------------------------------------------------------------
@@ -19789,26 +19767,25 @@ unsafe fn test_n4_5_net_config_route_and_ipv6_inner(results: &mut TestResult) {
     }
     if priv_child == 0 {
         if unsafe { syscall1(SYS_SETUID, 1000) } != 0 {
-            let _ = unsafe { syscall1(SYS_EXIT, 11) };
+            unsafe { sys_exit(11) };
         }
         let mut r = N45IfReq::with_name(b"eth0");
         if unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCGIFADDR, &mut r as *mut _ as u64) } != 0 {
-            let _ = unsafe { syscall1(SYS_EXIT, 12) };
+            unsafe { sys_exit(12) };
         }
         r.ifr_data[0..4].copy_from_slice(&1400i32.to_ne_bytes());
         if err_of(
             unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCSIFMTU, &mut r as *mut _ as u64) } as i64,
         ) != EPERM
         {
-            let _ = unsafe { syscall1(SYS_EXIT, 13) };
+            unsafe { sys_exit(13) };
         }
         if err_of(unsafe { syscall3(SYS_IOCTL, ctl_fd, SIOCADDRT, rt.as_ptr() as u64) } as i64)
             != EPERM
         {
-            let _ = unsafe { syscall1(SYS_EXIT, 14) };
+            unsafe { sys_exit(14) };
         }
-        let _ = unsafe { syscall1(SYS_EXIT, 0) };
-        loop {}
+        unsafe { sys_exit(0) };
     }
     let mut priv_status: i32 = -1;
     let _ = unsafe {

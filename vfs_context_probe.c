@@ -15,6 +15,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SYS_openat2
@@ -93,7 +94,7 @@ static void vctx_exit(int code) {
  * Pipes make that ordering explicit on both one-CPU and SMP guests. */
 static int vctx_pivot_observe(int which, const char *base, const char *pivot_mnt,
                               const char *old_leaf, const char *marker, int ready, int gate) {
-    char expected[256], old_marker[192], byte = 0;
+    char expected[256], old_marker[224], byte = 0;
     int setup = 0;
     if (which == 0) setup = chdir("/");
     if (which == 1) setup = chdir(base);
@@ -122,7 +123,7 @@ static int vctx_pivot_observe(int which, const char *base, const char *pivot_mnt
 
 static int vctx_pivot_run(const char *base) {
     char pivot_mnt[160], child_dir[192], child_mnt[224];
-    char old_leaf[64], marker[64], put_old[224], marker_path[224];
+    char old_leaf[64], marker[64], put_old[224], marker_path[256];
     char link_path[224], marker_root[96], old_root[96], expected[256], put_back[256];
     pid_t children[4] = {-1, -1, -1, -1};
     int gates[4] = {-1, -1, -1, -1};
@@ -238,11 +239,9 @@ done:
  * where inherited host credentials stay unchanged until set*id).
  * Clone child with CLONE_VM | CLONE_NEWUSER (exit_signal == 0); reap with __WALL.
  *
- * No CLONE_SETTLS means libc TLS (including errno) is shared. Only the parent
- * uses libc before release, only the child uses it until completion. The child
- * then returns through musl's raw-exit clone trampoline; the parent reaps it
- * before releasing the shared record and its separate 64 KiB stack. A stuck or
- * faulting child cannot emit success and remains bounded by the outer gate.
+ * Without CLONE_SETTLS the worker shares the parent's errno. Between release
+ * and completion only the worker can use libc. The parent polls with raw
+ * syscalls and keeps the record and stack mapped until it observes exit.
  */
 struct vctx_mapped_child {
     int released, completed, result, error, primary_group;
@@ -311,10 +310,43 @@ static int vctx_mapped_checks(struct vctx_mapped_child *child) {
     return 0;
 }
 
+/* x86-64 syscall with a zero fourth argument (wait4's rusage). Negative
+ * errors stay in the return value instead of overwriting the shared errno. */
+static long vctx_raw_call(long number, long a, long b, long c) {
+    register long fourth __asm__("r10") = 0;
+    long result;
+    __asm__ volatile("syscall" : "=a"(result)
+                     : "0"(number), "D"(a), "S"(b), "d"(c), "r"(fourth)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+static long vctx_now_ms(void) {
+    struct timespec now;
+    long rc = vctx_raw_call(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&now, 0);
+    if (rc < 0) return rc;
+    return now.tv_sec * 1000L + now.tv_nsec / 1000000L;
+}
+
+enum { VCTX_MAPPED_TIMEOUT_MS = 5000, VCTX_REAP_TIMEOUT_MS = 1000 };
+
+static int vctx_wait_step(long start, long timeout_ms) {
+    long now = vctx_now_ms();
+    if (now < 0) return (int)-now;
+    if (now - start >= timeout_ms) return ETIMEDOUT;
+    const struct timespec delay = {.tv_nsec = 1000000};
+    long rc = vctx_raw_call(SYS_nanosleep, (long)&delay, 0, 0);
+    return rc < 0 && rc != -EINTR ? (int)-rc : 0;
+}
+
 static int vctx_mapped_worker(void *argument) {
     struct vctx_mapped_child *child = argument;
-    while (!__atomic_load_n(&child->released, __ATOMIC_ACQUIRE))
-        __asm__ volatile("pause");
+    long start = vctx_now_ms();
+    if (start < 0) return (int)-start;
+    while (!__atomic_load_n(&child->released, __ATOMIC_ACQUIRE)) {
+        int error = vctx_wait_step(start, VCTX_MAPPED_TIMEOUT_MS);
+        if (error) return error;
+    }
     child->result = vctx_mapped_checks(child);
     child->error = errno;
     __atomic_store_n(&child->completed, 1, __ATOMIC_RELEASE);
@@ -334,11 +366,33 @@ static int vctx_publish_map(pid_t child, const char *name, const char *mapping) 
     return closed;
 }
 
+/* Completion publishes the result, but only reaping frees the stack.
+ * A worker may exit before publication or stall after it. Bound both cases. */
+static int vctx_wait_mapped(pid_t child, struct vctx_mapped_child *record,
+                            int *status, long timeout_ms) {
+    long start = vctx_now_ms();
+    if (start < 0) return (int)-start;
+    for (;;) {
+        long observed;
+        if (__atomic_load_n(&record->completed, __ATOMIC_ACQUIRE)) {
+            observed = waitpid(child, status, WNOHANG | __WALL);
+            if (observed < 0) observed = -errno;
+        } else {
+            // Same waitpid operation while the worker still owns libc TLS.
+            observed = vctx_raw_call(SYS_wait4, child, (long)status, WNOHANG | __WALL);
+        }
+        if (observed == child) return 0;
+        if (observed < 0 && observed != -EINTR) return (int)-observed;
+        int error = vctx_wait_step(start, timeout_ms);
+        if (error) return error;
+    }
+}
+
 static int vctx_mapped_run(const char *base, int primary_group) {
     enum { RECORD_BYTES = 4096, STACK_BYTES = 64 * 1024 };
     const size_t allocation_bytes = RECORD_BYTES + STACK_BYTES;
     const char *stage = "allocate mapped child record and stack";
-    int failed = 1, saved = 0, status = -1, reaped = 0;
+    int failed = 1, saved = 0, status = -1, reaped = 0, code = -1;
     pid_t child = -1;
     struct vctx_mapped_child *record = mmap(NULL, allocation_bytes,
         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -363,16 +417,24 @@ static int vctx_mapped_run(const char *base, int primary_group) {
         saved = errno; goto done;
     }
     __atomic_store_n(&record->released, 1, __ATOMIC_RELEASE);
-    while (!__atomic_load_n(&record->completed, __ATOMIC_ACQUIRE))
-        __asm__ volatile("pause");
+    saved = vctx_wait_mapped(child, record, &status, VCTX_MAPPED_TIMEOUT_MS);
+    if (saved) {
+        stage = "wait for mapped child";
+        if (saved == ETIMEDOUT)
+            stage = __atomic_load_n(&record->completed, __ATOMIC_ACQUIRE)
+                ? "mapped child timeout after completion" : "mapped child timeout before completion";
+        goto done;
+    }
+    reaped = 1;
+    // The child may have published and exited during a single wait4.
+    if (!__atomic_load_n(&record->completed, __ATOMIC_ACQUIRE)) {
+        stage = "mapped child exited before completion";
+        goto done;
+    }
     stage = record->stage;
     saved = record->error;
-    pid_t observed;
-    do { observed = waitpid(child, &status, __WALL); } while (observed < 0 && errno == EINTR);
-    if (observed != child) { stage = "reap mapped child"; saved = errno; goto done; }
-    reaped = 1;
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || record->result != 0)
-        goto done;
+    code = record->result;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || code != 0) goto done;
 
     stage = "root parent observes full host ownership";
     errno = 0;
@@ -387,29 +449,28 @@ static int vctx_mapped_run(const char *base, int primary_group) {
     }
     failed = 0;
 done:
-    /* Before release the child only spins; after completion it no longer uses
-     * libc. Both cleanup paths may therefore use the inherited TLS safely. */
     if (child > 0 && !reaped) {
-        int killed = kill(child, SIGKILL);
-        if (!killed || errno == ESRCH) {
-            pid_t observed;
-            do { observed = waitpid(child, &status, __WALL); } while (observed < 0 && errno == EINTR);
-            reaped = observed == child;
+        // Do not signal a potentially recycled pid after ECHILD.
+        if (saved != ECHILD) {
+            vctx_raw_call(SYS_kill, child, SIGKILL, 0);
+            reaped = vctx_wait_mapped(child, record, &status, VCTX_REAP_TIMEOUT_MS) == 0;
         }
-        if (!reaped)
-            printf("MUSL-VFS-MAPPED-UNREAPED pid=%ld errno=%d\n", (long)child, errno);
+        if (!reaped) {
+            // The worker could still own TLS and use the mapping. Fail the
+            // isolated VFS subprocess without libc or an unsafe munmap.
+            static const char msg[] = "MUSL-VFS-MAPPED-FAIL stage=unreaped mapped child\n";
+            vctx_raw_call(SYS_write, 1, (long)msg, sizeof(msg) - 1);
+            vctx_raw_call(SYS_exit, 1, 0, 0);
+            __builtin_trap();
+        }
     }
     if (failed)
         printf("MUSL-VFS-MAPPED-FAIL case=%s stage=%s code=%d errno=%d status=%d\n",
                primary_group ? "primary-group" : "ownership-dac", stage,
-               record->result, saved, status);
-    /* A failed reap retains the entire allocation, including the copied path;
-     * an active child must never touch an unmapped stack or dead local record. */
-    if (child < 0 || reaped) {
-        if (munmap(record, allocation_bytes)) {
-            printf("MUSL-VFS-MAPPED-FAIL stage=unmap errno=%d\n", errno);
-            failed = 1;
-        }
+               code, saved, status);
+    if (munmap(record, allocation_bytes)) {
+        printf("MUSL-VFS-MAPPED-FAIL stage=unmap errno=%d\n", errno);
+        failed = 1;
     }
     errno = saved;
     return failed ? -1 : 0;

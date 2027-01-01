@@ -3,7 +3,7 @@
 //! This module provides essential C library functions for user-space programs:
 //! - Memory operations: memcpy, memset, memcmp, memmove
 //! - String operations: strlen, strcpy, strncpy, strcmp, strncmp
-//! - I/O operations: putchar, puts, getchar, gets
+//! - I/O operations: putchar, puts, getchar, read_line, gets_s
 //! - Number conversion: itoa, atoi
 //!
 //! # Safety
@@ -11,7 +11,7 @@
 //! Most functions in this module are `unsafe` as they operate on raw pointers.
 //! Care must be taken to ensure pointers are valid and buffers are properly sized.
 
-use crate::syscall::{sys_read, sys_write};
+use crate::syscall::{errno, is_error, sys_read, sys_write, sys_yield};
 
 // ============================================================================
 // Memory Operations
@@ -266,95 +266,115 @@ pub unsafe fn puts(s: *const u8) -> i32 {
     0
 }
 
-/// Read a single character from stdin (non-blocking).
-///
-/// Returns the character read, or -1 if no input available.
-pub fn getchar() -> i32 {
-    let mut buf = [0u8; 1];
-    let result = unsafe { sys_read(0, buf.as_mut_ptr(), 1) };
-    if result == 1 {
-        buf[0] as i32
-    } else {
-        -1
+const EINTR: i32 = 4;
+const EIO: i32 = 5;
+const EAGAIN: i32 = 11;
+const EINVAL: i32 = 22;
+
+fn decode_byte(result: u64, byte: u8) -> Result<Option<u8>, i32> {
+    match result {
+        1 => Ok(Some(byte)),
+        0 => Ok(None),
+        error if is_error(error) => Err(errno(error)),
+        _ => Err(EIO), // A one-byte read cannot return a larger count.
     }
 }
 
-/// Read a line from stdin into the buffer (blocking until newline or max size).
-///
-/// Returns the buffer pointer on success, or null on error.
-/// The newline is NOT included in the buffer.
+/// Read once from stdin. None is EOF, and errors carry a positive errno.
+pub fn getchar() -> Result<Option<u8>, i32> {
+    let mut byte = 0;
+    let result = unsafe { sys_read(0, &mut byte, 1) };
+    decode_byte(result, byte)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Line {
+    Complete(usize),
+    /// A final, possibly empty, line with no newline.
+    Eof(usize),
+    Cancelled,
+}
+
+/// Read and echo one line into a buffer of at least two bytes.
+/// Lengths exclude the trailing NUL. An empty
+/// line is distinct from a closed stdin or a permanent read error.
+pub fn read_line(buf: &mut [u8]) -> Result<Line, i32> {
+    read_line_with(
+        buf,
+        getchar,
+        || unsafe {
+            sys_yield();
+        },
+        |c| {
+            putchar(c);
+        },
+    )
+}
+
+fn read_line_with(
+    buf: &mut [u8],
+    mut read: impl FnMut() -> Result<Option<u8>, i32>,
+    mut wait: impl FnMut(),
+    mut echo: impl FnMut(u8),
+) -> Result<Line, i32> {
+    if buf.len() < 2 {
+        return Err(EINVAL);
+    }
+    let mut len = 0;
+    let line = loop {
+        if len == buf.len() - 1 {
+            break Line::Complete(len);
+        }
+        match read() {
+            Err(EINTR) => continue,
+            Err(EAGAIN) => wait(),
+            Err(error) => {
+                buf[0] = 0;
+                return Err(error);
+            }
+            Ok(None) => break Line::Eof(len),
+            Ok(Some(b'\n' | b'\r')) => break Line::Complete(len),
+            Ok(Some(0x04)) if len == 0 => break Line::Eof(0),
+            Ok(Some(0x04)) => break Line::Complete(len),
+            Ok(Some(0x03)) => {
+                buf[0] = 0;
+                return Ok(Line::Cancelled);
+            }
+            Ok(Some(0x7f | 0x08)) if len > 0 => {
+                len -= 1;
+                echo(0x08);
+                echo(b' ');
+                echo(0x08);
+            }
+            Ok(Some(c @ 0x20..=0x7e)) => {
+                buf[len] = c;
+                len += 1;
+                echo(c);
+            }
+            _ => {}
+        }
+    };
+    buf[len] = 0;
+    echo(b'\n');
+    Ok(line)
+}
+
+/// Read a NUL-terminated line. Returns null on empty EOF, cancellation or
+/// error. Call read_line directly to distinguish these outcomes.
 ///
 /// # Safety
 ///
-/// `buf` must be valid for writes of `size` bytes.
+/// `buf` must be exclusively writable for `size` bytes in one allocation.
 pub unsafe fn gets_s(buf: *mut u8, size: usize) -> *mut u8 {
-    if size == 0 {
+    if size == 0 || buf.is_null() {
         return core::ptr::null_mut();
     }
-
-    let mut i = 0;
-    let max = size - 1; // Reserve space for null terminator
-
-    while i < max {
-        // Poll for input (busy-wait for now)
-        let c = loop {
-            let ch = getchar();
-            if ch >= 0 {
-                break ch as u8;
-            }
-            // Yield to other processes while waiting
-            unsafe {
-                let _ = crate::syscall::sys_yield();
-            }
-        };
-
-        // Handle special characters
-        match c {
-            b'\n' | b'\r' => {
-                // End of line
-                break;
-            }
-            0x7F | 0x08 => {
-                // Backspace
-                if i > 0 {
-                    i -= 1;
-                    // Echo backspace sequence: backspace, space, backspace
-                    putchar(0x08);
-                    putchar(b' ');
-                    putchar(0x08);
-                }
-            }
-            0x03 => {
-                // Ctrl+C - abort input
-                *buf = 0;
-                return core::ptr::null_mut();
-            }
-            0x04 => {
-                // Ctrl+D - EOF
-                if i == 0 {
-                    *buf = 0;
-                    return core::ptr::null_mut();
-                }
-                break;
-            }
-            _ if c >= 0x20 && c < 0x7F => {
-                // Printable character
-                *buf.add(i) = c;
-                i += 1;
-                // Echo character
-                putchar(c);
-            }
-            _ => {
-                // Ignore other control characters
-            }
-        }
+    // The caller may have supplied uninitialized storage.
+    core::ptr::write_bytes(buf, 0, size);
+    match read_line(core::slice::from_raw_parts_mut(buf, size)) {
+        Ok(Line::Complete(_) | Line::Eof(1..)) => buf,
+        _ => core::ptr::null_mut(),
     }
-
-    // Null terminate
-    *buf.add(i) = 0;
-    // Echo newline
-    putchar(b'\n');
-    buf
 }
 
 // ============================================================================
@@ -550,6 +570,56 @@ pub fn print_hex(value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_read_keeps_nul_eof_and_errno_distinct() {
+        assert_eq!(decode_byte(1, 0), Ok(Some(0)));
+        assert_eq!(decode_byte(0, 42), Ok(None));
+        for error in [EINTR, EAGAIN, 9, EIO] {
+            assert_eq!(decode_byte(-(error as i64) as u64, 0), Err(error));
+        }
+        assert_eq!(decode_byte(2, 42), Err(EIO));
+    }
+
+    #[test]
+    fn line_retries_eintr_but_only_yields_for_would_block() {
+        let mut input = [Err(EINTR), Err(EAGAIN), Ok(Some(b'x')), Ok(None)].into_iter();
+        let mut buf = [0xff; 4];
+        let mut waits = 0;
+        let line = read_line_with(&mut buf, || input.next().unwrap(), || waits += 1, |_| {});
+        assert_eq!(line, Ok(Line::Eof(1)));
+        assert_eq!(&buf[..2], b"x\0");
+        assert_eq!(waits, 1);
+    }
+
+    #[test]
+    fn empty_line_cancel_eof_and_bad_fd_stop_without_retry() {
+        for (input, expected) in [
+            (Ok(Some(b'\n')), Ok(Line::Complete(0))),
+            (Ok(Some(3)), Ok(Line::Cancelled)),
+            (Ok(None), Ok(Line::Eof(0))),
+            (Err(9), Err(9)),
+        ] {
+            let mut buf = [0xff; 4];
+            let mut input = Some(input);
+            let line = read_line_with(&mut buf, || input.take().unwrap(), || panic!(), |_| {});
+            assert_eq!(line, expected);
+            assert_eq!(buf[0], 0);
+        }
+    }
+
+    #[test]
+    fn failed_input_discards_partial_commands_and_requires_space_for_nul() {
+        let mut buf = [0xff; 3];
+        let mut input = [Ok(Some(b'x')), Err(EIO)].into_iter();
+        let line = read_line_with(&mut buf, || input.next().unwrap(), || panic!(), |_| {});
+        assert_eq!(line, Err(EIO));
+        assert_eq!(buf[0], 0);
+        for size in 0..=1 {
+            let line = read_line_with(&mut buf[..size], || panic!(), || panic!(), |_| panic!());
+            assert_eq!(line, Err(EINVAL));
+        }
+    }
 
     fn as_str(buffer: &[u8; 21], pointer: *mut u8) -> &str {
         let offset = pointer as usize - buffer.as_ptr() as usize;

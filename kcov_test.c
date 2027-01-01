@@ -11,6 +11,10 @@
 
 #include <stdint.h>
 
+__asm__(
+#include "src/entry.inc"
+);
+
 // Syscall numbers
 #define SYS_KCOV_INIT    520
 #define SYS_KCOV_ENABLE  521
@@ -36,8 +40,9 @@ static inline long syscall1(long n, long a1) {
     return syscall3(n, a1, 0, 0);
 }
 
-static inline long syscall2(long n, long a1, long a2) {
-    return syscall3(n, a1, a2, 0);
+static _Noreturn void exit_probe(int code) {
+    syscall1(SYS_EXIT, code);
+    __builtin_trap();
 }
 
 // Print helper
@@ -78,7 +83,7 @@ static void print_num(long num) {
     print(buf);
 }
 
-void _start(void) {
+_Noreturn void nilix_main(void) {
     uint8_t coverage_buf[4096];
     long ret;
 
@@ -86,12 +91,12 @@ void _start(void) {
 
     // Step 1: Initialize coverage (4KB buffer)
     print("[1/5] Initializing coverage (4KB buffer)...\n");
-    ret = syscall1(SYS_KCOV_INIT, 4096);
+    ret = syscall1(SYS_KCOV_INIT, sizeof(coverage_buf));
     if (ret < 0) {
         print("ERROR: sys_kcov_init failed with code ");
         print_num(ret);
         print("\n");
-        syscall1(SYS_EXIT, 1);
+        exit_probe(1);
     }
     print("      Success! Coverage buffer allocated.\n\n");
 
@@ -102,7 +107,7 @@ void _start(void) {
         print("ERROR: sys_kcov_enable failed with code ");
         print_num(ret);
         print("\n");
-        syscall1(SYS_EXIT, 1);
+        exit_probe(1);
     }
     print("      Success! Coverage is now recording.\n\n");
 
@@ -125,18 +130,18 @@ void _start(void) {
         print("ERROR: sys_kcov_disable failed with code ");
         print_num(ret);
         print("\n");
-        syscall1(SYS_EXIT, 1);
+        exit_probe(1);
     }
     print("      Coverage collection stopped.\n\n");
 
     // Step 5: Dump coverage data
     print("[5/5] Dumping coverage data...\n");
-    ret = syscall3(SYS_KCOV_DUMP, (long)coverage_buf, 4096, 0);
+    ret = syscall3(SYS_KCOV_DUMP, (long)coverage_buf, sizeof(coverage_buf), 0);
     if (ret < 0) {
         print("ERROR: sys_kcov_dump failed with code ");
         print_num(ret);
         print("\n");
-        syscall1(SYS_EXIT, 1);
+        exit_probe(1);
     }
 
     print("      Success! Collected ");
@@ -150,7 +155,7 @@ void _start(void) {
 
         // Show first few edges as a sample
         print("Sample coverage bitmap (first 32 bytes):\n");
-        for (int i = 0; i < 32 && i < 4096; i++) {
+        for (int i = 0; i < 32; i++) {
             if (i > 0 && i % 16 == 0) print("\n");
 
             uint8_t byte = coverage_buf[i];
@@ -163,11 +168,11 @@ void _start(void) {
         }
         print("\n\n");
 
-        syscall1(SYS_EXIT, 0);
+        exit_probe(0);
     } else {
         print("=== KCOV Test FAILED ===\n");
         print("Expected non-zero edge count, got 0.\n");
         print("This might indicate coverage recording is not working.\n\n");
-        syscall1(SYS_EXIT, 1);
+        exit_probe(1);
     }
 }

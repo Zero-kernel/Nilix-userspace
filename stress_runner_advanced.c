@@ -45,7 +45,7 @@ typedef struct {
 typedef enum {
     SEC_NULL_PTR,
     SEC_INVALID_FD,
-    SEC_NEGATIVE_SIZE,
+    SEC_BOUNDED_WRITE,
     SEC_OVERFLOW_SIZE,
     SEC_UNALIGNED_ADDR,
     SEC_KERNEL_ADDR,
@@ -119,6 +119,40 @@ static uint64_t mix_checksum(uint64_t accumulator, uint64_t value) {
 static void signal_handler(int signum) {
     (void)signum;
     signal_count++;
+}
+
+/* A nonblocking pipe bounds the transfer even in the sustained loop.
+ * As in fdlimit_pipe, Nilix pipes hold less than 64 KiB. Supply actual
+ * storage for the entire request and check the short count against the
+ * bytes available for reading. Test address validation on an empty pipe. */
+static int check_bounded_write(PhaseResult *result) {
+    static unsigned char payload[64 * 1024 + PAGE_BYTES];
+    int ends[2], status = -1;
+    if (pipe2(ends, O_NONBLOCK)) return record_failure("write_pipe", -errno);
+
+    errno = 0;
+    long rc = syscall(SYS_write, ends[1], NULL, (size_t)1);
+    if (rc != -1 || errno != EFAULT) {
+        record_failure("write_bad_address", syscall_error(rc));
+        goto done;
+    }
+    rc = syscall(SYS_write, ends[1], payload, sizeof(payload));
+    if (rc <= 0 || (size_t)rc >= sizeof(payload)) {
+        record_failure("write_clamp", syscall_error(rc));
+        goto done;
+    }
+    ssize_t count = read(ends[0], payload, sizeof(payload));
+    if (count != rc) {
+        record_failure("write_count", syscall_error(count));
+        goto done;
+    }
+    result->checksum = mix_checksum(result->checksum, (uint64_t)rc);
+    status = checked_add_u64(&result->operations, 3);
+
+done:
+    if (close(ends[0])) status = record_failure("write_close_reader", -errno);
+    if (close(ends[1])) status = record_failure("write_close_writer", -errno);
+    return status;
 }
 
 /* Security Phase: Permission boundary validation */
@@ -196,16 +230,7 @@ static int run_security_workload(uint64_t seed, PhaseResult *result) {
     }
     result->checksum = mix_checksum(result->checksum, (uint64_t)errno);
 
-    /* Test negative size */
-    errno = 0;
-    rc = syscall(SYS_write, 1, &dummy, (size_t)-1);
-    if (rc != -1 || errno != EINVAL) {
-        return record_failure("security_negative_size", syscall_error(rc));
-    }
-    if (checked_add_u64(&result->operations, 1) != 0) {
-        return -1;
-    }
-    result->checksum = mix_checksum(result->checksum, (uint64_t)errno);
+    if (check_bounded_write(result) != 0) return -1;
 
     /* Test unaligned mmap */
     errno = 0;
@@ -225,7 +250,7 @@ static int run_security_workload(uint64_t seed, PhaseResult *result) {
 /* Concurrency Phase: Race condition and deadlock stress */
 __attribute__((noreturn)) static void child_exit(int code) {
     (void)syscall(SYS_exit, code);
-    __builtin_unreachable();
+    __builtin_trap();
 }
 
 static long wait_one_child(int *status) {
@@ -359,47 +384,45 @@ static int run_resource_exhaustion_workload(uint64_t seed, PhaseResult *result) 
 /* Signal Resilience Phase: Signal handling under syscall load */
 static int run_signal_workload(uint64_t seed, PhaseResult *result) {
     (void)seed;  /* Reserved for future use in test case selection */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = signal_handler;
-    sa.sa_flags = SA_RESTART;
-
-    errno = 0;
-    if (syscall(SYS_rt_sigaction, SIGUSR1, &sa, NULL, sizeof(sigset_t)) != 0) {
-        return record_failure("signal_install", syscall_error(-1));
+    struct sigaction sa = { .sa_handler = signal_handler, .sa_flags = SA_RESTART };
+    struct sigaction previous;
+    if (sigemptyset(&sa.sa_mask) || sigaction(SIGUSR1, &sa, &previous)) {
+        return record_failure("signal_install", -errno);
     }
 
+    int status = 0;
     signal_count = 0;
     const long my_pid = syscall(SYS_getpid);
     if (my_pid <= 0) {
-        return record_failure("signal_getpid", syscall_error(my_pid));
+        status = record_failure("signal_getpid", syscall_error(my_pid));
+        goto restore;
     }
 
     /* Send signals to self while executing syscalls */
     for (size_t round = 0; round < 8; ++round) {
         errno = 0;
         if (syscall(SYS_kill, my_pid, SIGUSR1) != 0) {
-            return record_failure("signal_kill", syscall_error(-1));
+            status = record_failure("signal_kill", -errno);
+            goto restore;
         }
-
-        /* Execute some syscalls */
         for (size_t i = 0; i < 100; ++i) {
             (void)syscall(SYS_getpid);
         }
     }
 
     if (signal_count < 1) {
-        return record_failure("signal_not_delivered", signal_count);
+        status = record_failure("signal_not_delivered", signal_count);
+        goto restore;
     }
 
     result->operations = 8 + 800 + (uint64_t)signal_count;
     result->checksum = mix_checksum((uint64_t)my_pid, (uint64_t)signal_count);
 
-    /* Restore default handler */
-    sa.sa_handler = SIG_DFL;
-    (void)syscall(SYS_rt_sigaction, SIGUSR1, &sa, NULL, sizeof(sigset_t));
-
-    return 0;
+restore:
+    if (sigaction(SIGUSR1, &previous, NULL)) {
+        return record_failure("signal_restore", -errno);
+    }
+    return status;
 }
 
 /* Failure Injection Phase: Systematic edge case validation */

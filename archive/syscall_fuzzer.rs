@@ -127,7 +127,7 @@ pub extern "C" fn _start() -> ! {
                         PROT_READ as usize,
                         (MAP_PRIVATE | MAP_ANONYMOUS) as usize,
                         (-1isize) as usize,
-                        0
+                        0,
                     );
                 }
                 5 => {
@@ -172,7 +172,7 @@ pub extern "C" fn _start() -> ! {
             SYS_KCOV_DUMP,
             coverage_buf.as_mut_ptr() as usize,
             coverage_buf.len(),
-            0
+            0,
         );
 
         if is_error(edge_count) {
@@ -278,7 +278,7 @@ fn write_num(mut n: usize) {
     }
 
     // Reverse
-    for j in 0..i/2 {
+    for j in 0..i / 2 {
         buf.swap(j, i - 1 - j);
     }
 
@@ -357,7 +357,15 @@ fn syscall3(n: usize, arg1: usize, arg2: usize, arg3: usize) -> usize {
     ret
 }
 
-fn syscall6(n: usize, arg1: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usize, arg6: usize) -> usize {
+fn syscall6(
+    n: usize,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+    arg4: usize,
+    arg5: usize,
+    arg6: usize,
+) -> usize {
     let ret: usize;
     unsafe {
         core::arch::asm!(

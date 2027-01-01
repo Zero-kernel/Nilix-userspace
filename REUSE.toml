@@ -13,8 +13,8 @@ path = [
     "fuzzer/**",
     "nilix-syz-fuzzer/**",
     "src/syscall_test.rs",
-    "fuzz_executor.rs",
-    "syscall_fuzzer.rs",
+    "archive/fuzz_executor.rs",
+    "archive/syscall_fuzzer.rs",
     "kcov_test.rs",
     ".github/**",
 ]

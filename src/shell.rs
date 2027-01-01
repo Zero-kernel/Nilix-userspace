@@ -43,7 +43,7 @@
 #![no_main]
 
 use core::{cmp, mem, ptr};
-use userspace::libc::{getchar, print, print_int, println, putchar, strncmp};
+use userspace::libc::{print, print_int, println, putchar, read_line, strncmp, Line};
 use userspace::shell_parse::ls_args;
 use userspace::syscall::{
     is_error, parse_ipv4, sys_chdir, sys_close, sys_connect, sys_exit, sys_getcwd, sys_getdents64,
@@ -104,9 +104,9 @@ Available commands:\n\
   exit  - Exit shell\n\
 ";
 
-/// Program entry point
+/// Called by the shared process-entry trampoline.
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn nilix_main() -> ! {
     // Print welcome banner
     print(BANNER);
 
@@ -118,82 +118,22 @@ pub extern "C" fn _start() -> ! {
         // Print prompt
         print(PROMPT);
 
-        // Read command line
-        let len = read_line(&mut cmd_buf);
-
-        // Skip empty lines
-        if len == 0 {
-            continue;
-        }
-
-        // Parse and execute command
-        execute_command(&cmd_buf[..len]);
-    }
-}
-
-/// Read a line of input from stdin.
-///
-/// Returns the number of characters read (excluding null terminator).
-fn read_line(buf: &mut [u8]) -> usize {
-    let max = buf.len().saturating_sub(1);
-    let mut i = 0;
-
-    while i < max {
-        // Poll for input with throttled yields to reduce syscall overhead
-        let c = loop {
-            let ch = getchar();
-            if ch >= 0 {
-                break ch as u8;
-            }
-            // Yield to let other processes run and reduce CPU spin
-            // The kernel will reschedule us when input arrives
-            unsafe {
-                let _ = userspace::syscall::sys_yield();
-            }
-        };
-
-        match c {
-            // Enter - end of line
-            b'\n' | b'\r' => {
-                putchar(b'\n');
-                break;
-            }
-            // Backspace
-            0x7F | 0x08 => {
-                if i > 0 {
-                    i -= 1;
-                    // Echo backspace sequence
-                    putchar(0x08);
-                    putchar(b' ');
-                    putchar(0x08);
+        match read_line(&mut cmd_buf) {
+            Ok(Line::Complete(len)) => execute_command(&cmd_buf[..len]),
+            Ok(Line::Cancelled) => println("^C"),
+            Ok(Line::Eof(len)) => {
+                if len != 0 {
+                    execute_command(&cmd_buf[..len]);
                 }
+                do_exit();
             }
-            // Ctrl+C - cancel line
-            0x03 => {
-                println("^C");
-                return 0;
-            }
-            // Ctrl+D - EOF (exit on empty line)
-            0x04 => {
-                if i == 0 {
-                    println("");
-                    do_exit();
-                }
-            }
-            // Printable character
-            _ if c >= 0x20 && c < 0x7F => {
-                buf[i] = c;
-                i += 1;
-                putchar(c);
-            }
-            // Ignore other characters
-            _ => {}
+            Err(_) => unsafe {
+                let msg = b"shell: stdin read failed\n";
+                sys_write(2, msg.as_ptr(), msg.len() as u64);
+                sys_exit(1);
+            },
         }
     }
-
-    // Null terminate
-    buf[i] = 0;
-    i
 }
 
 /// Execute a command.
