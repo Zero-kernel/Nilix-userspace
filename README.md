@@ -28,6 +28,28 @@ bash userspace/system/build-musl.sh
 make userspace-rootfs-gate
 ```
 
+## Standalone probe builds
+
+From this repository root, build the freestanding Rust binaries (including
+the KCOV probe) and run the Linux x86-64 host tests. The C harness injects
+one missing sleep interruption and expects that probe to report failure.
+
+```bash
+CARGO_BUILD_JOBS=4 cargo +nightly-2025-12-08 build --locked --release --bins
+CARGO_BUILD_JOBS=4 cargo +nightly-2025-12-08 test --locked --target x86_64-unknown-linux-gnu
+musl-gcc -O2 -Wall -Wextra -static -pthread tests/host_probes.c -o target/host_probes
+timeout 10s target/host_probes
+```
+
+Rebuild the musl smoke and advanced stress fixtures with these commands. The PID 1
+CPU check is enabled for the checked-in image. Omit that define when linking
+a separate CPU probe. Run the full workloads only in a disposable Nilix guest.
+
+```bash
+musl-gcc -O2 -static -s -pthread -DNILIX_MUSL_CPU_PROBE hello_musl.c -o hello_musl.elf
+musl-gcc -O2 -static -Wl,--strip-debug stress_runner_advanced.c -o stress_runner_advanced.elf
+```
+
 ## Licensing
 
 See [REUSE.toml](REUSE.toml) and `LICENSES/` for exact per-path SPDX license assignments:

@@ -35,6 +35,52 @@
 #include "open_fault_probe.c"
 #endif
 
+#ifdef NILIX_MUSL_CPU_PROBE
+// The checked-in PID 1 fixture also checks YMM preservation. Keep this
+// optional for harnesses that link their own CPU probe into hello_musl.
+#include <cpuid.h>
+
+static int musl_cpu_v3(unsigned features) {
+    const unsigned basic = bit_SSE3 | bit_SSSE3 | bit_FMA | bit_CMPXCHG16B |
+        bit_SSE4_1 | bit_SSE4_2 | bit_MOVBE | bit_POPCNT | bit_XSAVE |
+        bit_OSXSAVE | bit_AVX | bit_F16C;
+    const unsigned extended = bit_BMI | bit_AVX2 | bit_BMI2;
+    const unsigned amd = bit_LAHF_LM | bit_LZCNT;
+    unsigned a, b, c, d;
+    if ((features & basic) != basic || !__get_cpuid_count(7, 0, &a, &b, &c, &d) ||
+        (b & extended) != extended || !__get_cpuid(0x80000001, &a, &b, &c, &d) ||
+        (c & amd) != amd) return 0;
+    __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+    return (a & 7) == 7;
+}
+
+static int musl_cpu_ymm_preserved(pid_t expected) {
+    long pid = SYS_getpid;
+    unsigned mask;
+    __asm__ volatile("vpcmpeqd %%ymm0, %%ymm0, %%ymm0\n\t"
+                     "syscall\n\t"
+                     "vpmovmskb %%ymm0, %1\n\t"
+                     "vzeroupper"
+                     : "+a"(pid), "=r"(mask) : : "rcx", "r11", "ymm0", "memory", "cc");
+    return pid == expected && mask == UINT32_MAX;
+}
+
+__attribute__((constructor)) static void musl_cpu_probe(void) {
+    if (getpid() != 1) return;
+    unsigned a, b, c, d;
+    __cpuid(1, a, b, c, d);
+    if (!(c & bit_AVX)) {
+        puts("MUSL-CPU baseline");
+    } else if (musl_cpu_v3(c) && musl_cpu_ymm_preserved(1)) {
+        puts("MUSL-CPU x86-64-v3 ymm-syscall=ok");
+    } else {
+        puts("MUSL-CPU incomplete");
+        fflush(stdout);
+        _exit(1);
+    }
+}
+#endif
+
 static int fd_exec_check(void) {
     struct stat st;
     const int closed[] = {0, 2, 32};
@@ -168,11 +214,11 @@ static int robust_usercopy_smoke(void) {
 // the in-kernel self-tests cannot reach. Prints MUSL-POLL-OK only if every check
 // passes; on failure prints a distinct diagnostic (so the musl gate fails loudly
 // with the failing values). Every call here is non-blocking or a ~1ms sleep.
-static void poll_smoke(void) {
+static int poll_smoke(void) {
     int pfd[2];
     if (pipe(pfd) != 0) {
         printf("MUSL-POLL-FAIL pipe errno=%d\n", errno);
-        return;
+        return 1;
     }
 
     // poll: the write end is writable now (timeout 0 => no block).
@@ -184,7 +230,7 @@ static void poll_smoke(void) {
     int r2 = poll(&pr, 1, 0);
 
     // write one byte, then select must see the read end readable.
-    write(pfd[1], "x", 1);
+    ssize_t written = write(pfd[1], "x", 1);
     fd_set rs;
     FD_ZERO(&rs);
     FD_SET(pfd[0], &rs);
@@ -197,14 +243,17 @@ static void poll_smoke(void) {
 
     // a bad fds pointer must fault with EFAULT.
     errno = 0;
-    int r5 = poll((struct pollfd *)1, 1, 0);
+    // Pass the invalid address at the syscall boundary. libc declares its
+    // poll array writable and the compiler can assume that precondition.
+    int r5 = (int)syscall(SYS_poll, (struct pollfd *)1, 1, 0);
     int e5 = errno;
 
-    if (r1 == 1 && (pw.revents & POLLOUT) &&
-        r2 == 0 &&
+    int ok = r1 == 1 && (pw.revents & POLLOUT) &&
+        r2 == 0 && written == 1 &&
         r3 == 1 && FD_ISSET(pfd[0], &rs) &&
         r4 == 0 &&
-        r5 == -1 && e5 == EFAULT) {
+        r5 == -1 && e5 == EFAULT;
+    if (ok) {
         puts("MUSL-POLL-OK");
     } else {
         printf("MUSL-POLL-FAIL r1=%d rev=%d r2=%d r3=%d r4=%d r5=%d e5=%d\n",
@@ -213,6 +262,7 @@ static void poll_smoke(void) {
 
     close(pfd[0]);
     close(pfd[1]);
+    return !ok;
 }
 
 // Ring-3 socket ABI smoke. Zero-length I/O is not a blanket syscall
@@ -220,7 +270,7 @@ static void poll_smoke(void) {
 // buffer while empty send still enforces connection state. Hosted socket tests
 // prove UDP emits an eight-byte header; this Ring-3 probe proves the parseable
 // datagram reaches production default-deny policy with the correct errno.
-static void socket_zero_length_smoke(void) {
+static int socket_zero_length_smoke(void) {
     int udp = socket(AF_INET, SOCK_DGRAM, 0);
     int tcp = socket(AF_INET, SOCK_STREAM, 0);
     if (udp < 0 || tcp < 0) {
@@ -228,7 +278,7 @@ static void socket_zero_length_smoke(void) {
                udp, tcp, errno);
         if (udp >= 0) close(udp);
         if (tcp >= 0) close(tcp);
-        return;
+        return 1;
     }
 
     errno = 0;
@@ -275,14 +325,15 @@ static void socket_zero_length_smoke(void) {
         udp, NULL, 0, 0, (const struct sockaddr *)&gateway, sizeof(gateway));
     int udp_send_zero_errno = errno;
 
-    if (bad_send_flags == -1 && bad_send_flags_errno == EINVAL &&
+    int ok = bad_send_flags == -1 && bad_send_flags_errno == EINVAL &&
         bad_recv_flags == -1 && bad_recv_flags_errno == EINVAL &&
         bad_send_fd == -1 && bad_send_fd_errno == EBADF &&
         bad_recv_fd == -1 && bad_recv_fd_errno == EBADF &&
         missing_udp_dest == -1 && missing_udp_dest_errno == EDESTADDRREQ &&
         tcp_send_zero == -1 && tcp_send_zero_errno == ENOTCONN &&
         tcp_recv_zero == 0 &&
-        udp_send_zero == -1 && udp_send_zero_errno == EPERM) {
+        udp_send_zero == -1 && udp_send_zero_errno == EPERM;
+    if (ok) {
         puts("MUSL-SOCKET-ZERO-OK");
     } else {
         printf("MUSL-SOCKET-ZERO-FAIL sf=%ld/%d rf=%ld/%d sfd=%ld/%d "
@@ -299,6 +350,7 @@ static void socket_zero_length_smoke(void) {
 
     close(udp);
     close(tcp);
+    return !ok;
 }
 
 // Ring-3 smoke: the kernel must emit the exact Linux x86-64
@@ -309,7 +361,7 @@ static void socket_zero_length_smoke(void) {
 // data leaks through the gaps. The fstat leg uses a pipe fd (deterministic
 // S_IFIFO from the kernel's pipe FileOps) instead of fd 1, whose backing
 // object is a harness detail.
-static void stat_abi_smoke(void) {
+static int stat_abi_smoke(void) {
     _Static_assert(sizeof(struct stat) == 144, "x86-64 struct stat must be 144 bytes");
 
     struct stat st;
@@ -337,13 +389,14 @@ static void stat_abi_smoke(void) {
     if (r == 0 && S_ISDIR(st.st_mode) && st.st_nlink >= 1 && st.st_size >= 0 &&
         pad_zero && tail_zero && rp == 0 && S_ISFIFO(pst.st_mode)) {
         puts("MUSL-STAT-OK");
-    } else {
-        printf("MUSL-STAT-FAIL r=%d errno=%d mode=%o nlink=%lu size=%lld pad=%d "
-               "tail=%d rp=%d pmode=%o\n",
-               r, st_errno, (unsigned)st.st_mode, (unsigned long)st.st_nlink,
-               (long long)st.st_size, pad_zero, tail_zero, rp,
-               (unsigned)pst.st_mode);
+        return 0;
     }
+    printf("MUSL-STAT-FAIL r=%d errno=%d mode=%o nlink=%lu size=%lld pad=%d "
+           "tail=%d rp=%d pmode=%o\n",
+           r, st_errno, (unsigned)st.st_mode, (unsigned long)st.st_nlink,
+           (long long)st.st_size, pad_zero, tail_zero, rp,
+           (unsigned)pst.st_mode);
+    return 1;
 }
 
 // Shared-anonymous demand-paging smoke. This is intentionally a real musl
@@ -383,7 +436,7 @@ static int shared_mmap_smoke(void) {
 // new_utsname INCLUDING domainname ("(none)" default). Before the fix the
 // kernel wrote only 325 bytes, leaving domainname as stale caller memory —
 // the 0x5a prefill would surface that as a mismatch here.
-static void uname_abi_smoke(void) {
+static int uname_abi_smoke(void) {
     _Static_assert(sizeof(struct utsname) == 390, "x86-64 new_utsname must be 390 bytes");
 
     struct utsname u;
@@ -391,9 +444,10 @@ static void uname_abi_smoke(void) {
     if (uname(&u) == 0 && strcmp(u.sysname, "Zero-OS") == 0 &&
         strcmp(u.domainname, "(none)") == 0) {
         puts("MUSL-UNAME-OK");
-    } else {
-        printf("MUSL-UNAME-FAIL sys=%.8s dom=%.8s\n", u.sysname, u.domainname);
+        return 0;
     }
+    printf("MUSL-UNAME-FAIL sys=%.8s dom=%.8s\n", u.sysname, u.domainname);
+    return 1;
 }
 
 int main(int argc, char *argv[]) {
@@ -412,17 +466,18 @@ int main(int argc, char *argv[]) {
     printf("42 * 2 = %d\n", result);
 
     // Test 5: poll/select/ppoll end-to-end smoke.
-    poll_smoke();
+    int failed = poll_smoke();
 
     // Test 6: zero-length socket validation/semantics.
-    socket_zero_length_smoke();
+    failed |= socket_zero_length_smoke();
 
     // Test 7: Linux stat wire-layout end-to-end.
-    stat_abi_smoke();
+    failed |= stat_abi_smoke();
 
     // Test 8 (D2-ABI-STAT-LAYOUT LOW leg): full new_utsname write.
-    uname_abi_smoke();
+    failed |= uname_abi_smoke();
 
+    if (failed) return 1;
     if (shared_mmap_smoke()) return 1;
     if (standard_fd_smoke() || robust_usercopy_smoke()) return 1;
     if (fcntl_limit_smoke()) return 1;

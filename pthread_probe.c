@@ -7,7 +7,18 @@
 // worker and each worker requeues the next one to the mutex with
 // FUTEX_REQUEUE, so the broadcast leg hangs if that op is missing.
 // Included by hello_musl.c.
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/select.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 
 #define PTHREAD_PROBE_THREADS 4
 #define PTHREAD_PROBE_ROUNDS 2000
@@ -146,123 +157,126 @@ fail:
 // queued while every member blocked it must return EINTR at once (leg B,
 // Linux set_user_sigmask). Each signal is delivered exactly once, to the
 // worker. Prints MUSL-PTHREAD-SIGNAL-OK.
-#include <signal.h>
 
-static volatile sig_atomic_t pthread_sig_hits;
-static volatile pid_t pthread_sig_tid;
-static volatile pid_t pthread_sig_worker_tid;
-static volatile int pthread_sig_ready;
-static volatile int pthread_sig_go;
-static volatile int pthread_sig_result;
-static volatile long pthread_sig_elapsed_ms;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal handler needs lock-free atomics");
+static atomic_int pthread_sig_hits, pthread_sig_tid;
+static atomic_int pthread_sig_ready, pthread_sig_go;
+
+// Only the worker writes these fields. The parent reads them after join.
+static pid_t pthread_sig_worker_tid;
+static int pthread_sig_interrupted;
+static long pthread_sig_elapsed_ms;
 
 static void pthread_sig_handler(int sig) {
     (void)sig;
-    pthread_sig_tid = (pid_t)syscall(SYS_gettid);
-    ++pthread_sig_hits;
+    int saved = errno;
+    atomic_store(&pthread_sig_tid, (int)syscall(SYS_gettid));
+    atomic_fetch_add(&pthread_sig_hits, 1);
+    errno = saved;
 }
 
 static long pthread_sig_now_ms(void) {
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
     return now.tv_sec * 1000L + now.tv_nsec / 1000000L;
 }
 
-// Leg A: the only member that does not block the signal sleeps.
-static void *pthread_sig_sleeper(void *arg) {
-    (void)arg;
-    pthread_sig_worker_tid = (pid_t)syscall(SYS_gettid);
+// Positive means ready, negative carries the peer's setup error.
+static int pthread_sig_wait(atomic_int *flag) {
     long start = pthread_sig_now_ms();
-    pthread_sig_ready = 1;
-    for (int i = 0; i < 2 && !pthread_sig_hits; ++i) {
-        struct timespec nap = {3, 0};
-        nanosleep(&nap, NULL);
+    if (start < 0) return errno;
+    for (;;) {
+        int value = atomic_load_explicit(flag, memory_order_acquire);
+        if (value) return value > 0 ? 0 : -value;
+        long now = pthread_sig_now_ms();
+        if (now < 0) return errno;
+        if (now - start >= 2000) return ETIMEDOUT;
+        sched_yield();
     }
-    pthread_sig_elapsed_ms = pthread_sig_now_ms() - start;
-    return NULL;
 }
 
-// Leg B: this member inherits the blocked signal, then opens its mask.
-static void *pthread_sig_pselector(void *arg) {
-    (void)arg;
+static void *pthread_sig_worker(void *arg) {
+    int sig = (int)(intptr_t)arg;
     pthread_sig_worker_tid = (pid_t)syscall(SYS_gettid);
-    pthread_sig_ready = 1;
-    while (!pthread_sig_go) sched_yield();
-    sigset_t open;
-    sigemptyset(&open);
-    struct timespec limit = {3, 0};
+    sigset_t mask;
+    int error = sigemptyset(&mask) ? errno : 0;
+    if (!error && sig == SIGUSR2) {
+        // Leg A: only this worker unblocks the signal, before sleeping.
+        if (sigaddset(&mask, sig)) error = errno;
+        else error = pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
+    }
+    atomic_store_explicit(&pthread_sig_ready, error ? -error : 1, memory_order_release);
+    if (error) return NULL;
+    // Leg B: the signal is already queued when pselect opens the mask.
+    if (sig == SIGUSR1 && pthread_sig_wait(&pthread_sig_go)) return NULL;
+
+    const struct timespec limit = {3, 0};
     long start = pthread_sig_now_ms();
-    int r = pselect(0, NULL, NULL, NULL, &limit, &open);
-    int error = errno;
-    pthread_sig_elapsed_ms = pthread_sig_now_ms() - start;
-    pthread_sig_result = (r == -1 && error == EINTR) ? 1 : 2;
+    if (start < 0) return NULL;
+    int ret = sig == SIGUSR2 ? nanosleep(&limit, NULL)
+                             : pselect(0, NULL, NULL, NULL, &limit, &mask);
+    pthread_sig_interrupted = ret == -1 && errno == EINTR;
+    long end = pthread_sig_now_ms();
+    if (end >= start) pthread_sig_elapsed_ms = end - start;
     return NULL;
 }
 
-static void pthread_sig_reset(void) {
-    pthread_sig_hits = 0;
-    pthread_sig_tid = 0;
-    pthread_sig_worker_tid = -1;
-    pthread_sig_ready = 0;
-    pthread_sig_go = 0;
-    pthread_sig_result = 0;
-    pthread_sig_elapsed_ms = -1;
-}
-
-static int pthread_signal_smoke(void) {
-    const char *stage = "sigaction";
-    struct sigaction sa;
-    sigset_t old, one;
+static int pthread_signal_leg(int sig, const char *stage) {
+    struct sigaction sa = {.sa_handler = pthread_sig_handler}, previous;
+    sigset_t one, old;
     pthread_t thread;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = pthread_sig_handler;
-    sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGUSR1, &sa, NULL) || sigaction(SIGUSR2, &sa, NULL)) goto fail;
-    if (pthread_sigmask(SIG_SETMASK, NULL, &old)) goto fail;
+    int error = 0, joined = 0;
+    atomic_store(&pthread_sig_hits, 0);
+    atomic_store(&pthread_sig_tid, 0);
+    atomic_store(&pthread_sig_ready, 0);
+    atomic_store(&pthread_sig_go, 0);
+    pthread_sig_worker_tid = -1;
+    pthread_sig_interrupted = 0;
+    pthread_sig_elapsed_ms = -1;
 
-    stage = "wake";
-    pthread_sig_reset();
-    if (pthread_create(&thread, NULL, pthread_sig_sleeper, NULL)) goto fail;
-    sigemptyset(&one);
-    sigaddset(&one, SIGUSR2);
-    pthread_sigmask(SIG_BLOCK, &one, NULL);
-    while (!pthread_sig_ready) sched_yield();
-    kill(getpid(), SIGUSR2);
-    pthread_join(thread, NULL);
-    // Unblocking here must not deliver the signal a second time.
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
-    if (pthread_sig_hits != 1 || pthread_sig_tid != pthread_sig_worker_tid ||
-        pthread_sig_elapsed_ms < 0 || pthread_sig_elapsed_ms > 2000)
-        goto fail;
-
-    stage = "pselect";
-    pthread_sig_reset();
-    sigemptyset(&one);
-    sigaddset(&one, SIGUSR1);
-    pthread_sigmask(SIG_BLOCK, &one, NULL); // inherited by the worker
-    if (pthread_create(&thread, NULL, pthread_sig_pselector, NULL)) {
-        pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (sigemptyset(&sa.sa_mask) || sigemptyset(&one) || sigaddset(&one, sig) ||
+        sigaction(sig, &sa, &previous)) {
+        error = errno;
         goto fail;
     }
-    while (!pthread_sig_ready) sched_yield();
-    kill(getpid(), SIGUSR1); // every member blocks it: it waits in the group set
-    pthread_sig_go = 1;
-    pthread_join(thread, NULL);
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
-    if (pthread_sig_result != 1 || pthread_sig_hits != 1 ||
-        pthread_sig_tid != pthread_sig_worker_tid || pthread_sig_elapsed_ms < 0 ||
-        pthread_sig_elapsed_ms > 2000)
-        goto fail;
+    // Both threads start blocked. This also handles an inherited blocked mask.
+    error = pthread_sigmask(SIG_BLOCK, &one, &old);
+    if (error) goto restore_action;
+    error = pthread_create(&thread, NULL, pthread_sig_worker, (void *)(intptr_t)sig);
+    if (!error) {
+        error = pthread_sig_wait(&pthread_sig_ready);
+        if (!error && sig == SIGUSR2) {
+            // Allow the worker to enter nanosleep. Only EINTR proves a wake.
+            const struct timespec settle = {.tv_nsec = 5000000};
+            if (nanosleep(&settle, NULL)) error = errno;
+        }
+        if (!error && kill(getpid(), sig)) error = errno;
+        atomic_store_explicit(&pthread_sig_go, error ? -error : 1, memory_order_release);
+        int join_error = pthread_join(thread, NULL);
+        joined = !join_error;
+        if (join_error) error = join_error;
+    }
+    int mask_error = pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (mask_error) error = mask_error;
 
-    signal(SIGUSR1, SIG_DFL);
-    signal(SIGUSR2, SIG_DFL);
-    puts("MUSL-PTHREAD-SIGNAL-OK");
-    return 0;
-
+restore_action:
+    if (sigaction(sig, &previous, NULL)) error = errno;
+    if (!error && joined && pthread_sig_interrupted && atomic_load(&pthread_sig_hits) == 1 &&
+        pthread_sig_worker_tid > 0 && atomic_load(&pthread_sig_tid) == pthread_sig_worker_tid &&
+        pthread_sig_elapsed_ms >= 0 && pthread_sig_elapsed_ms <= 2000)
+        return 0;
 fail:
     printf("MUSL-PTHREAD-SIGNAL-FAIL stage=%s hits=%d tid=%d worker=%d result=%d elapsed=%ld "
            "errno=%d\n",
-           stage, (int)pthread_sig_hits, (int)pthread_sig_tid, (int)pthread_sig_worker_tid,
-           (int)pthread_sig_result, (long)pthread_sig_elapsed_ms, errno);
+           stage, atomic_load(&pthread_sig_hits), atomic_load(&pthread_sig_tid),
+           joined ? (int)pthread_sig_worker_tid : -1, joined ? pthread_sig_interrupted : 0,
+           joined ? pthread_sig_elapsed_ms : -1L, error);
     return 1;
+}
+
+static int pthread_signal_smoke(void) {
+    if (pthread_signal_leg(SIGUSR2, "wake") || pthread_signal_leg(SIGUSR1, "pselect"))
+        return 1;
+    puts("MUSL-PTHREAD-SIGNAL-OK");
+    return 0;
 }

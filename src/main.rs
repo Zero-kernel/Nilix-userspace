@@ -23,12 +23,9 @@ const NEWLINE: &[u8] = b"\n";
 /// Success message
 const SUCCESS_MSG: &[u8] = b"Ring 3 syscall test passed!\n";
 
-/// Program entry point
-///
-/// Called by the kernel after setting up the user-space environment.
-/// Stack is set up according to System V AMD64 ABI.
+/// Called by the shared process-entry trampoline.
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn nilix_main() -> ! {
     unsafe {
         // Test 1: sys_write to stdout
         let _ = sys_write(1, HELLO_MSG.as_ptr(), HELLO_MSG.len() as u64);

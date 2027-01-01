@@ -467,9 +467,20 @@ pub unsafe fn sys_uname(buf: *mut UtsName) -> u64 {
 /// This function never returns.
 #[inline(always)]
 pub unsafe fn sys_exit(code: u64) -> ! {
+    raw_exit(SYS_EXIT, code)
+}
+
+/// Terminate using either exit syscall. A rejected exit must not fall
+/// through the end of a `noreturn` assembly block.
+///
+/// # Safety
+/// `number` must be `SYS_EXIT` or `SYS_EXIT_GROUP`.
+#[inline(always)]
+pub unsafe fn raw_exit(number: u64, code: u64) -> ! {
     core::arch::asm!(
         "syscall",
-        in("rax") SYS_EXIT,
+        "ud2",
+        in("rax") number,
         in("rdi") code,
         options(noreturn, nostack),
     );
@@ -588,12 +599,7 @@ pub unsafe fn sys_set_robust_list(head: *const u8, len: usize) -> u64 {
 /// This function never returns.
 #[inline(always)]
 pub unsafe fn sys_exit_group(code: u64) -> ! {
-    core::arch::asm!(
-        "syscall",
-        in("rax") SYS_EXIT_GROUP,
-        in("rdi") code,
-        options(noreturn, nostack),
-    );
+    raw_exit(SYS_EXIT_GROUP, code)
 }
 
 /// Get random bytes

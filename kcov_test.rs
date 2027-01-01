@@ -1,225 +1,125 @@
-// KCOV syscall interface test
-// Demonstrates Phase 2 coverage collection capabilities
+//! Verify the Nilix KCOV byte bitmap and reset contract.
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
-use core::panic::PanicInfo;
+const BITMAP_BYTES: usize = 4096;
+const PROBES: [u64; 6] = [39, 110, 102, 107, 104, 108]; // pid, ppid, uid, euid, gid, egid
 
-// Syscall numbers for KCOV interface
-const SYS_KCOV_INIT: usize = 520;
-const SYS_KCOV_ENABLE: usize = 521;
-const SYS_KCOV_DISABLE: usize = 522;
-const SYS_KCOV_DUMP: usize = 523;
-const SYS_KCOV_RESET: usize = 524;
-
-// Test syscalls that are instrumented
-const SYS_GETPID: usize = 39;
-const SYS_GETPPID: usize = 110;
-const SYS_GETUID: usize = 102;
-const SYS_GETEUID: usize = 107;
-const SYS_GETGID: usize = 104;
-const SYS_GETEGID: usize = 108;
-const SYS_WRITE: usize = 1;
-const SYS_EXIT: usize = 60;
-
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
-    // Buffer for coverage data (1KB = 256 u32s)
-    let mut coverage_buf = [0u32; 256];
-
-    // Test 1: Initialize KCOV
-    let result = syscall1(SYS_KCOV_INIT, 4096);
-    if result != 0 {
-        write_str("KCOV init failed\n");
-        exit(1);
+fn check_dump(ret: usize, bitmap: &[u8], after_reset: bool) -> Result<usize, &'static str> {
+    if (ret as isize) < 0 {
+        return Err("KCOV dump failed");
     }
-    write_str("[TEST] KCOV initialized\n");
-
-    // Test 2: Enable coverage collection
-    let result = syscall0(SYS_KCOV_ENABLE);
-    if result != 0 {
-        write_str("KCOV enable failed\n");
-        exit(1);
+    let count: usize = bitmap.iter().map(|byte| byte.count_ones() as usize).sum();
+    if ret != count {
+        return Err("KCOV count differs from bitmap popcount");
     }
-    write_str("[TEST] KCOV enabled\n");
-
-    // Test 3: Execute instrumented syscalls
-    write_str("[TEST] Executing instrumented syscalls...\n");
-
-    // These syscalls have manual coverage trace points
-    syscall0(SYS_GETPID);   // 3 edges
-    syscall0(SYS_GETPPID);  // 5 edges
-    syscall0(SYS_GETUID);   // 1 edge
-    syscall0(SYS_GETEUID);  // 1 edge
-    syscall0(SYS_GETGID);   // 1 edge
-    syscall0(SYS_GETEGID);  // 1 edge
-
-    write_str("[TEST] Syscalls executed\n");
-
-    // Test 4: Disable coverage collection
-    let result = syscall0(SYS_KCOV_DISABLE);
-    if result != 0 {
-        write_str("KCOV disable failed\n");
-        exit(1);
+    if after_reset {
+        if count != 0 {
+            return Err("KCOV reset left coverage bits set");
+        }
+    } else if count < PROBES.len() {
+        return Err("KCOV collected too few edges");
     }
-    write_str("[TEST] KCOV disabled\n");
+    Ok(count)
+}
 
-    // Test 5: Dump coverage data
-    let edge_count = syscall3(
-        SYS_KCOV_DUMP,
-        coverage_buf.as_mut_ptr() as usize,
-        coverage_buf.len() * 4,
-        0
-    );
+#[cfg(not(test))]
+mod guest {
+    use super::*;
+    use userspace::libc::{print, print_int, println};
+    use userspace::syscall::{sys_exit, syscall0, syscall1, syscall2};
 
-    if edge_count == usize::MAX {
-        write_str("KCOV dump failed\n");
-        exit(1);
+    const SYS_KCOV_INIT: u64 = 520;
+    const SYS_KCOV_ENABLE: u64 = 521;
+    const SYS_KCOV_DISABLE: u64 = 522;
+    const SYS_KCOV_DUMP: u64 = 523;
+    const SYS_KCOV_RESET: u64 = 524;
+
+    fn dump(bitmap: &mut [u8; BITMAP_BYTES], after_reset: bool) -> Result<usize, &'static str> {
+        // A missing or short copy must not look like a successful reset.
+        bitmap.fill(0xa5);
+        let ret = unsafe {
+            syscall2(
+                SYS_KCOV_DUMP,
+                bitmap.as_mut_ptr() as u64,
+                bitmap.len() as u64,
+            )
+        };
+        check_dump(ret as usize, bitmap, after_reset)
     }
 
-    // Display results
-    write_str("[TEST] Coverage collected: ");
-    write_num(edge_count);
-    write_str(" unique edges\n");
+    fn run() -> Result<usize, &'static str> {
+        let mut bitmap = [0; BITMAP_BYTES];
+        if unsafe { syscall1(SYS_KCOV_INIT, bitmap.len() as u64) } != 0 {
+            return Err("KCOV init failed");
+        }
+        if unsafe { syscall0(SYS_KCOV_ENABLE) } != 0 {
+            return Err("KCOV enable failed");
+        }
+        let mut failed = false;
+        for number in PROBES {
+            failed |= (unsafe { syscall0(number) } as isize) < 0;
+        }
+        if unsafe { syscall0(SYS_KCOV_DISABLE) } != 0 {
+            return Err("KCOV disable failed");
+        }
+        if failed {
+            return Err("KCOV instrumented syscall failed");
+        }
+        let count = dump(&mut bitmap, false)?;
+        if unsafe { syscall0(SYS_KCOV_RESET) } != 0 {
+            return Err("KCOV reset failed");
+        }
+        dump(&mut bitmap, true)?;
+        Ok(count)
+    }
 
-    if edge_count > 0 {
-        write_str("[TEST] First 10 edge IDs: ");
-        let max_display = if edge_count < 10 { edge_count } else { 10 };
-        for i in 0..max_display {
-            if i > 0 {
-                write_str(", ");
+    #[no_mangle]
+    pub extern "C" fn nilix_main() -> ! {
+        match run() {
+            Ok(count) => {
+                print("[TEST] Coverage collected: ");
+                print_int(count as i64);
+                println(" unique edges");
+                println("[TEST] KCOV reset verified");
+                unsafe { sys_exit(0) }
             }
-            write_num(coverage_buf[i] as usize);
+            Err(message) => {
+                println(message);
+                unsafe { sys_exit(1) }
+            }
         }
-        write_str("\n");
     }
+}
 
-    // Test 6: Reset coverage
-    let result = syscall0(SYS_KCOV_RESET);
-    if result != 0 {
-        write_str("KCOV reset failed\n");
-        exit(1);
-    }
-    write_str("[TEST] KCOV reset\n");
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Test 7: Verify reset by dumping again
-    let edge_count_after_reset = syscall3(
-        SYS_KCOV_DUMP,
-        coverage_buf.as_mut_ptr() as usize,
-        coverage_buf.len() * 4,
-        0
-    );
-
-    write_str("[TEST] Coverage after reset: ");
-    write_num(edge_count_after_reset);
-    write_str(" edges\n");
-
-    // Summary
-    write_str("\n=== KCOV Test Summary ===\n");
-    if edge_count >= 6 {
-        write_str("✓ SUCCESS: Detected ");
-        write_num(edge_count);
-        write_str(" edges from 6 syscalls\n");
-        write_str("✓ Expected: 12 edges (3+5+1+1+1+1)\n");
-        if edge_count_after_reset == 0 {
-            write_str("✓ Reset verified\n");
-        } else {
-            write_str("✗ Reset failed - still has edges\n");
+    #[test]
+    fn dump_requires_success_and_the_actual_number_of_set_bits() {
+        let mut bitmap = [0; BITMAP_BYTES];
+        bitmap[0] = 0b1010_1010;
+        bitmap[BITMAP_BYTES - 1] = 0b1000_0001;
+        assert_eq!(check_dump(6, &bitmap, false), Ok(6));
+        assert!(check_dump(7, &bitmap, false).is_err());
+        assert!(check_dump(0, &[0; BITMAP_BYTES], false).is_err());
+        for error in [-1isize, -14, -22, -4095] {
+            for reset in [false, true] {
+                assert_eq!(
+                    check_dump(error as usize, &bitmap, reset),
+                    Err("KCOV dump failed")
+                );
+            }
         }
-    } else {
-        write_str("✗ FAIL: Only detected ");
-        write_num(edge_count);
-        write_str(" edges (expected >= 6)\n");
     }
 
-    exit(0);
-}
-
-// Helper: Write string to stdout (fd=1)
-fn write_str(s: &str) {
-    syscall3(SYS_WRITE, 1, s.as_ptr() as usize, s.len());
-}
-
-// Helper: Write number as decimal
-fn write_num(mut n: usize) {
-    if n == 0 {
-        write_str("0");
-        return;
+    #[test]
+    fn reset_requires_both_a_zero_count_and_a_clear_bitmap() {
+        assert_eq!(check_dump(0, &[0; BITMAP_BYTES], true), Ok(0));
+        assert!(check_dump(0, &[1], true).is_err());
+        assert!(check_dump(1, &[0], true).is_err());
+        assert!(check_dump(1, &[1], true).is_err());
     }
-
-    let mut buf = [0u8; 20];
-    let mut i = 0;
-
-    while n > 0 {
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        i += 1;
-    }
-
-    // Reverse
-    for j in 0..i/2 {
-        buf.swap(j, i - 1 - j);
-    }
-
-    let s = core::str::from_utf8(&buf[..i]).unwrap_or("?");
-    write_str(s);
-}
-
-// Syscall wrappers
-fn syscall0(n: usize) -> usize {
-    let ret: usize;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            in("rax") n,
-            lateout("rax") ret,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    ret
-}
-
-fn syscall1(n: usize, arg1: usize) -> usize {
-    let ret: usize;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            in("rax") n,
-            in("rdi") arg1,
-            lateout("rax") ret,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    ret
-}
-
-fn syscall3(n: usize, arg1: usize, arg2: usize, arg3: usize) -> usize {
-    let ret: usize;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            in("rax") n,
-            in("rdi") arg1,
-            in("rsi") arg2,
-            in("rdx") arg3,
-            lateout("rax") ret,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    ret
-}
-
-fn exit(code: i32) -> ! {
-    syscall1(SYS_EXIT, code as usize);
-    loop {}
-}
-
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    write_str("PANIC\n");
-    exit(1);
 }
